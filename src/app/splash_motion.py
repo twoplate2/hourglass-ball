@@ -20,8 +20,13 @@ def follow_rising_impact(w, rise, dt, heights, inv):
     clearance = y - (bed - rise)
     half = w._taper['t_in']
     outward = w.svx[:n] * (x - w._cx) > 0.
-    # Resting grains stay buried. Only a thin layer around the real impacts
-    # follows the surface, with a bounded displacement on a stalled UI tick.
+    # Resting grains stay buried. Active rolling surface grains ride on top of
+    # the freshly deposited layer so fast short-period mounds do not bury them
+    # on frame 1; airborne outward grains get a gentle shoulder displacement.
+    rolling = (w.srest[:n] > 0.) & (w.shas[:n] == 0.)
+    if np.any(rolling):
+        surf_now = w._lower_sand_bot + np.interp(local[rolling], np.arange(len(heights)), heights)
+        y[rolling] = np.maximum(y[rolling], surf_now)
     active = ((w.srest[:n] == 0.) & (w.shas[:n] == 0.) & outward
               & (abs(x - w._cx) > .42 * half) & (clearance >= -w.shh[:n])
               & (clearance < .095 * radius))
@@ -189,11 +194,15 @@ def _vector(w, table, radius, inv, bottom, center, gravity, jet):
         keep &= ~(stop & (still > still_life))
         slide = hit & ~stop
         ri = np.flatnonzero(slide)
-        if slope_gain > 0.0:
-            for p in ri:
-                m = (w._mound_top_at(float(sx[p]) + 2.0)
-                     - w._mound_top_at(float(sx[p]) - 2.0)) / 4.0
-                vx[p] += (1.0 if dx[p] >= 0.0 else -1.0) * gravity * abs(m) / math.hypot(1, m) * slope_gain * dt[p]
+        if slope_gain > 0.0 and len(ri):
+            def _tab_h(xq):
+                zq = (xq - w._cx + radius) * inv
+                iq = np.trunc(zq).astype(np.intp)
+                kq = np.clip(iq, 0, len(tab) - 2)
+                hq = bottom + tab[kq] + (tab[kq + 1] - tab[kq]) * (zq - kq)
+                return np.where(iq < 0, bottom + tab[0], np.where(iq >= len(tab) - 1, bottom + tab[-1], hq))
+            m = (_tab_h(sx[ri] + 2.0) - _tab_h(sx[ri] - 2.0)) * 0.25
+            vx[ri] += np.where(dx[ri] >= 0.0, 1.0, -1.0) * gravity * np.abs(m) / np.hypot(1.0, m) * slope_gain * dt[ri]
         vx[ri] *= np.maximum(0.0, 1.0 - damp * dt[ri])
         expired = slide & (rest > rest_life)
     inside, valid = _jet(jet, sx, sy, w.shw[:n])

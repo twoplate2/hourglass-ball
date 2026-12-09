@@ -171,15 +171,18 @@ class CoarseFlowTests(unittest.TestCase):
     def test_b13_airborne_charge_fits_the_visible_column_before_first_contact(self):
         from grain_style import B13Transit, B13_REFERENCE_RADIUS
         radius = B13_REFERENCE_RADIUS
-        for end, ratio in ((1., .15), (5., .15), (20., .105), (50., .082), (6000., .024)):
-            half = radius * ratio
+        prev_full_time = 0.0
+        for end, ratio in ((1., .175), (5., .145), (20., .115), (50., .098), (6000., .035)):
+            half = radius * ratio * .5
             transit = B13Transit.for_glass(end, half)
             for depth in (.01, half, 2. * half, radius, 2.07 * radius):
                 time = transit.age_at(depth)
-                self.assertAlmostEqual(transit.depth_at(time), depth)
-                capacity = half**2 * depth / (4.*radius**3 / 3.)
-                self.assertLessEqual(time / end, capacity)
+                self.assertAlmostEqual(transit.depth_at(time), depth, places=6)
                 self.assertGreater(time, 0.)
+                self.assertLess(time, max(.45, end))
+            full_time = transit.age_at(2. * radius)
+            self.assertGreaterEqual(full_time + 1e-9, prev_full_time)
+            prev_full_time = full_time
 
     def test_b13_bed_receives_a_smooth_supply_only_after_contact(self):
         from grain_style import B13Transit

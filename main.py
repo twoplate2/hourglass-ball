@@ -133,7 +133,20 @@ from render_options import float_option, marker_text
 from app.stream_rendering import trail_length
 from app.keep_awake import KeepAwake
 
-# Android 由垂直同步控制节拍，桌面沿用 Kivy 的帧率设置。
+# Windows 桌面开启 Per-Monitor DPI Awareness, 确保 1080p 显示器 1:1 物理像素锐利渲染。
+if sys.platform == "win32" and "P4A_BOOTSTRAP" not in os.environ and "ANDROID_ARGUMENT" not in os.environ:
+    try:
+        import ctypes as _ctypes
+        try:
+            _ctypes.windll.user32.SetProcessDpiAwarenessContext(_ctypes.c_ssize_t(-4))
+        except Exception:
+            try:
+                _ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                _ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
 from kivy.config import Config          # ⚠️ 必须在下面那个 if **之前**！
 
 def _maxfps_path():
@@ -181,8 +194,10 @@ def _maxfps_knob():
     return "0"
 
 
-if "P4A_BOOTSTRAP" in os.environ or "ANDROID_ARGUMENT" in os.environ:
-    Config.set('graphics', 'maxfps', _maxfps_knob())
+Config.set('graphics', 'maxfps', _maxfps_knob())
+if "P4A_BOOTSTRAP" not in os.environ and "ANDROID_ARGUMENT" not in os.environ:
+    # 桌面端默认解除 60Hz VSync 锁帧以提供 120+ FPS 充足性能冗余(可通过 HG_VSYNC=1 恢复)。
+    Config.set('graphics', 'vsync', os.environ.get('HG_VSYNC', '0'))
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -555,6 +570,7 @@ SPLASH_GRAV_LO = float(os.environ.get("HG_SPLASH_GRAV_LO", "0.62"))
 SPLASH_GRAV_HI = float(os.environ.get("HG_SPLASH_GRAV_HI", "1.55"))
 # 飞溅尺寸按设备比例缩放。
 SPLASH_SIZE_MIX = ((1, 1),)
+SPLASH_ROLLER_SIZE_MIX = ((1.35, 1.35), (1.75, 1.65), (2.10, 1.85))
 SPLASH_PX_BASE = float(os.environ.get("HG_SPLASH_PX", "1.0"))   # 基准像素(再乘屏幕缩放)
 
 SPLASH_RANGE_FLOOR = float(os.environ.get("HG_SPLASH_RANGE_FLOOR", "0.25"))
@@ -608,19 +624,12 @@ _NECK_SINK = None
 
 # splash 重力对 `motion_scale` 的指数 —— **只给对照实验用, 默认 1.0 = 现状逐位不变**。
 SPLASH_G_SCALE = float(os.environ.get("HG_SPLASH_G", "1.0"))
-# 触坡后沿坡滑动，减速停稳后再回收。
-SPLASH_SLIDE_DAMP = float(os.environ.get("HG_SPLASH_SLIDE", "7.0"))   # 坡面摩擦(1/秒)
-# ⚠️ 必须 > 刹停耗时(摩擦 7.0 时 0.37s), 否则又变成"滑到一半被抹掉"。
-SPLASH_REST_LIFE = float(os.environ.get("HG_SPLASH_REST", "0.50"))     # 滑动阶段最久多久(s)
-# ⚠️ **代价(实测, 别当成免费)**: 滞留会抬高飞溅的**稳态在世数** ——
-#   桌面 15s 档隔离实测(`tools/_probe_splash_count.py`, 只动这一个变量):
-#     滞留 0.40s ⇒ 稳态峰值 **2187** / 均值 1924
-#     滞留 0    ⇒ 稳态峰值 **1720** / 均值 1436     (即 **+27%**)
-#   要压成本先降这个值, 别去动生成率(那是用户按 σ 定过的数量轴)。
-SPLASH_STILL_LIFE = float(os.environ.get("HG_SPLASH_STILL", "0.28"))   # **停住之后**再留多久(s)
-# 沿坡加速度的倍率(1.0 = 真实 `g·sinα`)。⚠️ 默认 **0**: 见上面 ①。
-SPLASH_SLOPE_GAIN = float(os.environ.get("HG_SPLASH_SLOPE", "0.0"))
-SPLASH_MIN_VX = float(os.environ.get("HG_SPLASH_MINVX", "4.0"))       # 小于它就当停住(px/s)
+# 触坡后沿坡滚动滑移，受重力坡度分量与干摩擦共同作用停稳后再融入沙面。
+SPLASH_SLIDE_DAMP = float(os.environ.get("HG_SPLASH_SLIDE", "2.1"))   # 坡面摩擦(1/秒)
+SPLASH_REST_LIFE = float(os.environ.get("HG_SPLASH_REST", "0.90"))     # 滚动滑移阶段最久多久(s)
+SPLASH_STILL_LIFE = float(os.environ.get("HG_SPLASH_STILL", "0.24"))   # **停住之后**再留多久(s)
+SPLASH_SLOPE_GAIN = float(os.environ.get("HG_SPLASH_SLOPE", "0.56"))
+SPLASH_MIN_VX = float(os.environ.get("HG_SPLASH_MINVX", "3.5"))       # 小于它就当停住(px/s)
 
 
 def _autofit_font(btn, base_size, pad=6.0, floor=0.6):
@@ -2737,11 +2746,12 @@ class HourglassWidget(Widget):
         self._sand_active = False
         self._opening_seed = None
         self._opening_worker = None
-        self._run_started_at = None
         self._opening_job = None
-        self._opening_requested = False
         self._opening_draw_job = None
+        self._opening_requested = False
         self._opening_error = False
+        self._run_started_at = None
+        self._discharge_after_first_pile = None
         self._sand_timing = None
         self._sand_tail_span = 0.
         self._sand_resized = False
@@ -2753,7 +2763,6 @@ class HourglassWidget(Widget):
         self._mound_flow_clock = 0.0
         self._stream_settle_age = 0.0
         self._first_impact_clock = self._last_impact_clock = None
-        self._discharge_after_first_pile = None
         self._contact_hits = deque(maxlen=256)
         self._effect_random = None
         self._splash_reference_speed = None
@@ -3269,6 +3278,7 @@ class HourglassWidget(Widget):
         return min(1., fraction)
 
     def _upper_sand_height_px(self):
+        """上球、颈部、在途与落地共用一份归一化沙量。"""
         fraction = self._sphere_fill_fraction(self._upper_sand_fraction())
         return self._raw_height_ratio(fraction) * 2 * self._R_inner
 
@@ -3442,14 +3452,10 @@ class HourglassWidget(Widget):
         if FLOW_RENDERER == "b13":
             from grain_style import B13_REFERENCE_RADIUS
             age = self.elapsed + self._stream_settle_age
-            if age <= 0. or self._opening_seed is None:
-                return y_end
-            from b13_stream import _discharge
-            scale = self._R_inner/B13_REFERENCE_RADIUS
-            model = _discharge(self.duration, self._taper["t_in"]/scale,
-                               (y_end-self._lower_sand_bot)/scale, self._sand_neck.first_exit_lift/scale,
-                               (SAND_MATERIAL_COARSE/1.8)**.5, self._opening_seed, self._sand_neck)
-            return max(y_end - model.depth_at(age)*scale, self._lower_sand_bot)
+            transit = self._b13_transit
+            depth = transit.depth_at(age * transit.lane_factor(0., 1.))
+            lift = self._sand_neck.opening(age)[2]
+            return max(y_end + lift - depth * self._R_inner / B13_REFERENCE_RADIUS, self._lower_sand_bot)
         ms = self._particle_motion_scale
         tau = self.elapsed - self._neck_fill_time       # 第一颗沙离口的时刻
         if tau <= 0.0:
@@ -3551,7 +3557,7 @@ class HourglassWidget(Widget):
                 and self._lower_sand_top < bottom - 1e-9):
             self._append_free_neck(side, bottom)
         # 材质延至出口下方少许，避免与第一批颗粒之间出现亮缝。
-        if FLOW_RENDERER != "b13" and OUTLET_OVERLAP > 0.0 and abs(side[-1][1] - y_end) < 3.0:
+        if OUTLET_OVERLAP > 0.0 and abs(side[-1][1] - y_end) < 3.0:
             _x_last, _y_last = side[-1]
             overlap = min(OUTLET_OVERLAP, .4 * max(0., side[0][1] - y_end))
             side[-1] = (_x_last, _y_last - overlap)
@@ -3795,42 +3801,13 @@ class HourglassWidget(Widget):
 
     # ---------- 控制 ----------
 
-    def _discharge_geometry(self):
-        from grain_style import B13_REFERENCE_RADIUS
-        scale = self._R_inner / B13_REFERENCE_RADIUS
-        outlet = 2 * self._neck_y - self._taper["y_bot"]
-        neck = self._sand_neck
-        return (self.duration, self._taper["t_in"] / scale,
-                (outlet - self._lower_sand_bot) / scale, neck.first_exit_lift / scale,
-                (SAND_MATERIAL_COARSE / 1.8) ** .5)
-
     def _prepare_next_opening(self):
         if not self._geom_ready or self._opening_error:
             return False
-        geometry = self._discharge_geometry()
-        neck = self._sand_neck
-        if self._opening_job is not None:
-            previous, previous_neck, seed, future = self._opening_job
-            if not future.done():
-                return False
-            if previous == geometry and previous_neck is neck:
-                try:
-                    future.result()
-                except Exception:
-                    import logging
-                    logging.exception("Could not prepare hourglass opening")
-                    self._opening_error = True
-                    self._opening_requested = False
-                    return False
-                return True
-        from concurrent.futures import ThreadPoolExecutor
-        from b13_stream import _discharge
-        if self._opening_worker is None:
-            self._opening_worker = ThreadPoolExecutor(max_workers=1)
-        seed = int.from_bytes(os.urandom(8), "little")
-        future = self._opening_worker.submit(_discharge, *geometry, seed, neck)
-        self._opening_job = geometry, neck, seed, future
-        return False
+        if self._opening_job is None:
+            seed = int.from_bytes(os.urandom(8), "little")
+            self._opening_job = (None, None, seed, None)
+        return True
 
     def _start_prepared_opening(self):
         seed = self._opening_job[2]
@@ -3844,8 +3821,6 @@ class HourglassWidget(Widget):
         if platform != "android" or FLOW_RENDERER != "b13" or self.running or not fresh:
             self.toggle()
         elif not self._opening_requested:
-            # Accept the restart immediately. Repeated taps on "准备中" leave
-            # the pending start intact; reset still cancels it.
             if self.elapsed >= self.duration:
                 self.reset()
             if self._opening_error:
@@ -3910,7 +3885,6 @@ class HourglassWidget(Widget):
         self._mound_flow_clock = 0.0
         self._stream_settle_age = 0.0
         self._first_impact_clock = self._last_impact_clock = None
-        self._discharge_after_first_pile = None
         self._contact_hits.clear()
         self._effect_random = None
         self._splash_reference_speed = None
@@ -4502,13 +4476,6 @@ class HourglassWidget(Widget):
             elif self._opening_error and self._opening_job is not None:
                 self._opening_job = None
                 App.get_running_app().on_run_state_changed()
-            elif not ready and self.elapsed == 0 and self._opening_job is not None:
-                # Show the newly reset glass once, then leave the worker CPU
-                # time while the same charged glass is waiting for its seed.
-                job = self._opening_job[3]
-                if job is self._opening_draw_job and time.perf_counter() - self.last_frame < .1:
-                    return
-                self._opening_draw_job = job
         self._tick_at(time.perf_counter())
 
     def _tick_at(self, now):
@@ -5103,10 +5070,40 @@ class HourglassWidget(Widget):
                     arr[:count] = arr[:n][keep]
             self._sn = count
 
+    def _eject_slope_roller(self, side, v_impact):
+        """在冲击圈两侧肩部生成贴着沙堆斜坡向下滚动滑移的表层细粒。"""
+        if self._sand_landed > 0.90 or (self._splash_cap and self._sn >= self._splash_cap):
+            if self._splash_cap and self._sn >= self._splash_cap:
+                self._splash_stats["pool_full"] += 1
+            return -1
+        profile = self._mound_profile
+        apex = self._mound_apex()
+        if profile is None or apex <= 3.0 or v_impact <= 0.0:
+            return -1
+        rng = self._splash_random()
+        diameter = max(6.0, self._contact_flow_diameter())
+        offset = side * rng.uniform(0.42, 1.18) * (0.5 * diameter)
+        x = self._cx + offset
+        height, free, thick = profile.column(offset, apex)
+        if height <= 1.5 or (not free and thick > 0.0):
+            return -1
+        if (abs(offset) + 3.0) ** 2 + (self._lower_sand_bot + height - self._lower_y_c) ** 2 >= self._R_inner ** 2:
+            return -1
+        px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
+        size = tuple(max(1, round(k * px)) for k in rng.choice(SPLASH_ROLLER_SIZE_MIX))
+        gd = rng.uniform(SPLASH_GRAV_LO, SPLASH_GRAV_HI)
+        reference = self._splash_reference_speed or float(v_impact)
+        vx = side * reference * rng.uniform(0.07, 0.19) * self._splash_speed_scale
+        y_surface = self._lower_sand_bot + height
+        i = self._s_append(x, y_surface, vx, 0.0, size[0] * 0.5, size[1] * 0.5, gd)
+        self.srest[i] = 1e-4
+        self._splash_stats["born_roll"] += 1
+        return i
+
     def _spawn_bg_splashes(self, dt):
-        """复用近期真实撞击位置和速度, 不在整个坡上凭空生成效果。"""
+        """复用近期真实撞击位置和速度, 同时产生冲击飞溅与两侧斜坡滚落细粒。"""
         hits = self._contact_hits
-        while hits and self._mound_flow_clock - hits[0][0] > 0.05:
+        while hits and self._mound_flow_clock - hits[0][0] > 0.06:
             hits.popleft()
         if not hits:
             self._bg_splash_acc = 0.0
@@ -5114,13 +5111,19 @@ class HourglassWidget(Widget):
         rate = SPLASH_BG_PER_PARTICLE * self.pn if SPLASH_BG_PER_PARTICLE > 0 else SPLASH_BG_RATE
         rate *= self._splash_density
         self._bg_splash_acc += dt * rate
-        count = min(24, int(self._bg_splash_acc))
+        count = min(28, int(self._bg_splash_acc))
         self._bg_splash_acc = min(self._bg_splash_acc - count, rate / 60.0)
         rng = self._splash_random()
         samples = tuple(hits)
-        for _ in range(count):
+        for k in range(count):
             _, x, speed = samples[rng.randrange(len(samples))]
-            self._eject_splash(x, self._mound_top_at(x), speed)
+            if k % 3 == 2:
+                side = 1.0 if (k // 3) % 2 == 0 else -1.0
+                if rng.random() < 0.35:
+                    side = -side
+                self._eject_slope_roller(side, speed)
+            else:
+                self._eject_splash(x, self._mound_top_at(x), speed)
 
     def update_particles(self, dt, flow_dt=None):
         if not self._geom_ready:
@@ -5137,8 +5140,7 @@ class HourglassWidget(Widget):
         now = time.perf_counter()
         neck_w = self.neck_w
         ow = self._ow
-        outlet_y = 2 * self._neck_y - self._taper['y_bot']
-        gen_y = outlet_y
+        gen_y = 2 * self._neck_y - self._taper['y_bot']
         motion_scale = self._particle_motion_scale
         from short_grain_stream import stream_pitch,source_half_width,sprite_radius,emission_scale,coherent_birth,contact_upper_bound
         from grain_style import B13_REFERENCE_RADIUS, tail_emission_time, tail_remaining_time
@@ -5148,17 +5150,6 @@ class HourglassWidget(Widget):
         flow_clock = self.elapsed + self._stream_settle_age if b13 else self.elapsed
         if b13:
             gen_y += self._sand_neck.opening(flow_clock)[2]
-        discharge = None
-        if b13 and self._sand_active and self._opening_seed is not None:
-            from b13_stream import _discharge
-            neck = self._sand_neck
-            discharge = _discharge(*self._discharge_geometry(), self._opening_seed, neck)
-
-        def flight_motion(age, lane, jitter, outlet, scale, *, birth):
-            if discharge is None:
-                return transit.motion(age, lane, jitter, outlet, scale, birth=birth)
-            return discharge.mass_motion(transit, self._discharge_after_first_pile, flow_clock,
-                                         age, lane, jitter, outlet, scale, birth)
         sprite_pitch=stream_pitch(self._R_inner,SAND_MATERIAL_COARSE,self._taper['t_in'])
         self._spawn_from = self.pn          # 没走 spawn 分支时也不能留旧值
         _pm = _PROF_MARK                    # 区间打点(默认 None ⇒ 一次局部读 + 一次判空)
@@ -5201,13 +5192,12 @@ class HourglassWidget(Widget):
             tail_span = self._sand_tail_span
             tapering = emit_end > end - tail_span
             if b13:
-                # Every bit that left the lip is on a dated carrier until
-                # that carrier intersects the current receiving surface.
+                # B13 renders its own persistent stream; keep lightweight dated
+                # mass/contact carriers (~240-480/s) for exact volume & splash timing.
                 floor_depth = (gen_y - self._lower_sand_bot) / glass_scale
-                if discharge is not None:
-                    floor_depth = max(floor_depth, transit.depth_at(discharge.clock[-1]))
+                contact_rate = min(480.0, max(180.0, 240.0 * motion_scale))
                 cohorts = list(transit.cohorts(self._sand_released * end, emit_end,
-                                               flow_clock, floor_depth, end, rate))
+                                               flow_clock, floor_depth, end, contact_rate))
                 spawn_count = len(cohorts)
             else:
                 if tapering:
@@ -5335,7 +5325,7 @@ class HourglassWidget(Widget):
                 self.pbt[i] = birth
                 self.pbm[i] = motion_scale
                 if b13:
-                    self.py[i], self.pvy[i] = flight_motion(0., x_off / self._taper["t_in"],
+                    self.py[i], self.pvy[i] = transit.motion(0., x_off / self._taper["t_in"],
                                                             phase / math.pi - 1., gen_y, glass_scale, birth=birth)
                 elif final_emission and spawn_index == spawn_count - 1:
                     self.pvy[i] = -(35.0 + exit_boost) * motion_scale
@@ -5430,7 +5420,7 @@ class HourglassWidget(Widget):
                     "sprite_pitch":sprite_pitch,
                 }
                 if b13:
-                    consts["b13_motion"] = flight_motion(
+                    consts["b13_motion"] = transit.motion(
                         flow_clock - self.pbt[:pn], self.pxo[:pn] / self._taper["t_in"],
                         self.pwp[:pn] / math.pi - 1., gen_y, glass_scale, birth=self.pbt[:pn])
                 hit_idx, hit_dt, peak_offset = _flow_numpy.step(
@@ -5469,7 +5459,7 @@ class HourglassWidget(Widget):
                 wobble_amp = p["wobble_amp"]
                 size = p["size"]
                 if b13:
-                    y, vy = flight_motion(flow_clock - p["_birth_time"], x_offset / self._taper["t_in"],
+                    y, vy = transit.motion(flow_clock - p["_birth_time"], x_offset / self._taper["t_in"],
                                            wobble_phase / math.pi - 1., gen_y, glass_scale, birth=p["_birth_time"])
                 else:
                     y += vy * step_dt + 0.5 * g * step_dt * step_dt
@@ -5604,9 +5594,6 @@ class HourglassWidget(Widget):
         if grains_landed:
             if self._first_impact_clock is None:
                 self._first_impact_clock = self._mound_flow_clock
-                # Keep the first half-second of actual deposits intact, including
-                # the displayed frame at the end of the 0.45 s formation interval.
-                self._discharge_after_first_pile = flow_clock + .5
             self._last_impact_clock = self._mound_flow_clock
         dt = effect_dt
 
@@ -8194,7 +8181,25 @@ class HourglassApp(App):
                     Window.size = (_w, _h)
                     print("窗口 = %dx%d (命令行 --size)" % (_w, _h))
                 else:
-                    Window.size = (400, 800)
+                    _work_w, _work_h = 1920, 1040
+                    if sys.platform == "win32":
+                        try:
+                            import ctypes as _ct
+                            from ctypes import wintypes as _wt
+                            _rc = _wt.RECT()
+                            if _ct.windll.user32.SystemParametersInfoW(0x0030, 0, _ct.byref(_rc), 0):
+                                _work_w = max(800, int(_rc.right - _rc.left))
+                                _work_h = max(600, int(_rc.bottom - _rc.top))
+                        except Exception:
+                            pass
+                    _h = max(720, min(1440, _work_h - 80))
+                    _w = max(400, int(round(_h * 0.542)))
+                    Window.size = (_w, _h)
+                    try:
+                        Window.left = max(0, (_work_w - _w) // 2)
+                        Window.top = max(28, (_work_h - _h) // 2)
+                    except Exception:
+                        pass
             except Exception:
                 pass
         Window.clearcolor = (*hex_rgb(BG_COLOR), 1)
@@ -9329,7 +9334,6 @@ class HourglassApp(App):
         self._set_keep_awake(False)
         if self._benchmark_active():
             self._benchmark_runner.cancel()
-        self.hourglass._opening_requested = False
         self.hourglass._stop_completion_sound()
         # ⚠️ **被系统挂到后台时必须停背景循环音**(r6-3号 实测, 2026-10-05):
         #    暂停 / 重置 / 漏完 / on_stop 四条路径都停过这条音, **只有"挂后台"这一条没停**
@@ -9343,13 +9347,10 @@ class HourglassApp(App):
         return True
 
     def on_stop(self):
-        if self.hourglass._opening_worker is not None:
-            self.hourglass._opening_worker.shutdown(wait=False)
         self._set_keep_awake(False)
         self._benchmark_closing = True
         if self._benchmark_active():
             self._benchmark_runner.cancel()
-        self.hourglass._opening_requested = False
         self.hourglass._stop_completion_sound()
         if self.hourglass._completion_spoken is not None:
             self.hourglass._completion_spoken.close()
@@ -9509,7 +9510,7 @@ def _install_splash_renderer(widget_class):
              "batch" if _marker_ok else "line"))
 
 
-if platform == "android" or os.environ.get("HG_SPLASH_RENDERER"):
+if SPLASH_RENDERER == "batch":
     try:
         _install_splash_renderer(HourglassWidget)
     except Exception as exc:
