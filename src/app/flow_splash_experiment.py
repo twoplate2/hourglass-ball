@@ -67,15 +67,16 @@ void main(void) {
 }
 """
 
-# Only the splash layer uses a second byte texture. Neck and marker batches
-# keep their original four-texel bounds layout and original vertex shader.
+# Only the splash layer uses a second byte texture and soft circular grain shading.
+# Neck and marker batches keep their original four-texel bounds layout and shaders.
 TINT_VERTEX_SHADER = VERTEX_SHADER.replace(
     "uniform sampler2D bounds;",
-    "uniform sampler2D bounds;\nuniform sampler2D tints;\nuniform float tint_step;"
+    "uniform sampler2D bounds;\nuniform sampler2D tints;\nuniform float tint_step;\nvarying vec2 v_local;"
 ).replace(
     "frag_color = color * vec4(1.0, 1.0, 1.0, opacity);",
     "float slot = floor(vTexCoords0.x / (texel_step * 4.0));\n"
     "    vec4 tint = texture2D(tints, vec2((slot + 0.5) * tint_step, 0.5));\n"
+    "    v_local = vec2(mod(sel, 2.0), floor(sel * 0.5)) * 2.0 - 1.0;\n"
     "    frag_color = color * tint * vec4(1.0, 1.0, 1.0, opacity);"
 )
 
@@ -98,7 +99,18 @@ def _tint_bytes(colours, count):
 def _tint_context():
     context = RenderContext(use_parent_projection=True, use_parent_modelview=True)
     context.shader.vs = TINT_VERTEX_SHADER
-    context.shader.fs = FRAGMENT_SHADER
+    context.shader.fs = """
+$HEADER$
+varying vec2 v_local;
+void main(void) {
+    float r = length(v_local);
+    if (r >= 1.0) discard;
+    float alpha = 1.0 - smoothstep(0.36, 1.0, r);
+    float facet = 0.11 * clamp(dot(v_local, vec2(-0.48, 0.68)), -1.0, 1.0);
+    vec3 rgb = clamp(frag_color.rgb + vec3(facet), 0.0, 1.0);
+    gl_FragColor = vec4(rgb, frag_color.a * alpha);
+}
+"""
     if not context.shader.success:
         raise RuntimeError("coloured splash batch shader failed to compile")
     context[TEXEL_STEP_UNIFORM] = TEXEL_STEP

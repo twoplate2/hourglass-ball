@@ -14,9 +14,17 @@ B13_LIP_SPEED = 21.0
 B13_SPEED_SCATTER = 3.0
 B13_SPEED_GAIN = 200.0
 B13_RAMP_SECONDS = 3.0
-# Reference outlet speed in the 417.69 px inner-diameter glass.
-B13_TEXTURE_SPEED = 96.0
-B13_BASE_GRAVITY = 420.0
+# Reference outlet speed in the 417.69 px inner-diameter glass (reserved for
+# upper-reservoir texture normalization; do not couple to free-jet release speed).
+B13_TEXTURE_SPEED = 80.0
+# Gentle slow-start release & comfortable gravity (~2.12s full fall for >=10s).
+STREAM_RELEASE_SPEED = 15.0
+STREAM_GRAVITY = 160.0
+B13_BASE_GRAVITY = STREAM_GRAVITY
+# Spatial vena-contracta contraction scale (decoupled from slow release speed
+# so the jet narrows gracefully over 50-180 px instead of pinching at the lip).
+STREAM_CONTRACT_SPEED = 88.0
+STREAM_CONTRACT_GRAVITY = 380.0
 
 
 def _unit_interval(x):
@@ -24,22 +32,26 @@ def _unit_interval(x):
 
 
 def time_scale_for_duration(duration):
-    """Smooth time multiplier: 1.0 for >=30s timers, brisk for short 1s-20s timers."""
+    """Unified gravity pace: 1.0 for all >=10s timers (~2.12s fall), C1-smooth fallback for <10s."""
     d = max(0.5, float(duration))
-    if d >= 30.0:
+    if d >= 10.0:
         return 1.0
-    base = (d ** -1.12) - (30.0 ** -1.12)
-    return 1.0 + 3.88 * base
+    u = (10.0 - d) / 9.0
+    return 1.0 + 1.72 * (u ** 2) + 3.35 * (u ** 8)
 
 
 def stream_core_width_ratio(depth):
     """Gravity-accelerated vena-contracta width ratio w_core(z) in (0.64, 1.0]."""
     if _np is not None and getattr(depth, "ndim", 0):
         z = _np.maximum(0.0, depth)
-        v_ratio = B13_TEXTURE_SPEED / _np.sqrt(B13_TEXTURE_SPEED ** 2 + 2.0 * B13_BASE_GRAVITY * z)
+        v_ratio = STREAM_CONTRACT_SPEED / _np.sqrt(
+            STREAM_CONTRACT_SPEED ** 2 + 2.0 * STREAM_CONTRACT_GRAVITY * z
+        )
         return 0.64 + 0.36 * (v_ratio ** 0.58)
     z = max(0.0, float(depth))
-    v_ratio = B13_TEXTURE_SPEED / math.sqrt(B13_TEXTURE_SPEED ** 2 + 2.0 * B13_BASE_GRAVITY * z)
+    v_ratio = STREAM_CONTRACT_SPEED / math.sqrt(
+        STREAM_CONTRACT_SPEED ** 2 + 2.0 * STREAM_CONTRACT_GRAVITY * z
+    )
     return 0.64 + 0.36 * (v_ratio ** 0.58)
 
 
@@ -80,8 +92,8 @@ class B13Transit(NamedTuple):
     @lru_cache(maxsize=32)
     def for_glass(cls, duration, half):
         scale = time_scale_for_duration(duration)
-        v0 = B13_TEXTURE_SPEED * scale
-        gravity = B13_BASE_GRAVITY * scale * scale
+        v0 = STREAM_RELEASE_SPEED * scale
+        gravity = STREAM_GRAVITY * scale * scale
         short = _unit_interval((5.0 - duration) / 4.0)
         return cls(v0, gravity, 0.12 * short * short)
 

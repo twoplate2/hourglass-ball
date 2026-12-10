@@ -20,16 +20,16 @@ def transit_for(duration):
 class OpeningTests(unittest.TestCase):
     def test_leading_edge_accelerates_smoothly_across_reference_glass(self):
         floor = 2.0 * B13_REFERENCE_RADIUS
-        for duration in (30.0, 50.0, 6000.0):
+        for duration in (10.0, 15.0, 30.0, 50.0, 6000.0):
             with self.subTest(duration=duration):
                 transit = transit_for(duration)
-                ages = np.linspace(0.0, 1.2, 25)
+                ages = np.linspace(0.0, 2.0, 25)
                 depths = transit.depth_at(ages)
                 self.assertEqual(depths[0], 0.0)
                 self.assertTrue(np.all(np.diff(depths) > 0.0))
                 self.assertTrue(np.all(np.diff(np.diff(depths)) > 0.0))
                 arrival = transit.age_at(floor)
-                self.assertTrue(1.05 < arrival < 1.35)
+                self.assertTrue(2.05 < arrival < 2.35)
 
     def test_first_contact_and_carrier_speed_share_the_same_motion(self):
         transit = transit_for(6000.0)

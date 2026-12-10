@@ -363,7 +363,7 @@ def visible_splash_sizes(count,xs,ys,hws,hhs,carve_vertices,floor,*,draw_scale=1
 
 
 def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
-                   carve_vertices,floor,base,light,grain,*,contact=None):
+                   carve_vertices,floor,base,light,grain,*,contact=None,svxs=None):
     """Keep bright airborne grains; merge supported grains into the pile palette.
 
     Gravity variation is immutable for a grain, including after array compaction.
@@ -389,8 +389,20 @@ def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
                 radial=max(0., min(1., (half-abs(xs[i]-center))/max(1.,.25*half)))
                 vertical=max(0., 1.-gap/(3.*max(1.,half_heights[i])))
                 blend=max(blend,contact_strength*radial*vertical)
-            detail=((seeds[i]*997.0)%1.0-.5)*.048*strength
+            seed_u=(seeds[i]*997.0)%1.0
+            detail=(seed_u-.5)*.048*strength
             rgb=[max(0.0,min(1.0,base[k]+detail)) for k in range(3)]
+            if svxs is not None and rests[i]>0.0 and stills[i]<=0.0:
+                speed=abs(svxs[i])
+                if speed>6.0:
+                    roll_e=min(1.0,(speed-6.0)/38.0)
+                    glint=seed_u-.42
+                    if glint>=0.0:
+                        lift=roll_e*(0.32+0.68*glint)
+                        rgb=[max(0.0,min(1.0,rgb[k]+(light[k]-rgb[k])*lift+0.055*roll_e*glint)) for k in range(3)]
+                    else:
+                        shade=roll_e*(-glint)*0.34
+                        rgb=[max(0.0,min(1.0,rgb[k]-shade)) for k in range(3)]
             result.append(tuple(round(max(0.0,min(1.0,light[k]+(rgb[k]-light[k])*blend))*255)
                                 for k in range(3))+(255,))
         return result
@@ -405,8 +417,23 @@ def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
         radial=np.clip((half-np.abs(x-center))/max(1.,.25*half),0.,1.)
         vertical=np.clip(1.-np.maximum(0.,y-surface)/(3.*np.maximum(1.,hh)),0.,1.)
         blend=np.maximum(blend,contact_strength*radial*vertical)
-    detail=((seed*997.0)%1.0-.5)*.048*strength
+    seed_u=(seed*997.0)%1.0
+    detail=(seed_u-.5)*.048*strength
     ground=np.clip(np.asarray(base)[None,:]+detail[:,None],0.0,1.0)
+    if svxs is not None:
+        vx=np.abs(np.asarray(svxs[:count],dtype=np.float64))
+        rolling=(rest>0.0)&(still<=0.0)&(vx>6.0)
+        if np.any(rolling):
+            roll_e=np.clip((vx[rolling]-6.0)/38.0,0.0,1.0)
+            glint=seed_u[rolling]-.42
+            bright=glint>=0.0
+            g_roll=ground[rolling]
+            light_arr=np.asarray(light)[None,:]
+            pos_g=np.maximum(0.0,glint)
+            lift=(roll_e*(0.32+0.68*pos_g))[:,None]
+            bright_rgb=np.clip(g_roll+(light_arr-g_roll)*lift+(0.055*roll_e*pos_g)[:,None],0.0,1.0)
+            dark_rgb=np.clip(g_roll-(roll_e*np.maximum(0.0,-glint)*0.34)[:,None],0.0,1.0)
+            ground[rolling]=np.where(bright[:,None],bright_rgb,dark_rgb)
     rgb=np.asarray(light)[None,:]+(ground-np.asarray(light)[None,:])*blend[:,None]
     rgba=np.empty((count,4),dtype=np.uint8)
     rgba[:,:3]=np.rint(np.clip(rgb,0.0,1.0)*255).astype(np.uint8)

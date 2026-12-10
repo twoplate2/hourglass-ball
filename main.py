@@ -501,7 +501,7 @@ CONTACT_TABLE_N = 257
 MOUND_ROUGH_FRAC = 0.004    # 粗糙幅度 = 0.004 × 直径
 MOUND_ROUGH_SEED = 20261004 # **固定** seed: 整轮不重抽(逐帧重抽 = 1.60/1.61 的"原地闪现"教训)
 # 背景飞溅和直接命中的飞溅分别计量。
-SPLASH_BG_RATE = float(os.environ.get("HG_SPLASH_BG", "600"))
+SPLASH_BG_RATE = float(os.environ.get("HG_SPLASH_BG", "760"))
 SPLASH_HIT_CHANCE = 0.50
 # 同口径仍用同一水位; 超细颈部按有效内宽缩放, 不按上球剩余量减弱。
 #   曾按 `∝ 在途主流粒子数` 做过(比例跨 14 倍 → 4.2 倍), 但那必然让长周期变少(50s 只剩 45%)
@@ -570,7 +570,7 @@ SPLASH_GRAV_LO = float(os.environ.get("HG_SPLASH_GRAV_LO", "0.62"))
 SPLASH_GRAV_HI = float(os.environ.get("HG_SPLASH_GRAV_HI", "1.55"))
 # 飞溅尺寸按设备比例缩放。
 SPLASH_SIZE_MIX = ((1, 1),)
-SPLASH_ROLLER_SIZE_MIX = ((1.35, 1.35), (1.75, 1.65), (2.10, 1.85))
+SPLASH_ROLLER_SIZE_MIX = ((0.92, 0.92), (1.12, 1.08), (1.32, 1.24))
 SPLASH_PX_BASE = float(os.environ.get("HG_SPLASH_PX", "1.0"))   # 基准像素(再乘屏幕缩放)
 
 SPLASH_RANGE_FLOOR = float(os.environ.get("HG_SPLASH_RANGE_FLOOR", "0.25"))
@@ -625,11 +625,11 @@ _NECK_SINK = None
 # splash 重力对 `motion_scale` 的指数 —— **只给对照实验用, 默认 1.0 = 现状逐位不变**。
 SPLASH_G_SCALE = float(os.environ.get("HG_SPLASH_G", "1.0"))
 # 触坡后沿坡滚动滑移，受重力坡度分量与干摩擦共同作用停稳后再融入沙面。
-SPLASH_SLIDE_DAMP = float(os.environ.get("HG_SPLASH_SLIDE", "2.1"))   # 坡面摩擦(1/秒)
-SPLASH_REST_LIFE = float(os.environ.get("HG_SPLASH_REST", "0.90"))     # 滚动滑移阶段最久多久(s)
-SPLASH_STILL_LIFE = float(os.environ.get("HG_SPLASH_STILL", "0.24"))   # **停住之后**再留多久(s)
-SPLASH_SLOPE_GAIN = float(os.environ.get("HG_SPLASH_SLOPE", "0.56"))
-SPLASH_MIN_VX = float(os.environ.get("HG_SPLASH_MINVX", "3.5"))       # 小于它就当停住(px/s)
+SPLASH_SLIDE_DAMP = float(os.environ.get("HG_SPLASH_SLIDE", "1.05"))   # 坡面摩擦(1/秒)
+SPLASH_REST_LIFE = float(os.environ.get("HG_SPLASH_REST", "1.45"))     # 滚动滑移阶段最久多久(s)
+SPLASH_STILL_LIFE = float(os.environ.get("HG_SPLASH_STILL", "0.22"))   # **停住之后**再留多久(s)
+SPLASH_SLOPE_GAIN = float(os.environ.get("HG_SPLASH_SLOPE", "0.78"))
+SPLASH_MIN_VX = float(os.environ.get("HG_SPLASH_MINVX", "3.0"))       # 小于它就当停住(px/s)
 
 
 def _autofit_font(btn, base_size, pad=6.0, floor=0.6):
@@ -2992,11 +2992,7 @@ class HourglassWidget(Widget):
         # Full-strength splash is calibrated to the five-second reference cup.
         widest_inner = max(1.0, self._neck_width_for_duration(WIDE_PERIOD) - ow)
         narrowest_inner = max(1.0, narrowest - ow)
-        self._splash_density = max(0.15, min(1.5, 1.5 * (t_in / widest_inner)))
-        if FLOW_RENDERER == "b13":
-            # Only a fraction of real contacts throw visible loose grains.
-            # Preserve the impact speed and the full density of the falling jet.
-            self._splash_density *= .62
+        self._splash_density = max(0.32, min(1.5, 1.5 * (t_in / widest_inner)))
         self._splash_cap = max(1, round(SPLASH_MAX * self._splash_density)) if SPLASH_MAX else 0
         width_fraction = max(0.0, min(1.0, (t_in - narrowest_inner)
                                      / max(1e-9, widest_inner - narrowest_inner)))
@@ -3454,8 +3450,7 @@ class HourglassWidget(Widget):
             age = self.elapsed + self._stream_settle_age
             transit = self._b13_transit
             depth = transit.depth_at(age * transit.lane_factor(0., 1.))
-            lift = self._sand_neck.opening(age)[2]
-            return max(y_end + lift - depth * self._R_inner / B13_REFERENCE_RADIUS, self._lower_sand_bot)
+            return max(y_end - depth * self._R_inner / B13_REFERENCE_RADIUS, self._lower_sand_bot)
         ms = self._particle_motion_scale
         tau = self.elapsed - self._neck_fill_time       # 第一颗沙离口的时刻
         if tau <= 0.0:
@@ -5070,19 +5065,68 @@ class HourglassWidget(Widget):
                     arr[:count] = arr[:n][keep]
             self._sn = count
 
+    def _eject_impact_churn(self, side, v_impact):
+        """在冲击坑口两侧与上坡肩部激起贴坡低掠的翻腾滚跳碎粒，落回坡面后顺坡滚落。"""
+        if self._sand_landed > 0.92 or (self._splash_cap and self._sn >= self._splash_cap):
+            if self._splash_cap and self._sn >= self._splash_cap:
+                self._splash_stats["pool_full"] += 1
+            return -1
+        profile = self._mound_profile
+        apex = self._mound_apex()
+        if profile is None or apex <= 2.0 or v_impact <= 0.0:
+            return -1
+        rng = self._splash_random()
+        diameter = max(6.0, self._contact_flow_diameter())
+        # Half of churn launches right at the crater rim; half skips gently down the upper slope.
+        saltate = rng.random() < 0.55 and apex > 18.0
+        if saltate:
+            slope_reach = min(0.62 * self._R_inner, max(1.4 * diameter, apex * 1.15))
+            offset = side * rng.uniform(0.55 * diameter, slope_reach)
+        else:
+            offset = side * rng.uniform(0.35, 1.15) * (0.5 * diameter)
+        x = self._cx + offset
+        height, free, thick = profile.column(offset, apex)
+        if not free and thick > 0.0:
+            return -1
+        y_surface = self._lower_sand_bot + height
+        px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
+        kw, kh = rng.choice(SPLASH_ROLLER_SIZE_MIX)
+        hw, hh = max(0.45, 0.5 * kw * px), max(0.45, 0.5 * kh * px)
+        gd = rng.uniform(SPLASH_GRAV_LO, SPLASH_GRAV_HI)
+        reference = self._splash_reference_speed or float(v_impact)
+        if saltate:
+            # Low grazing hop hugging the cone slope so downhill rolling cascade is vivid.
+            speed = reference * rng.uniform(0.18, 0.36) * self._splash_speed_scale
+            angle = rng.uniform(math.radians(66.0), math.radians(84.0))
+        else:
+            speed = reference * rng.uniform(0.16, 0.34) * self._splash_speed_scale
+            angle = rng.uniform(math.radians(46.0), math.radians(76.0))
+        vx = side * math.sin(angle) * speed
+        vy = math.cos(angle) * speed
+        scale = self._particle_motion_scale
+        gravity = 450.0 * (scale * scale if SPLASH_G_SCALE >= 1.0
+                           else scale ** SPLASH_G_SCALE) * gd
+        roof = self._lower_sand_bot + profile.bounds(offset)[1]
+        lift = min(hh + 1.1, max(0.0, roof - y_surface - hh))
+        clearance = max(0.0, roof - y_surface - lift - hh)
+        vy = min(vy, math.sqrt(2.0 * gravity * clearance))
+        i = self._s_append(x, y_surface + lift, vx, vy, hw, hh, gd)
+        self._splash_stats["born_air"] += 1
+        return i
+
     def _eject_slope_roller(self, side, v_impact):
-        """在冲击圈两侧肩部生成贴着沙堆斜坡向下滚动滑移的表层细粒。"""
+        """在冲击圈两侧肩部生成贴着沙堆斜坡向下长程滚动滑移的表层细粒。"""
         if self._sand_landed > 0.90 or (self._splash_cap and self._sn >= self._splash_cap):
             if self._splash_cap and self._sn >= self._splash_cap:
                 self._splash_stats["pool_full"] += 1
             return -1
         profile = self._mound_profile
         apex = self._mound_apex()
-        if profile is None or apex <= 3.0 or v_impact <= 0.0:
+        if profile is None or apex <= 2.5 or v_impact <= 0.0:
             return -1
         rng = self._splash_random()
         diameter = max(6.0, self._contact_flow_diameter())
-        offset = side * rng.uniform(0.42, 1.18) * (0.5 * diameter)
+        offset = side * rng.uniform(0.45, 1.35) * (0.5 * diameter)
         x = self._cx + offset
         height, free, thick = profile.column(offset, apex)
         if height <= 1.5 or (not free and thick > 0.0):
@@ -5090,18 +5134,19 @@ class HourglassWidget(Widget):
         if (abs(offset) + 3.0) ** 2 + (self._lower_sand_bot + height - self._lower_y_c) ** 2 >= self._R_inner ** 2:
             return -1
         px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
-        size = tuple(max(1, round(k * px)) for k in rng.choice(SPLASH_ROLLER_SIZE_MIX))
+        kw, kh = rng.choice(SPLASH_ROLLER_SIZE_MIX)
+        hw, hh = max(0.45, 0.5 * kw * px), max(0.45, 0.5 * kh * px)
         gd = rng.uniform(SPLASH_GRAV_LO, SPLASH_GRAV_HI)
         reference = self._splash_reference_speed or float(v_impact)
-        vx = side * reference * rng.uniform(0.07, 0.19) * self._splash_speed_scale
-        y_surface = self._lower_sand_bot + height
-        i = self._s_append(x, y_surface, vx, 0.0, size[0] * 0.5, size[1] * 0.5, gd)
+        vx = side * reference * rng.uniform(0.14, 0.34) * self._splash_speed_scale
+        y_surface = self._lower_sand_bot + height + 0.35 * hh
+        i = self._s_append(x, y_surface, vx, 0.0, hw, hh, gd)
         self.srest[i] = 1e-4
         self._splash_stats["born_roll"] += 1
         return i
 
     def _spawn_bg_splashes(self, dt):
-        """复用近期真实撞击位置和速度, 同时产生冲击飞溅与两侧斜坡滚落细粒。"""
+        """复用近期真实撞击位置和速度, 同时产生抛物线飞溅、坑口翻腾与斜坡滚落细粒。"""
         hits = self._contact_hits
         while hits and self._mound_flow_clock - hits[0][0] > 0.06:
             hits.popleft()
@@ -5111,17 +5156,20 @@ class HourglassWidget(Widget):
         rate = SPLASH_BG_PER_PARTICLE * self.pn if SPLASH_BG_PER_PARTICLE > 0 else SPLASH_BG_RATE
         rate *= self._splash_density
         self._bg_splash_acc += dt * rate
-        count = min(28, int(self._bg_splash_acc))
+        count = min(36, int(self._bg_splash_acc))
         self._bg_splash_acc = min(self._bg_splash_acc - count, rate / 60.0)
         rng = self._splash_random()
         samples = tuple(hits)
         for k in range(count):
             _, x, speed = samples[rng.randrange(len(samples))]
-            if k % 3 == 2:
-                side = 1.0 if (k // 3) % 2 == 0 else -1.0
-                if rng.random() < 0.35:
-                    side = -side
+            slot = k % 10
+            side = 1.0 if (k // 2) % 2 == 0 else -1.0
+            if rng.random() < 0.35:
+                side = -side
+            if slot in (2, 6, 9):
                 self._eject_slope_roller(side, speed)
+            elif slot in (4, 8):
+                self._eject_impact_churn(side, speed)
             else:
                 self._eject_splash(x, self._mound_top_at(x), speed)
 
@@ -7036,9 +7084,9 @@ class HourglassWidget(Widget):
         inlet = self._taper["y_bot"]
         if FLOW_RENDERER == "b13" and side and self._sand_released > 0. and side[-1][1] == outlet:
             # Only the drawing overlaps a live free jet. The primed neck ends
-            # exactly at the lip before the first release.
+            # exactly at the lip before the first release, and never pulls upward.
             width, _ = side[-1]
-            overlap = min(OUTLET_OVERLAP, .4 * (side[0][1] - outlet), outlet - self._falling_front())
+            overlap = max(0.0, min(OUTLET_OVERLAP, .4 * (side[0][1] - outlet), outlet - self._falling_front()))
             side[-1] = (width, outlet - overlap)
         tail_front = (0.0, 0.0, 1.0)
         neck_fill = 1.0
@@ -7305,9 +7353,14 @@ class HourglassWidget(Widget):
         from short_grain_stream import visible_splash_sizes, splash_colours
         hws,hhs=self.srw,self.srh
         if self._sn and self._mound_carve is not None:
-            # Preserve single-pixel grains on small windows. On larger
-            # windows, reduce the area of each airborne decal.
-            draw_scale = max(.60, min(1.0, 209.0 / self._R_inner))
+            # Undo the integer round() area jump at R_inner > 210 px so 1080p PC
+            # circular splashes stay crisp and fine, while preserving <=209 px tests.
+            if self._R_inner > 209.0:
+                raw_px = max(1.0, self._R_inner / 140.0)
+                snapped = max(1.0, float(round(raw_px)))
+                draw_scale = max(0.58, min(1.0, 1.04 * raw_px / snapped))
+            else:
+                draw_scale = 1.0
             hws,hhs=visible_splash_sizes(self._sn,self.sx,self.sy,self.srw,self.srh,
                                          self._mound_carve._v,self._lower_sand_bot,
                                          draw_scale=draw_scale)
@@ -7317,7 +7370,8 @@ class HourglassWidget(Widget):
             contact = (self._cx,self._taper['t_in'],outlet-self.get_mound_top_y())
         colours=splash_colours(self._sn,self.sx,self.sy,self.svy,self.srest,self.sstill,
             self.sgd,self.shh,self._mound_carve._v if self._mound_carve is not None else [],
-            self._lower_sand_bot,self.sand_base,self.sand_light,SAND_MATERIAL_GRAIN,contact=contact)
+            self._lower_sand_bot,self.sand_base,self.sand_light,SAND_MATERIAL_GRAIN,
+            contact=contact,svxs=getattr(self,'svx',None))
         self._splash_color.rgba=(1.0,1.0,1.0,1.0)
         _batch = getattr(self, "_splash_batch", None)
         if _batch is None:

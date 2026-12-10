@@ -123,5 +123,23 @@ class SplashColourTests(unittest.TestCase):
         w._splash_group=FakeGroup();w._splash_rects=[];fn(w)
         self.assertEqual(sum(isinstance(n,FakeRect) for n in w._splash_group.children),2)
 
+    def test_rolling_slope_grains_show_speed_glint_and_merge_when_still(self):
+        from short_grain_stream import splash_colours
+        seeds=[.65,.81,1.1,1.5]
+        moving=np.asarray(splash_colours(4,[5]*4,[10]*4,[0]*4,[.1]*4,[0]*4,seeds,[.5]*4,
+            curve(),0,(.8,.6,.3),(.95,.8,.5),.35,svxs=[48.,-48.,48.,-48.]))
+        settled=np.asarray(splash_colours(4,[5]*4,[10]*4,[0]*4,[.1]*4,[.05]*4,seeds,[.5]*4,
+            curve(),0,(.8,.6,.3),(.95,.8,.5),.35,svxs=[48.,-48.,48.,-48.]))
+        base=np.array([204,153,76.5])
+        self.assertGreater(np.abs(moving[:,:3]-base).max(),12)
+        self.assertLessEqual(np.abs(settled[:,:3]-base).max(),7)
+        with patch.dict(sys.modules,{'numpy':None}):
+            scalar_moving=splash_colours(4,[5]*4,[10]*4,[0]*4,[.1]*4,[0]*4,seeds,[.5]*4,
+                curve(),0,(.8,.6,.3),(.95,.8,.5),.35,svxs=[48.,-48.,48.,-48.])
+            scalar_settled=splash_colours(4,[5]*4,[10]*4,[0]*4,[.1]*4,[.05]*4,seeds,[.5]*4,
+                curve(),0,(.8,.6,.3),(.95,.8,.5),.35,svxs=[48.,-48.,48.,-48.])
+        np.testing.assert_array_equal(scalar_moving,moving)
+        np.testing.assert_array_equal(scalar_settled,settled)
+
 
 if __name__=='__main__':unittest.main()

@@ -9,7 +9,7 @@ from typing import NamedTuple
 import numpy as np
 from grain_style import (
     B13_REFERENCE_RADIUS as REFERENCE_RADIUS,
-    B13_TEXTURE_SPEED,
+    STREAM_RELEASE_SPEED,
     hourglass_transit,
     stream_core_width_ratio,
     time_scale_for_duration,
@@ -99,9 +99,9 @@ def _target_grain_rate(end, half, floor_depth, grain_scale):
     """Choose a steady grain rate utilizing the single 4096-quad batch richly."""
     transit = hourglass_transit(end, half)
     full_flight = max(0.06, transit.age_at(floor_depth))
-    width_factor = max(0.18, half / REFERENCE_HALF) ** 0.72
-    target_live = 3150.0 * width_factor / (max(0.55, grain_scale) ** 1.25)
-    target_live = min(3920.0, max(1100.0, target_live))
+    width_factor = max(0.22, half / REFERENCE_HALF) ** 0.70
+    target_live = 3300.0 * width_factor / (max(0.55, grain_scale) ** 1.25)
+    target_live = min(3920.0, max(1600.0, target_live))
     return target_live / full_flight
 
 
@@ -147,7 +147,7 @@ def sample_grains(
     t_scale = time_scale_for_duration(end)
     rate = _target_grain_rate(end, half, floor_depth, grain_scale)
 
-    arch_span = min(0.18 * end, 0.072 / t_scale)
+    arch_span = min(0.22 * end, 0.18 / t_scale)
     min_factor = transit.lane_factor(1.0, -1.0)
     max_flight = transit.age_at(limit + 8.0 * grain_scale) / max(0.25, min_factor) + arch_span + 0.03
 
@@ -175,8 +175,8 @@ def sample_grains(
     radial = np.abs(lane)
 
     # Centre leader starts at t=0 (matching _fall_delay exactly!); outer rim lags
-    # smoothly by arch_delay -> rounded natural front with zero overtaking.
-    arch_delay = arch_span * (0.68 * radial * radial + 0.32 * arch_u[ids] * radial)
+    # smoothly by arch_delay -> rounded cohesive sand tongue with zero overtaking.
+    arch_delay = arch_span * (0.72 * radial * radial + 0.28 * arch_u[ids] * radial)
     birth = first_exit + t_nom + arch_delay
 
     tail_cutoff = float(end) - min(0.12 * end, 0.042 / t_scale) * (0.75 * radial * radial + 0.25 * arch_u[ids])
@@ -195,7 +195,7 @@ def sample_grains(
     eff_age = age * factor
     depth = transit.depth_at(eff_age) - inlet_lift
 
-    keep = (depth > -1.4 * grain_scale) & (depth <= limit)
+    keep = (depth > -1.8 * grain_scale) & (depth <= limit)
     if not np.any(keep):
         empty = np.empty(0, dtype=np.float64)
         return Grains(np.empty(0, dtype=np.int64), empty, empty, empty, empty, empty)
@@ -231,7 +231,7 @@ def sample_grains(
     x += fringe_amp[ids] * spread_span + fringe_wobble[ids] * (0.45 * grain_scale * spread_grow)
 
     inst_speed = transit.speed_at(eff_age) / t_scale
-    stretch = np.clip(1.0 + 0.00050 * (inst_speed - B13_TEXTURE_SPEED), 1.0, 1.32)
+    stretch = np.clip(1.0 + 0.00065 * (inst_speed - STREAM_RELEASE_SPEED), 1.0, 1.32)
     size = radii[ids] * grain_scale
     return Grains(serial, x, depth, size, tones[ids], stretch)
 
@@ -245,7 +245,15 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
 
     lead_age = max(0.0, time - first_exit) * transit.lane_factor(0.0, 1.0)
     nose_depth = transit.depth_at(lead_age)
-    if nose_depth <= 3.0 * grain_scale:
+    if nose_depth <= 1.2 * grain_scale:
+        return None
+
+    # Pull the solid core ribbon slightly behind the fastest leading discrete grains
+    # once the stream has extended beyond the lip so the very tip is always led by
+    # loose pioneer grains rather than a blurry solid tip.
+    lead_gap = min(0.28 * nose_depth, max(0.0, (nose_depth - 8.0) * 0.35), 9.0 + 0.32 * half)
+    ribbon_nose = max(0.0, nose_depth - lead_gap)
+    if ribbon_nose <= 1.0 * grain_scale:
         return None
 
     tail_depth = 0.0
@@ -253,10 +261,10 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
         tail_age = (time - end) * transit.lane_factor(0.0, 0.0)
         tail_depth = transit.depth_at(tail_age)
 
-    # Start slightly above the lip (-1.2) so there is zero gap at the neck seam.
-    z_top = -1.2 * grain_scale if time <= end else max(0.0, tail_depth)
-    z_bot = min(float(deepest) + 1.5 * grain_scale, nose_depth)
-    if z_bot - z_top <= 2.0 * grain_scale:
+    # Start slightly inside the packed lip (-1.8) so there is zero gap at the neck seam.
+    z_top = -1.8 * grain_scale if time <= end else max(0.0, tail_depth)
+    z_bot = min(float(deepest) + 1.5 * grain_scale, ribbon_nose)
+    if z_bot - z_top <= 1.2 * grain_scale:
         return None
 
     zs = np.linspace(z_top, z_bot, RIBBON_ROWS, dtype=np.float64)
@@ -276,11 +284,16 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     radii = base_half * w_core * (1.0 + 0.028 * rel_env * w_fluct)
     centers = half * (0.016 * rel_env * sway_fluct)
 
-    # Feather out near the opening nose and draining tail so tips are 100% discrete grains.
+    # Cohesive rounded tongue at the opening front + compact discrete-grain tip dissolve.
     fade = np.ones_like(zs)
-    if nose_depth < deepest + 2.8 * half + 36.0:
-        nose_span = max(18.0, 2.6 * half + 28.0)
-        u_nose = np.clip((nose_depth - pos_z) / nose_span, 0.0, 1.0)
+    if ribbon_nose < deepest + 1.8 * half + 24.0:
+        tongue_len = min(max(12.0, 1.50 * half), max(4.0, 0.85 * ribbon_nose))
+        u_tongue = np.clip((ribbon_nose - pos_z) / tongue_len, 0.0, 1.0)
+        tip_shape = np.sqrt(np.clip(1.0 - (1.0 - u_tongue) ** 2, 0.0, 1.0))
+        radii = radii * (0.18 + 0.82 * tip_shape)
+
+        nose_span = min(max(9.0 * grain_scale, 0.50 * half + 6.0), max(3.5, 0.48 * ribbon_nose))
+        u_nose = np.clip((ribbon_nose - pos_z) / nose_span, 0.0, 1.0)
         fade *= u_nose * u_nose * (3.0 - 2.0 * u_nose)
     if time > end:
         tail_span = max(14.0, 2.0 * half + 20.0)
@@ -290,8 +303,13 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     thin_fade = min(1.0, max(0.0, (half / max(0.5, grain_scale) - 2.0) / 3.0))
     fade *= thin_fade
 
-    # Advected cellular grain coordinate.
-    tex_v = (pos_z / (3.2 * max(0.65, grain_scale))) - (time * t_scale * (B13_TEXTURE_SPEED / (3.2 * max(0.65, grain_scale))))
+    # Smoothly ramped cellular grain phase (starts at STREAM_RELEASE_SPEED with no flicker).
+    cell_pitch = 3.2 * max(0.65, grain_scale)
+    t_eff = max(0.0, float(time)) * t_scale
+    ramp = 0.40
+    steady_v = 62.0
+    scroll_z = steady_v * t_eff - (steady_v - STREAM_RELEASE_SPEED) * ramp * (1.0 - math.exp(-t_eff / ramp))
+    tex_v = (pos_z - scroll_z) / cell_pitch
     lip_u = np.clip(pos_z / max(14.0, 2.4 * half), 0.0, 1.0)
     return zs, centers, radii, fade, tex_v, lip_u
 
@@ -339,15 +357,6 @@ void main(void) {
     float u = abs(v_uv.x);
     if (u >= 1.0 || v_meta.x <= 0.002) discard;
 
-    // Right at the lip (lip_u == 0) fill up to u = 0.98 with full opacity so
-    // there is ZERO horizontal seam below the packed neck; downstream feather
-    // smoothly from 0.56..0.94 so discrete grains define the entire outer edge.
-    float inner_edge = mix(0.88, 0.56, v_meta.y);
-    float outer_edge = mix(0.99, 0.93, v_meta.y);
-    float radial_alpha = 1.0 - smoothstep(inner_edge, outer_edge, u);
-    float alpha = radial_alpha * v_meta.x;
-    if (alpha <= 0.004) discard;
-
     // Crisp cellular sand-grain mottle (matches discrete grain palette & scale,
     // never looks like a blurry dark yarn core!).
     vec2 cell_p = vec2(v_uv.x * half_cells + seed_offset, v_uv.y);
@@ -355,6 +364,20 @@ void main(void) {
     vec2 cell_f = fract(cell_p) - 0.5;
     float h1 = hash21(cell_id);
     float h2 = hash21(cell_id + vec2(19.7, 47.3));
+
+    // Right at the lip (lip_u == 0) fill up to u = 0.98 with full opacity so
+    // there is ZERO horizontal seam below the packed neck; downstream feather
+    // smoothly from 0.56..0.94 so discrete grains define the entire outer edge.
+    float inner_edge = mix(0.88, 0.56, v_meta.y);
+    float outer_edge = mix(0.99, 0.93, v_meta.y);
+    float radial_alpha = 1.0 - smoothstep(inner_edge, outer_edge, u);
+    // Grain-by-grain dissolve at the opening nose & draining tail (no blurry fog tip).
+    float cell_fade = v_meta.x >= 0.995
+        ? 1.0
+        : smoothstep(0.0, 1.0, (v_meta.x * 1.24 - 0.36 * h1) / 0.82);
+    float alpha = radial_alpha * cell_fade;
+    if (alpha <= 0.004) discard;
+
     float tone = (h1 + h2 - 1.0) * 0.95;
     float relief = 0.10 * clamp(dot(cell_f, vec2(-0.5, 0.7)), -0.6, 0.6);
     vec3 rgb = clamp(pigment + (tone + relief) * vec3(18.0, 20.0, 16.5) / 255.0, 0.0, 1.0);

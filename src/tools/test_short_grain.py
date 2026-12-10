@@ -232,7 +232,7 @@ class B13StreamTests(unittest.TestCase):
             self.assertIs(b13.stream_for_renderer(b'Adreno (TM) 740'), b13.StreamMesh)
             stream = stream_class(widget)
             self.assertFalse(np.any(seen[-1]))
-            grains = b13.Grains(*(v[:1240] if v is not None else None for v in b13.sample_grains(.6, 50., b13.REFERENCE_HALF, 180.)))
+            grains = b13.Grains(*(v[:1240] if v is not None else None for v in b13.sample_grains(1.2, 50., b13.REFERENCE_HALF, 180.)))
             surface = np.full_like(stream.surface_x, 25.)
             stream.update(grains, surface, (.84, .64, .38), 105.)
             self.assertEqual(stream.source_count, 1240)

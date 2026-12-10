@@ -36,6 +36,16 @@
    - **短档水桶腰**：`v3.55` 的 `neck_geometry.py` 将 `MAX_RATIO` 放大至 `0.39`（1 秒档颈宽占球直径 39%）、5 秒档 `0.28`、15 秒档 `0.248`。
    - **重力收束被锁死成直管**：`_stream_x` 的 `narrow` 下限为 `0.87`，`B13Transit.relative_area` 开方后下限为 `0.848`，离开颈口 54px 后彻底变成上下等宽的平行直筒。
    - **档位硬特判造成画风割裂**：1 秒档 `packed_fraction == 1` 且被 `if end == WIDE_PERIOD`（仅等于 5.0 秒生效）漏掉，变成无散粒刀切直木桩；5 秒档跳过了 `front` 首批颗粒横向扩散，首落变成平底方砖；15 秒档孔宽大而出沙率低，单靠离散小圆盘压不住背景，柱芯变成透白筛子。
+5. **`v3.56` 录像逐帧复盘查明的四项残留视觉/物理缺陷根因（`v3.57` 重点根除对象）**
+   - **开局颈口裂白缝与“透光筛子头”双重缺陷**：
+     1. [main.py](<../main.py>) 的 `_falling_front()` 在 `b13` 分支仍叠加了旧模型残留的 `lift = self._sand_neck.opening(age)[2] > 0`，导致开局前 `100ms` 内 `_falling_front() > outlet`，进而使 `overlap = min(..., outlet - _falling_front())` 算出**负值**，`side[-1] = (width, outlet - overlap)` 反而把实心颈底向上拽离出口 `4～8px`，在颈口最窄处生生撕开一道水平白缝！
+     2. [b13_stream.py](<../src/app/b13_stream.py>) 的 `_ribbon_profile()` 将前缘渐隐带 `nose_span` 设得过长（`65～95px`），导致开局短沙柱的致密沙芯被整体乘零隐藏，只剩稀疏散点悬在水平硬线下方，且横向破拱时差 `arch_span` 仅 `15～72ms`，呈现“平底喷头筛子团”并在触底前后发生疏密跳变。
+   - **初速度“零缓冲弹射”与常规档落底偏快（`< 1.2s`）**：
+     `v3.56` 将上球纹理基准常数 `B13_TEXTURE_SPEED = 96.0` 直接当作自由射流初速 $v_0$，并用陡峭幂函数放大短档倍率，导致第 0 毫秒出口速度高达 `107 px/s`（50s 档）至 `511 px/s`（1s 档，末速 `3,193 px/s`），违背静止沙拱由慢到快松脱的人眼直觉；且常规档 `1.16s` 触底节奏偏急促（用户明确要求常规档落底时间 **至少 `2.0 秒`**）。
+   - **斜坡滚落“同色隐身”与滑行过短**：
+     [short_grain_stream.py](<../src/app/short_grain_stream.py>) 的 `splash_colours()` 对所有 `srest > 0` 的触坡滚动颗粒立即取 `blend = 1.0`，将其色差压死在 `≤ ±6/255`（对比度 `< 2.4%`），在带噪点的沙堆斜坡上完全隐形；同时 `b13` 模式下 `_splash_density *= 0.62` 过度削减了 50s 等常规档飞溅量，`SPLASH_SLIDE_DAMP = 2.1` 阻尼过大导致滚粒滑行不足 `12px` 即停死。
+   - **PC 1080p 飞溅颗粒跨 `round()` 阈值暴涨 4 倍且呈无抗锯齿硬方块**：
+     1080p 窗口 `_R_inner ≈ 212～224px` 恰好越过 `210px` 临界值，使 `_eject_splash` 中 `round(_R_inner / 140.0)` 从 `1` 阶跃至 `2`（单粒面积暴涨 400%）；且 [flow_splash_experiment.py](<../src/app/flow_splash_experiment.py>) 的片段着色器直接输出纯色轴对齐正方形（`gl_FragColor = frag_color`），在 ~92 PPI 桌面显示器上呈现粗糙刺眼的马赛克方块感。
 
 ---
 
@@ -66,16 +76,25 @@
 2. **零等待（`< 1 ms`）解析发射与首落流头模型**
    - **彻底移除 `opening_packing.py` 运行时阻塞调用与 `_opening_worker` 线程等待**，`toggle_from_button()` 点击当帧直接启动计时与流沙（启动等待从 `2.2～7.8 秒` 降至 **`0.00 秒`**）。
    - **确定性持久颗粒属性表 `_birth_material()`**：模块加载或首帧一次性缓存固定容量（如 `16,384` 槽位）的颗粒不可变特征 `(offset, radial_r, angle_theta, speed_jitter, radius, tone, drift_seed)`，单局仅用轻量相位偏移改变序列起点，**绝不击穿缓存，也绝不在帧内重抽随机数导致闪烁**。
-   - **首落自然流头（无平头方砖、无颗粒换位）**：
-     - 出口初始轴向速度服从颈内剪切剖面：$v_0(r) = v_{\text{lip}} \cdot (1 - 0.18 r^2) \cdot (1 + 0.04 \eta_i)$，其中 $r \in [0, 1]$ 为归一化径向位置。
-     - 开局首包颗粒的释放时刻满足颈口球冠拱形解锁规律：$t_{\text{release}}(k, r) = t_{\text{exit0}} + \frac{k}{\text{rate}} + \tau_{\text{arch}} r^2$（中心最先松动离口，贴壁颗粒滞后数毫秒离口）。
-     - 轴向位移积分对同一车道严格关于释放时刻单调递增（$\frac{\partial z}{\partial t_{\text{birth}}} < 0$），**从数学上 100% 保证先出颈颗粒永远领先同车道后出颗粒，绝不换位**，同时自然形成“中心微凸、前端渐疏带先行散粒、后方迅速衔接到密实主柱”的首落形态。
+   - **首落无缝破拱与慢起步 ≥ 2.0s 同重力运动学（`v3.57` 升级，用户已确认方案 A）**：
+     - **解耦上球纹理速度与射流初速度（严禁误改 `B13_TEXTURE_SPEED`）**：
+       - **陷阱警示**：`B13_TEXTURE_SPEED = 80.0` 被 `main.py`（第 3343、3351、7262 行 `_reservoir_flow_state`）与 `src/tools/test_grain_style.py:389` 用于上球储沙纹理滚动速率归一化，**必须保持为 `80.0` 不变**！
+       - 在 `grain_style.py` 中新增独立的射流释放初速 `STREAM_RELEASE_SPEED = 15.0` 与温和视觉重力 `STREAM_GRAVITY = 160.0`（参考球内径 `208.845 px`，满落差 `417.69 px`），专供 `B13Transit.for_glass()` 计算粒子与碰撞载体运动。
+     - **分档平滑时间倍率 `time_scale_for_duration(d)`（`d >= 10.0s` 完全同速，`d < 10.0s` $C^1$ 平滑兜底）**：
+       - **`d >= 10.0s`（`10s / 15s / 20s / 30s / 50s / 600s / 36000s / 360000s` 全部 100% 完全同速）**：`scale = 1.0`。在 1080p PC 上出口起步初速仅 **`~16.6 px/s`**（前 `100ms` 仅柔和下探 `~2.5px`），首次触底耗时统一为 **`~2.12 秒`（标称 `2.19s`，严格 `≥ 2.0 秒`）**，触底末速约 `~405 px/s`；
+       - **`d < 10.0s` 超短档物理防穿帮平滑公式**：令 $u = \frac{10.0 - \max(0.5, d)}{9.0}$，取 $\text{scale}(d) = 1.0 + 1.72 u^2 + 3.25 u^8$（在 $d = 10.0$ 处函数值 `1.0`、一阶导数 `0.0`，严格光滑拼接）：
+         - `5.0s` 档：`scale ≈ 1.560`，出口初速 `~26.0 px/s`，首次触底 **`~1.36 秒`**（占周期 27%，消除前 2 秒上杯空掉 40% 的视觉缩水）；
+         - `1.0s` 档：`scale ≈ 5.970`，首次触底 **`~0.355 秒`**（满足 `arrival / duration < 0.45`，确保 1 秒 Benchmark 完整覆盖触底飞溅，且最慢外道尾沙在 `1.45s` 前 100% 落定清空）。
+     - **根除颈口负重叠白缝与筛子流头**：
+       - **白缝修复（[main.py](<../main.py>)）**：第 3452～3458 行 `_falling_front()` 在 `FLOW_RENDERER == "b13"` 分支**去掉旧模型残留的 `lift = self._sand_neck.opening(age)[2]`**（统一从满唇口 `y_end` 零抬升起算），并在第 7041 行强制 `overlap = max(0.0, min(OUTLET_OVERLAP, .4 * (side[0][1] - outlet), outlet - self._falling_front()))`，彻底杜绝开局把实心颈底往上拽出白缝；
+       - **饱满圆舌流头修复（[b13_stream.py](<../src/app/b13_stream.py>)）**：
+         1. 拉开拱形解锁时差 `arch_span = min(0.22 * end, 0.18 / t_scale)`，令中心 `lane = 0` 最先松脱下垂、贴壁车道平滑滞后跟进；
+         2. `_ribbon_profile()` 顶部从 `z_top = -1.8 * grain_scale` 深入颈口内无缝起算，门槛放宽至 `nose_depth > 1.2 * grain_scale` 即刻生效；前缘区域令条带半宽 `radii` 按抛物线圆舌包络自然收拢，并将鼻尖纯颗粒渐隐带 `nose_span` 从 `65～95px` 收紧至 **`max(8.0 * grain_scale, 0.45 * half + 6.0)`（约 `8～14 ref_px`）**；
+         3. 将 `_target_grain_rate()` 的最低存活颗粒数下限从 `1100.0` 提升至 **`1600.0`**（仍在单块 `4096` Mesh 容量内），确保 `2.12s` 长落底时间下连 `360000s`（100 小时）极细流在底部 `z=390` 的 `10px` 窗口内颗粒数也稳超 `15` 颗。
 3. **统一的重力加速收束（Vena Contracta）与“实芯 + 散边”横向运动**
    - **全档位同一套横向公式，严禁写 `if end == 5.0` 类档位特判**：
-   - 轴向速度随落深 $z$ 平滑加速：$v(z) = \sqrt{v_0^2 + 2 g_{\text{eff}} z}$（带合理终端速度缓和）。
-   - **主柱收束包络**：由体积流量连续性 $A(z) v(z) = \text{const}$ 导出平滑收束系数：
-     $$w_{\text{core}}(z) = w_{\min} + (1 - w_{\min}) \cdot \left(1 + \frac{z}{L_c}\right)^{-\gamma}$$
-     其中特征收束长度 $L_c \approx 1.8 R_{\text{half}} + 18$，收缩下限 $w_{\min} \approx 0.62$，$\gamma \approx 0.42$。沙柱离开颈口后自然呈现“上端贴合颈口饱满、向下平滑收细约 30%～35%”的优雅流束曲线，彻底消除死板平行直筒。
+   - **主柱收束包络与慢初速解耦**：`stream_core_width_ratio(z)` 采用独立的空间特征收束尺度（`v_contract = 88.0, g_contract = 380.0`），避免因 `STREAM_RELEASE_SPEED` 降低而在颈口下 `5px` 内骤缩掐腰；沙柱离开颈口后在 `50～180px` 内平滑收细至约 `0.64～0.70` 倍口宽。
+   - **无拉伸局部颗粒底纹相位**：`CoreRibbonMesh` 的晶粒纵向纹理坐标保持等比例圆粒网格 `pos_z / cell_pitch`，时间推进相位在开局起步期平滑渐入，杜绝颈口底纹高速闪跳或纵向拉丝。
    - **随流微呼吸脉动**：以颗粒出生时间批次 `birth * freq` 生成双侧平滑一维低频噪声，赋予主柱宽度 `±2.5%`、中心轴线 `±1.5%` 的随流下行微起伏（幅度严格受限，绝不形成串珠或蛇形摆动）。
    - **外缘独立散粒剪切剥离**：径向位于外层（$r > 0.72$）的颗粒，在离开颈口约束后获得微小的向外剪切横向速度与个体微扰 $\Delta x_{\text{fringe}}(z)$（随飞行时间以阻尼指数形式展开并受上限约束），在密实收束的柱芯两侧形成自然渐疏、向下飘落的真实边粒层。
 
@@ -101,16 +120,20 @@
 
 ---
 
-### 模块 4：落点冲击飞溅与沙坡颗粒滚落增强（`splash_emitter.py`、`splash_motion.py`、`main.py`）
+### 模块 4：落点冲击飞溅、长程可见沙坡滚落与 PC 圆形细腻沙粒着色器（`flow_splash_experiment.py`、`short_grain_stream.py`、`splash_motion.py`、`main.py`）
 
-1. **冲击飞溅（Impact Splash）调校**
-   - 确保所有计时档位（含 1s、5s、15s、50s）在沙流触及沙堆后均能稳定触发自然比例的接触飞溅（修正因隐形载体率调整带来的触发概率缩放，使每秒飞溅生成速率与可见沙柱动量匹配，不因载体精简而变少）。
-   - 保持空中浅亮受光感，并在下落距沙坡表面 `2.5 * grain_size` 内平滑过渡至沙堆基色 + 微小固定颗粒色差，杜绝堆顶亮白光圈。
-2. **沙坡颗粒滚动与滑移（Slope Rolling & Surface Avalanche）**
-   - 在 [splash_motion.py](<../src/app/splash_motion.py>) 与接触发射器中强化两类坡面滚动颗粒：
-     1. **飞溅回落顺坡滚落**：空中飞溅颗粒落到圆锥沙坡后，不立即消失，而是保留顺坡向下的切向初速，在坡面重力分量 $g \sin\theta \cdot \text{slope\_gain}$ 与干摩擦阻尼作用下沿沙坡表面贴合滑移/滚动 `0.25～0.65 秒`，滚出明显可见的一段坡面轨迹后再停稳融入沙面。
-     2. **堆顶受冲外溢滚落粒（Rolling Shoulder Grains）**：当沙柱持续冲击堆顶时，按流量比例在冲击圈两侧肩部直接生成贴坡向外下方滚动的表层细沙粒（`born_roll`），模拟新落沙在休止角斜坡上的自然微型塌落滑移。
-   - 全部飞溅与滚落颗粒继续走 `flow_splash_experiment.py` 的单 `SplashBatch` GPU 合批渲染（上限控制在 `512～768` 颗以内，单帧耗时 `< 0.2 ms`，PC 与 Android 默认统一启用 `SPLASH_RENDERER = "batch"` 以最大化 PC 120+ FPS 冗余）。
+1. **PC 1080p 细腻圆形微立体沙粒合批渲染（解决粗糙方块感）**
+   - 在 [flow_splash_experiment.py](<../src/app/flow_splash_experiment.py>) 的 `TINT_VERTEX_SHADER` 与 `FRAGMENT_SHADER` 中保持既有静态顶点表（4 角选择子 `0..3`）、双纹理（`bounds` + `tints`）与 `ColoredSplashBatch` 接口 100% 不变，向片元传递归一化局部坐标 `v_local ∈ [-1, 1]²`：
+     - 用圆形距离场 `r = length(v_local)` 裁除四角并做亚像素平滑抗锯齿 `alpha = 1.0 - smoothstep(0.40, 1.0, r)`，彻底把硬边正方形块变成温润圆润的细沙粒；
+     - 叠加零均值微切面明暗立体感 `facet = 0.13 * clamp(dot(v_local, vec2(-0.48, 0.68)), -1.0, 1.0)`，既不改变宏观平均亮度（不产生白环），又让每颗飞溅/滚落沙粒具备真实石英砂粒质感。
+   - 在 `_draw_splashes()` 中修正 `_R_inner >= 210px` 时因 `_eject_splash` 整数 `round(px)` 跳变至 `2` 带来的粒径翻倍阶跃：按连续目标粒径半径（1080p PC 下有效视觉圆核直径约 `1.2～1.7px`）平滑计算 `draw_scale`，与沙柱外缘细粒尺度严格对齐。
+2. **双层冲击飞溅（冲击坑口沸腾簇 + 抛物线外抛散粒）**
+   - 移除 `b13` 模式下 `_splash_density *= 0.62` 的过度压制，提升中长周期（如 `50s`）的基础活跃下限，并在 `_spawn_bg_splashes()` 中组合生成：
+     - **外抛弹道飞溅粒**（保留经典 `3.3` 抛射契约 `_eject_splash` 签名与 AST 不变）；
+     - **冲击圈低空翻腾碎粒与肩部滚落粒**：紧贴锥顶冲击口两侧激起细密低空跃动沙粒，落回坡面后自然衔接到顺坡滚落流。
+3. **长程可见沙坡颗粒滚动与滑移（Visible Slope Avalanche）**
+   - **滚动期动态受光反差 + 停稳无缝融合**：在 `splash_colours()` 中保持静止/低速落定颗粒与沙堆底色误差 `≤ 7/255`（严格防止堆顶静止白环并通过 `test_splash_colours.py`）；对正在外侧斜坡高速滚动滑移的活跃颗粒（`|svx|` 显著大于静止阈值且 `sstill == 0`），按速度包络赋予自然的亮金/深琥珀双极晶粒闪烁反差（`±18～24/255`），随颗粒减速平滑衰减归零——滚动时肉眼清晰可见，停稳后瞬间无痕融入沙堆。
+   - **加长滚落行程**：降低坡面干摩擦阻尼（`SPLASH_SLIDE_DAMP ≈ 1.05`）、增强重力切向加速（`SPLASH_SLOPE_GAIN ≈ 0.78`）、延长滚动寿命上限（`SPLASH_REST_LIFE ≈ 1.40s`）并提高肩部滚粒初速，使滚粒沿圆锥两侧斜坡连续滑落 **`45～110px`** 直达坡腰与坡底。
 
 ---
 
@@ -132,4 +155,26 @@
    - 部署更新后的运行代码至模拟器验证（测试前备份原环境）；
    - 实测点击 50s / 5s / 1s 的即时响应（无漫长准备等待），运行内置 Benchmark 对比 `v3.55`（原 23.6 / 24.2 FPS，等待 4.39 / 2.19s）的实测帧率跃升幅度，并截图核验各档沙柱与飞溅滚落效果。
 3. **对抗性复审**：
-   - 对照 [DESIGN.md](<DESIGN.md>) 的 `TC-01 ～ TC-07` 主动挑刺查找反例（如是否有档位边缘过硬、柱芯漏白、飞溅亮圈、首落平头、沙量不守恒或偶发慢帧），发现问题立即修正复测，全部记录在 [TASKS.md](<TASKS.md>) 中。
+   - 对照 [DESIGN.md](<DESIGN.md>) 的 `TC-01 ～ TC-08` 主动挑刺查找反例（如是否有档位边缘过硬、柱芯漏白、飞溅亮圈、PC 飞溅方块马赛克、首落白缝或筛子头、常规档落底不足 2 秒、沙量不守恒或偶发慢帧），发现问题立即修正复测，全部记录在 [TASKS.md](<TASKS.md>) 中。
+
+---
+
+## 五、交接执行防坑清单（供下一位执行模型直接对照落地）
+
+执行模型在动手修改代码与跑 `pre-push` 回归前，务必逐条遵守以下已排明的契约边界：
+
+1. **严禁改动 `_eject_splash` 方法 AST 与 12 个 `SPLASH_*` 基础常量表达式**：
+   - `src/tools/test_splash33_impulse.py`（第 131～140 行）会将 `main.py` 中的 `_eject_splash` 方法体及 `SPLASH_SPEED_LO`、`SPLASH_SPEED_HI`、`SPLASH_GAIN`、`SPLASH_ANGLE_MIN`、`SPLASH_ANGLE_MAX`、`SPLASH_HORIZONTAL_ANGLE_LIMIT`、`SPLASH_PX_BASE`、`SPLASH_SIZE_MIX`、`SPLASH_GRAV_LO`、`SPLASH_GRAV_HI`、`SPLASH_LIFT_PX`、`SPLASH_G_SCALE` 与历史基准提交做 **`ast.dump()` 逐字相等校验**！
+   - **正确做法**：保持上述函数与 12 个常量原封不动；PC 1080p 粒径细化在 `main.py:_draw_splashes()` 的 `draw_scale` 中完成（注意：`src/tools/test_splash_occlusion.py` 用 `_R_inner = 209.0` 断言 `hw == [0, 1, 1]`，故 `_R_inner <= 209.0` 时须保持 `draw_scale = 1.0`；仅在 `_R_inner > 209.0` 触发了 `round(_R_inner / 140.0) >= 2` 阶跃时将 `draw_scale` 折算至约 `0.58～0.68`，消除 4 倍方块面积暴涨）。
+2. **保持 `ColoredSplashBatch` 静态顶点/纹理结构与 `splash_colours` 默认契约兼容**：
+   - `src/tools/test_splash_tint_batch.py` 与 `src/tools/verify_splash_tint_paths.py` 会反射加载 `flow_splash_experiment.py` 的顶层常量与类（`CHUNK`、`TEXELS_PER_SPLASH`、`_FLOAT4`、`_FLT`、`TEXEL_STEP`、`TEXEL_STEP_UNIFORM`、`PAD`、`VERTEX_SHADER`、`TINT_VERTEX_SHADER`、`FRAGMENT_SHADER`、`_SELECTORS`、`_INDICES`、`_tint_bytes`、`_tint_context`、`SplashBatch`、`ColoredSplashBatch`、`install`），并校验静态 `mesh.vertices` 不重建、三角面覆盖与 RGBA8 上传字节。圆形抗锯齿与微切面立体光影直接在 `TINT_VERTEX_SHADER`（由 `sel` 计算 `varying vec2 v_local`）+ `FRAGMENT_SHADER` 内完成，且同时兼容桌面 GLSL 与 Android GLES（使用 `$HEADER$`，声明匹配的 `varying`）。
+   - `src/tools/test_splash_colours.py` 校验：① 落定颗粒不传额外速度参数时与 `sand_base` 最大色差 `≤ 7/255`；② NumPy 路径与 `numpy=None` 标量路径量化结果逐字节一致；③ `_draw_splashes` 在 `batch` 与 `rect` 两路径传入完全相同的 `colours`。因此 `splash_colours` 新增滚动期动态闪烁反差（如可选关键字 `svxs=None, cx=None, jet_half=None`）时，必须在默认 `svxs=None` 或静止颗粒（`|svx|` 低或 `sstill > 0`）上保持原值不变，且同步实现 NumPy 与纯 Python 标量双分支并在 `_draw_splashes` 统一调用。
+3. **随 `≥ 2.0s` 新速度规划需同步更新预期值的单测文件**：
+   - `src/tools/test_opening_transit.py`：将 `test_leading_edge_accelerates_smoothly_across_reference_glass` 的 `arrival` 断言从 `1.05 < arrival < 1.35` 更新至新速度区间（如 `2.05 < arrival < 2.35`）；注意保留第 87 行 `periods = (5.0, 5.000001, 6.0, 10.0, 15.0, 20.0, 29.999999, 30.0, 50.0)` 的单调非减与 `30.0 == 50.0` 性质（`d >= 10.0` 恒为 `1.0` 天然满足！）。
+   - `src/tools/test_splash33_impulse.py`：将 `test_bulk_front_fits_the_charge_while_splash_speed_stays_comfortable` 中 `1s / 5s / 20s+` 的 `arrivals` 区间更新对齐新规划（`1s` 约 `0.30～0.43s`，`5s` 约 `1.20～1.55s`，`20s/50s/6000s` 均 `> 2.0s` 且互差 `< 0.01s`）。
+   - `src/tools/test_short_grain.py`：核验第 109 行 `len(positions(1., 1.45).serial) == 0`（1s 档尾沙在 `1.45s` 前全落定）、第 131 行 `band.sum() > 10`（含 `360000s` 底部密度）及第 138 行 `(1., 2.), (2., 5.), (5., 20.)` 速度递增断言全部通过。
+   - `src/tools/test_recorded_flow.py`：若含首触时间区间断言，同步对齐 `≥ 2.0s` 规范。
+4. **发布与推送硬性门禁**：
+   - 将 `src/app/app_version.py` 的 `APP_VERSION` 从 `"3.56"` 递增为 `"3.57"`；
+   - 运行 `.githooks/pre-push` 中的完整 `pyflakes` 静态检查 + 全部 24 个单测脚本 + `check_release_version.py`；
+   - 在隐藏 PC 1080p 原生窗口下采集实图做完独立对抗性视觉复审后，以 `3.57 <中文说明>` 格式提交并 `git push origin main`（切勿使用 `git add -A` 把根目录未跟踪探针或临时截图扫入仓库）。
