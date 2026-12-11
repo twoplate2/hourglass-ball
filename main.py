@@ -3243,6 +3243,7 @@ class HourglassWidget(Widget):
         blend = phase - int(phase)
         inclination = 1.
         closing = 0.
+        crest = 0.
         if FLOW_RENDERER == "b13":
             # The stream first lays down a shallow patch. Open its slopes as
             # sand accumulates, solving the same deposited volume each time.
@@ -3250,11 +3251,15 @@ class HourglassWidget(Widget):
             inclination = .22 + .78 * _smoothstep(0., opening, self._sand_landed)
             inclination *= 1. - .965 * _smoothstep(.86, .995, self._sand_landed)
             closing = _smoothstep(.68, .92, self._sand_landed)
+            if closing:
+                # The shoulders can follow the glass while the stream still
+                # builds a sloping pile. Lose the crest as the headroom closes.
+                crest = .14 * _smoothstep(.006, .105, 1. - self._sand_landed)
             if closing == 1.:
-                # The final cap depends only on the glass geometry. Reuse its
-                # volume inverse and contact tables as deposited mass changes.
+                # The cap is independent of phase. Once the crest is gone
+                # its inverse and contact tables can also span deposits.
                 k, blend, inclination = 0, 0., 1.
-        key = (k, blend, inclination, closing)
+        key = (k, blend, inclination, closing, crest)
         if getattr(self, "_mound_frame_k", None) == key:
             return
         from mound_blend import VolumeColumns, blend_profile
@@ -3263,7 +3268,7 @@ class HourglassWidget(Widget):
             self._mound_blend_columns = VolumeColumns(low.radius, low.xs)
         self._mound_frame_k = key
         self._mound_profile = blend_profile(low, high, blend, self._mound_blend_columns,
-                                            inclination, closing)
+                                            inclination, closing, crest)
         self._mound_shape = self._mound_profile.shape
         self._mound_shape_cache = self._mound_curve_cache = None
 

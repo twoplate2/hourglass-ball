@@ -33,6 +33,20 @@ def model():
 
 
 class MoundBlendTests(unittest.TestCase):
+    def test_fed_pile_retains_a_free_slope_on_both_sides(self):
+        ns, w = model()
+        w._sand_landed = .913
+        ns['_sync_mound_frame'](w)
+        profile = w._mound_profile
+        apex = profile.apex_for_fraction(w._sand_landed)
+        for side in (-1., 1.):
+            xs = side * profile.radius * np.linspace(.16, .53, 9)
+            samples = [profile.column(x, apex) for x in xs]
+            self.assertTrue(all(free for _, free, _ in samples))
+            drops = -np.diff([y for y, _, _ in samples])
+            self.assertGreater(min(drops), .012 * profile.radius)
+            self.assertGreater(sum(drops), .18 * profile.radius)
+
     def test_nearly_full_shoulders_keep_sloping_out_to_the_glass(self):
         ns, w = model()
         for landed in (.95, .97, .985):

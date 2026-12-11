@@ -27,6 +27,10 @@ class VolumeColumns:
         shoulder = .12 * radius
         self.round_cap = tuple(-min(y, crown) + shoulder * math.expm1(-max(0., y-crown)/shoulder)
                                for y in bottom[::2])
+        # Offset from the apex (zero at the axis), with zero derivative
+        # both there and where the free slope joins the outer shoulders.
+        u = (min(1., abs(x) / (.64 * radius)) for x in xs[::2])
+        self.crest = tuple(-radius * t*t*(3. - 2.*t) for t in u)
         self.bottom=bottom;self.top=top;self.weights=weights
         if np is not None:
             self.bottom=np.asarray(bottom);self.top=np.asarray(top);self.weights=np.asarray(weights)
@@ -85,7 +89,7 @@ class BlendedArea:
         raise ArithmeticError('Continuous mound volume inverse did not converge')
 
 
-def blend_profile(low,high,weight,columns,inclination=1.,closing=0.):
+def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,crest=0.):
     if inclination == 1. and not closing:
         if weight<=0.:return low
         if weight>=1.:return high
@@ -98,8 +102,11 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.):
     if closing:
         # Only the exposed top becomes round. The outer shoulders still meet
         # the glass, and the same inverse solves both the contact and draw height.
-        result.shape = (columns.round_cap if closing == 1. else
-                        tuple(a + closing*(b-a) for a,b in zip(result.shape,columns.round_cap)))
+        cap = columns.round_cap
+        if crest:
+            cap = tuple(y + crest * h for y, h in zip(cap, columns.crest))
+        result.shape = (cap if closing == 1. else
+                        tuple(a + closing*(b-a) for a,b in zip(result.shape,cap)))
     result.xs=low.xs;result.flat=low.flat
     result.slope_l=abs(result.shape[0])/result.radius
     result.slope_r=abs(result.shape[-1])/result.radius
