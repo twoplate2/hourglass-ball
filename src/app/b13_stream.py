@@ -102,10 +102,10 @@ EDGE_KNOTS_PER_SECOND = 7.5
 EDGE_WIDTH_VARIATION = 0.52
 
 
-def _last_packet_width(remaining):
+def _last_packet_width(remaining, minimum=.18):
     # A taper persists across several neighbouring birth cohorts, instead of
     # all the last grains retaining most of the mouth width until cutoff.
-    return .18 + .82 * remaining * remaining * (3. - 2. * remaining)
+    return minimum + (1. - minimum) * remaining * remaining * (3. - 2. * remaining)
 
 
 def _target_grain_rate(end, half, floor_depth, grain_scale):
@@ -233,7 +233,9 @@ def sample_grains(
 
     # Rounded dome tail cutoff timed strictly to the final neck-emptying window so
     # the full mouth stays flush while supply exists and rounds cleanly on detach.
-    tail_cutoff = float(end) - tail_pinch * (0.72 * radial * radial + 0.22 * arch_u[ids])
+    # Let individual slots stop feeding at different times even near the
+    # axis. A radius-only cutoff leaves a densely packed last central plug.
+    tail_cutoff = float(end) - tail_pinch * (0.72 * radial * radial + 1.45 * arch_u[ids])
     live_birth = (birth <= time) & (birth <= tail_cutoff)
     if not np.any(live_birth):
         empty = np.empty(0, dtype=np.float64)
@@ -270,7 +272,9 @@ def sample_grains(
 
     # Gentle inward pinch strictly during the final neck-emptying moment.
     tail_rem = np.clip((float(end) - birth) / max(1e-6, tail_pinch), 0.0, 1.0)
-    tail_narrow = _last_packet_width(tail_rem)
+    # The supply has already thinned by lane. Avoid compressing its last
+    # few surviving grains back into the same few pixels.
+    tail_narrow = _last_packet_width(tail_rem, minimum=.59)
 
     # Gentle cohort-advected contour breathing (travels downward with the grains).
     rel_env = 1.0 - np.exp(-released / max(8.0, 1.4 * half))
@@ -381,6 +385,15 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
         tail_span = max(4.0, 0.38 * half)
         u_tail = np.clip((pos_z - tail_depth) / tail_span, 0.0, 1.0)
         fade *= u_tail * u_tail * (3.0 - 2.0 * u_tail)
+        # After separation the last grains still fall at full opacity. Let
+        # their moving gaps show through as the packed backing breaks up.
+        # Retain backing farther downstream while a long jet is still dense.
+        travel = min(1.0, tail_depth / max(4.0 * grain_scale, 0.40 * half))
+        travel *= travel * (3.0 - 2.0 * travel)
+        ahead = np.clip((pos_z - tail_depth) / max(8.0 * grain_scale, 2.5 * half), 0.0, 1.0)
+        support = 1.0 - travel * (1.0 - ahead * ahead)
+        radii *= support
+        fade *= support
 
     thin_fade = min(1.0, max(0.0, (half / max(0.5, grain_scale) - 2.0) / 3.0))
     fade *= thin_fade

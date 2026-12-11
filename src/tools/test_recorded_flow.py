@@ -99,6 +99,18 @@ class RecordedFlowTests(unittest.TestCase):
         self.assertIsNotNone(rib_tail)
         self.assertAlmostEqual(float(rib_tail[3][0]), 0.0, places=5)
 
+    def test_separated_tail_exposes_grains_above_a_nearly_full_cup(self):
+        half, gap, grain = 24., 32., 1.
+        for period in (5., 50.):
+            with self.subTest(period=period):
+                time = period + hourglass_transit(period, half).age_at(10.)
+                z, _, radius, coverage, _, _ = _ribbon_profile(
+                    time, period, half, gap, grain, gap + 10., 0., 97)
+                above_pile = (z >= 14.) & (z <= gap)
+                self.assertLess(np.max((radius * coverage)[above_pile]), 3. * grain)
+                grains = sample_grains(time, period, half, gap, grain, floor_depth=2. * R)
+                self.assertTrue(np.any((grains.depth >= 14.) & (grains.depth <= gap)))
+
     def test_multi_seed_stability_and_tail_exhaustion(self):
         half, flow = glass(5.0)
         floor = 2.0 * R
