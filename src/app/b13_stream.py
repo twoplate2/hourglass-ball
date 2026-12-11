@@ -100,6 +100,12 @@ EDGE_KNOTS_PER_SECOND = 7.5
 EDGE_WIDTH_VARIATION = 0.52
 
 
+def _last_packet_width(remaining):
+    # A taper persists across several neighbouring birth cohorts, instead of
+    # all the last grains retaining most of the mouth width until cutoff.
+    return .18 + .82 * remaining * remaining * (3. - 2. * remaining)
+
+
 def _target_grain_rate(end, half, floor_depth, grain_scale):
     """Choose a steady grain rate utilizing the single 4096-quad batch richly."""
     transit = hourglass_transit(end, half)
@@ -120,8 +126,8 @@ def _birth_samples(serial, rate, seed_shift, arch_span):
 
 
 @lru_cache(maxsize=32)
-def first_visible_floor_contact(end, half, floor_depth, grain_scale, opening_seed, stride=1):
-    """When a small group of visible grains has actually crossed the empty floor."""
+def _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride):
+    """Sample the leading optical trajectories once for the empty cup."""
     transit = hourglass_transit(end, half)
     rate = _target_grain_rate(end, half, max(20., floor_depth), grain_scale)
     flight = transit.age_at(floor_depth)
@@ -129,16 +135,31 @@ def first_visible_floor_contact(end, half, floor_depth, grain_scale, opening_see
     arch_span = min(.20 * end, .125 / time_scale_for_duration(end))
     seed_shift = int(opening_seed or 0) * 6364136223846793005 & (BLOCK - 1)
     lanes, jitter = _birth_material()[1:3]
-    count = 32
+    ranks = (2, 3, 5, 8, 17, 35)
+    count = 64
     while True:
         serial = np.arange(0, count * stride, stride, dtype=np.int64)
         ids, _, birth = _birth_samples(serial, rate, seed_shift, arch_span)
         arrivals = birth + flight / transit.lane_factor(lanes[ids], jitter[ids])
-        contact = float(np.partition(arrivals, 2)[2])
+        order = np.argsort(arrivals)[:ranks[-1] + 1]
+        contact = float(arrivals[order[-1]])
         # Even the fastest unsampled grain cannot reach the floor before this group.
         if count * stride / rate + fastest >= contact:
-            return contact
+            return tuple((float(arrivals[i]), float(birth[i]), float(lanes[ids[i]]),
+                          float(jitter[ids[i]])) for i in order[list(ranks)])
         count *= 2
+
+
+def first_visible_floor_contact(end, half, floor_depth, grain_scale, opening_seed, stride=1):
+    return _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride)[0][0]
+
+
+@lru_cache(maxsize=32)
+def opening_contact_shares(end, half, floor_depth, grain_scale, opening_seed, stride):
+    """Split one carrier across the pioneer grains and the denser following flow."""
+    arrivals = _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride)
+    return tuple((birth, lane, jitter, weight) for (_, birth, lane, jitter), weight in
+                 zip(arrivals, (.002, .012, .026, .08, .22, .66)))
 
 
 def sample_grains(
@@ -184,7 +205,7 @@ def sample_grains(
     rate = _target_grain_rate(end, half, floor_depth, grain_scale)
 
     arch_span = min(0.20 * end, 0.125 / t_scale)
-    tail_pinch = min(0.10 * end, 0.13 / t_scale)
+    tail_pinch = min(0.14 * end, 0.34 / t_scale)
     min_factor = transit.lane_factor(1.0, -1.0)
     max_flight = transit.age_at(limit + 8.0 * grain_scale) / max(0.25, min_factor) + arch_span + 0.03
 
@@ -247,7 +268,7 @@ def sample_grains(
 
     # Gentle inward pinch strictly during the final neck-emptying moment.
     tail_rem = np.clip((float(end) - birth) / max(1e-6, tail_pinch), 0.0, 1.0)
-    tail_narrow = 0.62 + 0.38 * (tail_rem * tail_rem * (3.0 - 2.0 * tail_rem))
+    tail_narrow = _last_packet_width(tail_rem)
 
     # Gentle cohort-advected contour breathing (travels downward with the grains).
     rel_env = 1.0 - np.exp(-released / max(8.0, 1.4 * half))
@@ -262,6 +283,9 @@ def sample_grains(
     # The loose fringe follows less than the shoulder: in a dense packet
     # the core catches up with its surrounding grains, then opens out again.
     shoulder = np.abs(eff_lane) * (1.0 - 0.60 * np.abs(eff_lane) ** 2)
+    # Move grains from the middle lanes into a dense shoulder as its core
+    # expands. Keep the axis and the outermost lane anchored.
+    eff_lane = eff_lane + .92 * rel_env * eff_lane * (1. - np.abs(eff_lane)) * side_wave
     x = eff_lane * core_half * (1.0 + EDGE_WIDTH_VARIATION * rel_env * shoulder * side_wave)
 
     # Continuous shear-layer dispersion on outer grains (connected seamlessly to core).
@@ -282,7 +306,7 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     transit = hourglass_transit(end, half)
     t_scale = time_scale_for_duration(end)
     arch_span = min(0.20 * end, 0.125 / t_scale)
-    tail_pinch = min(0.10 * end, 0.13 / t_scale)
+    tail_pinch = min(0.14 * end, 0.34 / t_scale)
 
     dt_open = max(0.0, time - first_exit)
     # Center median grain depth (fastest +jitter pioneer grains run naturally ahead
@@ -324,11 +348,15 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
 
     # Matching rounded-dome tail pinch & surviving outer-lane envelope at final detach.
     tail_rem = np.clip((float(end) - cohort_births) / max(1e-6, tail_pinch), 0.0, 1.0)
-    tail_narrow = 0.62 + 0.38 * (tail_rem * tail_rem * (3.0 - 2.0 * tail_rem))
+    tail_narrow = _last_packet_width(tail_rem)
     r_tail = np.sqrt(np.clip((float(end) - cohort_births) / max(1e-6, 0.72 * tail_pinch), 0.0, 1.0))
 
     # At z <= 0 match the full mouth half-width `half`; downstream match `usable_half * w_core`.
     lip_t = np.clip(pos_z / max(10.0, 2.0 * half), 0.0, 1.0)
+    if time <= end:
+        # Supply still covers the opening. Keep the very top flush while the
+        # departing packet tapers below it; the upper sand supplies the lip.
+        tail_narrow += (1. - tail_narrow) * (1. - lip_t)
     base_half = half * (1.0 - lip_t) + max(0.65 * grain_scale, half - 0.32 * grain_scale) * lip_t
     # Only round the ribbon's top cap once the supply has actually detached (time > end),
     # keeping the lip 100% flush with the packed neck while upper sand still feeds it.
@@ -355,13 +383,15 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     thin_fade = min(1.0, max(0.0, (half / max(0.5, grain_scale) - 2.0) / 3.0))
     fade *= thin_fade
 
-    # Smoothly ramped cellular grain phase (starts at STREAM_RELEASE_SPEED with no flicker).
+    # Carry the core mottling down with the grains. Retain part of the spatial
+    # pitch so deep cells do not stretch into long streaks.
     cell_pitch = 3.2 * max(0.65, grain_scale)
     t_eff = max(0.0, float(time)) * t_scale
     ramp = 0.40
-    steady_v = 62.0
+    steady_v = 108.0
     scroll_z = steady_v * t_eff - (steady_v - STREAM_RELEASE_SPEED) * ramp * (1.0 - math.exp(-t_eff / ramp))
-    tex_v = (pos_z - scroll_z) / cell_pitch
+    material_depth = .40 * pos_z + .60 * steady_v * t_scale * flight_ages
+    tex_v = (material_depth - scroll_z) / cell_pitch
     lip_u = np.clip(pos_z / max(14.0, 2.4 * half), 0.0, 1.0)
     return zs, centers, radii, fade, tex_v, lip_u
 

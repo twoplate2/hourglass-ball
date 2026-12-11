@@ -62,6 +62,28 @@ class ShortGrainTests(unittest.TestCase):
 
 
 class B13StreamTests(unittest.TestCase):
+    def test_opening_carrier_keeps_its_mass_and_starts_with_a_grain_sized_share(self):
+        from b13_stream import opening_contact_shares
+
+        samples = opening_contact_shares(50., 20.46, 449., 1., 97, 1)
+        self.assertAlmostEqual(sum(weight for _, _, _, weight in samples), 1.)
+        self.assertLess(samples[0][-1], .01)
+        self.assertTrue(all(weight > 0. for _, _, _, weight in samples))
+
+    def test_detached_core_tapers_and_steady_mottle_accelerates_downstream(self):
+        import numpy as np
+        from b13_stream import _ribbon_profile
+
+        for half in (17., 25.):
+            z, _, radius, *_ = _ribbon_profile(50.35, 50., half, 25., 1., 40., 0., 97)
+            self.assertLess(np.interp(z[0] + 6., z, radius), .3 * half)
+        first = _ribbon_profile(10., 50., 17., 300., 1., 310., 0., 97)
+        later = _ribbon_profile(10.02, 50., 17., 300., 1., 310., 0., 97)
+        def displacement(depth):
+            phase = np.interp(depth, first[0], first[4])
+            return np.interp(phase, later[4], later[0]) - depth
+        self.assertGreater(displacement(150.), 1.3 * displacement(30.))
+
     def test_empty_cup_waits_for_visible_grains_at_the_floor(self):
         from b13_stream import first_visible_floor_contact, sample_grains
         import numpy as np

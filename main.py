@@ -28,7 +28,7 @@ import json
 # 沙流粒子的并行数组字段。numpy 缺失时整条向量化路径关闭,
 # 自动退回 update_particles 里的原标量循环 —— 不给沙漏制造风险。
 _P_FIELDS = ("px", "py", "pvy", "pxo", "pwp", "pwa", "psz", "ptl", "pli", "pdt",
-             "pmass", "pbt", "pbm")
+             "pmass", "pbt", "pbm", "pquiet")
 
 # 飞溅的并行数组字段 —— 与 `_P_FIELDS` 同一套做法(数组是真值, dict 只在取证时物化)。
 # `shas` 是「这颗有没有 `_still`」的 **float 0/1 标志**(不是 bool 数组: 沿用 `pli` 的先例,
@@ -4776,7 +4776,7 @@ class HourglassWidget(Widget):
         pli = self.pli
         pdt = self.pdt
         pmass = self.pmass
-        pbt, pbm = self.pbt, self.pbm
+        pbt, pbm, quiet = self.pbt, self.pbm, self.pquiet
         particles = []
         append = particles.append
         for i in range(pn):
@@ -4790,6 +4790,8 @@ class HourglassWidget(Widget):
             }
             if new_from is not None and i >= new_from:
                 d["_step_dt"] = float(pdt[i])
+            if quiet[i]:
+                d["_quiet_contact"] = True
             append(d)
         return particles
 
@@ -4811,7 +4813,7 @@ class HourglassWidget(Widget):
         ptl = self.ptl
         pli = self.pli
         pmass = self.pmass
-        pbt, pbm = self.pbt, self.pbm
+        pbt, pbm, quiet = self.pbt, self.pbm, self.pquiet
         for k in range(n):
             d = particles[k]
             px[k] = d.get("x", 0.0)
@@ -4824,6 +4826,7 @@ class HourglassWidget(Widget):
             ptl[k] = d.get("trail_time", 0.08)
             pli[k] = 1.0 if d.get("is_light", False) else 0.0
             pmass[k] = d.get("_sand_mass", 0.0)
+            quiet[k] = d.get("_quiet_contact", False)
             # Legacy injected particles acquire a stable material birth once.
             pbt[k] = d["_birth_time"] if "_birth_time" in d else getattr(self, "elapsed", 0.0)
             pbm[k] = d["_birth_scale"] if "_birth_scale" in d else getattr(self, "_particle_motion_scale", 1.0)
@@ -4837,6 +4840,12 @@ class HourglassWidget(Widget):
            `_eject_splash` 内部的 `uniform(vx) → uniform(vy) → choice((1,1,2))`。
         ⚠️ `mound_top` **未被使用**(出生高度用逐颗粒的 `hy`), 保留只为签名稳定。
         """
+        quiet_flags = getattr(self, "pquiet", None)
+        if quiet_flags is not None:
+            quiet = quiet_flags[hit_idx] != 0
+            if quiet.any():
+                self._sand_landed += float(_np.sum(self.pmass[hit_idx[quiet]]))
+                hit_idx, hit_dt = hit_idx[~quiet], _np.asarray(hit_dt)[~quiet]
         if len(hit_idx) >= 64:
             from splash_emitter import replay
             replay(self, hit_idx, hit_dt, globals())
@@ -5189,6 +5198,38 @@ class HourglassWidget(Widget):
             else:
                 self._eject_splash(x, self._mound_top_at(x), speed)
 
+    def _split_opening_carrier(self, i, birth, mass, clock, scale, remaining, first):
+        """Distribute opening mass across the optical front, keeping one impact emitter."""
+        from b13_stream import first_visible_floor_contact, opening_contact_shares
+        from grain_style import time_scale_for_duration
+        outlet = 2. * self._neck_y - self._taper["y_bot"]
+        half = self._taper["t_in"]
+        stream = getattr(self, "_b13_mesh", None) or getattr(self, "_b13_lines", None)
+        depth = (outlet - self._lower_sand_bot) / scale
+        args = (self.duration, half / scale, depth, (SAND_MATERIAL_COARSE / 1.8) ** .5,
+                self._opening_seed, getattr(stream, "stride", 1))
+        transit = self._b13_transit
+        factor = transit.lane_factor(self.pxo[i] / half, self.pwp[i] / math.pi - 1., birth=birth)
+        if birth + transit.age_at(depth) / factor > first_visible_floor_contact(*args) + .12 / time_scale_for_duration(self.duration):
+            return
+        samples = opening_contact_shares(*args)
+        stop = i + len(samples)
+        self._p_grow(stop + remaining)
+        for field in _P_FIELDS:
+            values = getattr(self, field)
+            values[i:stop] = values[i]
+        emitter = i if first else stop - 1
+        for j, (delay, lane, jitter, share) in enumerate(samples, i):
+            born = birth + delay
+            self.pmass[j] = mass * share
+            self.pquiet[j] = j != emitter
+            self.pbt[j] = born
+            self.pdt[j] = max(0., clock - born)
+            self.pxo[j] = lane * half
+            self.px[j] = self._cx + self.pxo[j]
+            self.pwp[j] = math.pi * (1. + jitter)
+        self.pn = stop
+
     def update_particles(self, dt, flow_dt=None):
         if not self._geom_ready:
             return
@@ -5403,7 +5444,12 @@ class HourglassWidget(Widget):
                     speed = max(0.0, distance / left - 225.0 * motion_scale ** 2 * left)
                     self.pvy[i] = min(self.pvy[i], -speed)
                 self.pmass[i] = mass
+                self.pquiet[i] = 0.
                 self.pn = i + 1
+                if b13 and _np is not None and birth < min(.12, .04 * end) and flow_clock < self._fall_delay:
+                    self._split_opening_carrier(i, birth, mass, flow_clock, glass_scale,
+                                                spawn_count - spawn_index - 1,
+                                                self._sand_released == 0. and spawn_index == 0)
             if b13:
                 self._sand_released = self._released_fraction_at(emit_end)
             elif spawn_count:
@@ -5560,6 +5606,8 @@ class HourglassWidget(Widget):
                 hit_dt = 0.0
                 if hit:
                     self._sand_landed += p.get("_sand_mass", 0.0)
+                    if p.get("_quiet_contact"):
+                        continue
                     d = old_y - hy
                     distance = d if d > 0 else 0
                     if b13:
