@@ -584,6 +584,8 @@ class BenchmarkRunner:
         "_sand_released", "_sand_landed", "_sand_pending", "_sand_active",
         "_sand_timing", "_sand_tail_span", "_stream_settle_age",
         "_mound_flow_clock", "_first_impact_clock", "_last_impact_clock",
+        "_contact_hits", "_bg_splash_acc", "_splash_reference_speed",
+        "_effect_random", "_splash_stats",
         "_sand_resized", "_opening_seed", "_opening_requested", "_opening_error",
         "_run_started_at", "_discharge_after_first_pile",
     )

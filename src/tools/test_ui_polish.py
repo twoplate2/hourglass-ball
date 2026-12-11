@@ -406,6 +406,53 @@ class SoundOptionTests(unittest.TestCase):
         self.assertIs(hg._sound, waves)
         hg._play_sound.assert_not_called()
 
+    def test_benchmark_state_fields_restore_splash_contact_history_and_guard_future_hits(self):
+        from collections import deque
+        import random
+
+        path = ROOT / "src/app/frame_benchmark.py"
+        runner = next(n for n in ast.parse(path.read_text(encoding="utf8")).body
+                      if isinstance(n, ast.ClassDef) and n.name == "BenchmarkRunner")
+        fields_node = next(n for n in runner.body if isinstance(n, ast.Assign)
+                           and any(isinstance(t, ast.Name) and t.id == "_STATE_FIELDS" for t in n.targets))
+        fields = ast.literal_eval(fields_node.value)
+        for required in ("_contact_hits", "_bg_splash_acc", "_splash_reference_speed",
+                         "_effect_random", "_splash_stats"):
+            self.assertIn(required, fields)
+
+        env = {"SPLASH_BG_PER_PARTICLE": 0, "SPLASH_BG_RATE": 760}
+        spawn_bg = method("HourglassWidget", "_spawn_bg_splashes", env)
+        emitted = []
+        hg = SimpleNamespace(
+            _contact_hits=deque([(15.0, 250.0, 300.0), (15.02, 252.0, 310.0)], maxlen=256),
+            _mound_flow_clock=0.016,
+            _first_impact_clock=None,
+            _bg_splash_acc=0.0,
+            _splash_density=1.0,
+            pn=10,
+            _mound_apex=lambda: 0.0,
+            _splash_random=lambda: random.Random(1),
+            _mound_top_at=lambda x: 10.0,
+            _eject_splash=lambda *a: emitted.append(("air", a)),
+            _eject_impact_churn=lambda *a: emitted.append(("churn", a)),
+            _eject_slope_roller=lambda *a: emitted.append(("roll", a)),
+        )
+        spawn_bg(hg, 1.0 / 60.0)
+        self.assertEqual(emitted, [])
+        self.assertEqual(len(hg._contact_hits), 0)
+
+    def test_sand_bg_popup_applies_light_theme_synchronously(self):
+        popup_cls = CLASSES["_SandBgPopup"]
+        open_fn = next(n for n in popup_cls.body if isinstance(n, ast.FunctionDef) and n.name == "open")
+        init_fn = next(n for n in popup_cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+        init_calls = [n.func.attr for n in ast.walk(init_fn)
+                      if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        open_calls = [n.func.attr for n in ast.walk(open_fn)
+                      if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        self.assertIn("_apply_light_theme", init_calls)
+        self.assertIn("_apply_light_theme", open_calls)
+        self.assertNotIn("schedule_once", open_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

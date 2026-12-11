@@ -46,6 +46,19 @@
      [short_grain_stream.py](<../src/app/short_grain_stream.py>) 的 `splash_colours()` 对所有 `srest > 0` 的触坡滚动颗粒立即取 `blend = 1.0`，将其色差压死在 `≤ ±6/255`（对比度 `< 2.4%`），在带噪点的沙堆斜坡上完全隐形；同时 `b13` 模式下 `_splash_density *= 0.62` 过度削减了 50s 等常规档飞溅量，`SPLASH_SLIDE_DAMP = 2.1` 阻尼过大导致滚粒滑行不足 `12px` 即停死。
    - **PC 1080p 飞溅颗粒跨 `round()` 阈值暴涨 4 倍且呈无抗锯齿硬方块**：
      1080p 窗口 `_R_inner ≈ 212～224px` 恰好越过 `210px` 临界值，使 `_eject_splash` 中 `round(_R_inner / 140.0)` 从 `1` 阶跃至 `2`（单粒面积暴涨 400%）；且 [flow_splash_experiment.py](<../src/app/flow_splash_experiment.py>) 的片段着色器直接输出纯色轴对齐正方形（`gl_FragColor = frag_color`），在 ~92 PPI 桌面显示器上呈现粗糙刺眼的马赛克方块感。
+6. **`v3.57` 全片录像（`D:\Temp\shalou2.mp4`，7,081 帧）逐帧复盘查明的 6 项深层缺陷根因（`v3.58` 重点根除对象）**
+   - **P0：Benchmark 结束后正常计时空球底“隔空提前飞溅” 2.23 秒**：
+     [frame_benchmark.py](<../src/app/frame_benchmark.py>) 的 `BenchmarkRunner._STATE_FIELDS` 还原了 `_mound_flow_clock = 0.0`，却遗漏了 `_contact_hits`、`_bg_splash_acc`、`_splash_reference_speed`、`_effect_random`、`_splash_stats`，导致 `15s` 轮残留的 `t≈15.0s` 撞击记录留在队列中；而 [main.py](<../main.py>) `_spawn_bg_splashes()` 仅检查 `_mound_flow_clock - hits[0][0] > 0.06`（`0.016 - 15.0 < 0` 永不淘汰），触发空球底持续喷溅。
+   - **P0/P1：下落沙柱前锋“秃边齐头香肠棒 + 底部悬空数颗孤点”**：
+     [b13_stream.py](<../src/app/b13_stream.py>) 离散粒子外侧车道受 `arch_delay` 与 `1 - 0.14*lane²` 慢速滞后，距尖端上方 `35~60px` 区间尚无外道离散粒到达，但 `_ribbon_profile()` 仍按接近全宽绘制实心条带，直接裸露出无外缘散粒掩护的半透明秃边圆头棒。**正解**：为条带按每个深度 `z` 计算精确物理到达车道包络 $r_{\text{env}}(z, t)$，使条带半径与消融严格落在已抵达离散颗粒包络内部，并在片元径向边界加入微晶粒粗糙扰动，消除秃边与分层感。
+   - **P1：末段收尾“一刀平切 + 方形稀疏筛子块滞留 0.5 秒”**：
+     [main.py](<../main.py>) `_upper_funnel_params()` 的 `s2 = 1 - smoothstep(0.85, 1.0, p)` 过早将最后 15% 上沙面拉平；[b13_stream.py](<../src/app/b13_stream.py>) 的 `tail_cutoff` 仅 `0.042s` 近乎平切截断且未对末段收窄抽丝，导致断流后宽口慢道残粒悬空成方形筛子云近半秒。**正解**：将上漏斗收平推迟至 `0.97..1.0`，末段采用由外向内的 V 形抽丝收束 `tail_pinch`（外道先止、中轴最后收细落定，条带与离散粒共用同一抽丝宽度包络，同时保持 `test_opening_transit.py` 与 `test_short_grain.py` 全部断流单调性不变量）。
+   - **P1：超长档（`3.3h / 16.7h`）触底后僵直干插 `0.30~0.40s` 零飞溅反馈**：
+     首批碰撞载体因随机 `lane/jitter` 晚于最快可见先锋粒约 `0.08s`，且细颈初期 `apex < 2.0px` 时 `_eject_impact_churn()` 与 `_eject_slope_roller()` 全被门槛拦截，普通 `_eject_splash` 初期又躲在 `5.6px` 柱宽内部。**正解**：`b13` 首颗载体对准中心先锋车道实现首触毫秒同步；放开 `_eject_impact_churn()` 在低 `apex` 下的冲击缘低掠外溅并承接 `_spawn_bg_splashes` 低堆高槽位，触底即刻呈现细腻微溅。
+   - **P2：紧凑竖屏（`_R_inner <= 209px`）斜坡滚落感偏细碎**：
+     加强 `_eject_impact_churn()` 上坡贴面低掠滚跳（saltation）与 `_eject_slope_roller()` 初速/长程滑行阻尼（`damp=0.92 / slope_gain=0.86 / rest_life=1.65s`），并适度提高活跃滚落期双极受光反差（停稳仍严格归零 `≤7/255` 无白环）。
+   - **P2：所有弹窗打开前 2 帧深灰黑底闪烁**：
+     [main.py](<../main.py>) `_SandBgPopup` 将 `_apply_light_theme` 延迟到 `Clock.schedule_once(..., 0)`，导致前 2 帧露出 Kivy 默认深灰容器底板。**正解**：在 `_SandBgPopup.__init__` 构造完毕及 `open()` 内同步立即应用暖白容器背景（幂等去重绑定），实现打开第 0 帧即零闪烁。
 
 ---
 

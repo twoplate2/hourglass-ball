@@ -394,14 +394,14 @@ def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
             rgb=[max(0.0,min(1.0,base[k]+detail)) for k in range(3)]
             if svxs is not None and rests[i]>0.0 and stills[i]<=0.0:
                 speed=abs(svxs[i])
-                if speed>6.0:
-                    roll_e=min(1.0,(speed-6.0)/38.0)
-                    glint=seed_u-.42
+                if speed>5.0:
+                    roll_e=min(1.0,(speed-5.0)/34.0)
+                    glint=seed_u-.40
                     if glint>=0.0:
-                        lift=roll_e*(0.32+0.68*glint)
-                        rgb=[max(0.0,min(1.0,rgb[k]+(light[k]-rgb[k])*lift+0.055*roll_e*glint)) for k in range(3)]
+                        lift=roll_e*(0.38+0.68*glint)
+                        rgb=[max(0.0,min(1.0,rgb[k]+(light[k]-rgb[k])*lift+0.072*roll_e*glint)) for k in range(3)]
                     else:
-                        shade=roll_e*(-glint)*0.34
+                        shade=roll_e*(-glint)*0.40
                         rgb=[max(0.0,min(1.0,rgb[k]-shade)) for k in range(3)]
             result.append(tuple(round(max(0.0,min(1.0,light[k]+(rgb[k]-light[k])*blend))*255)
                                 for k in range(3))+(255,))
@@ -422,17 +422,17 @@ def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
     ground=np.clip(np.asarray(base)[None,:]+detail[:,None],0.0,1.0)
     if svxs is not None:
         vx=np.abs(np.asarray(svxs[:count],dtype=np.float64))
-        rolling=(rest>0.0)&(still<=0.0)&(vx>6.0)
+        rolling=(rest>0.0)&(still<=0.0)&(vx>5.0)
         if np.any(rolling):
-            roll_e=np.clip((vx[rolling]-6.0)/38.0,0.0,1.0)
-            glint=seed_u[rolling]-.42
+            roll_e=np.clip((vx[rolling]-5.0)/34.0,0.0,1.0)
+            glint=seed_u[rolling]-.40
             bright=glint>=0.0
             g_roll=ground[rolling]
             light_arr=np.asarray(light)[None,:]
             pos_g=np.maximum(0.0,glint)
-            lift=(roll_e*(0.32+0.68*pos_g))[:,None]
-            bright_rgb=np.clip(g_roll+(light_arr-g_roll)*lift+(0.055*roll_e*pos_g)[:,None],0.0,1.0)
-            dark_rgb=np.clip(g_roll-(roll_e*np.maximum(0.0,-glint)*0.34)[:,None],0.0,1.0)
+            lift=(roll_e*(0.38+0.68*pos_g))[:,None]
+            bright_rgb=np.clip(g_roll+(light_arr-g_roll)*lift+(0.072*roll_e*pos_g)[:,None],0.0,1.0)
+            dark_rgb=np.clip(g_roll-(roll_e*np.maximum(0.0,-glint)*0.40)[:,None],0.0,1.0)
             ground[rolling]=np.where(bright[:,None],bright_rgb,dark_rgb)
     rgb=np.asarray(light)[None,:]+(ground-np.asarray(light)[None,:])*blend[:,None]
     rgba=np.empty((count,4),dtype=np.uint8)

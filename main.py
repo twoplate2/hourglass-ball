@@ -625,11 +625,11 @@ _NECK_SINK = None
 # splash 重力对 `motion_scale` 的指数 —— **只给对照实验用, 默认 1.0 = 现状逐位不变**。
 SPLASH_G_SCALE = float(os.environ.get("HG_SPLASH_G", "1.0"))
 # 触坡后沿坡滚动滑移，受重力坡度分量与干摩擦共同作用停稳后再融入沙面。
-SPLASH_SLIDE_DAMP = float(os.environ.get("HG_SPLASH_SLIDE", "1.05"))   # 坡面摩擦(1/秒)
-SPLASH_REST_LIFE = float(os.environ.get("HG_SPLASH_REST", "1.45"))     # 滚动滑移阶段最久多久(s)
+SPLASH_SLIDE_DAMP = float(os.environ.get("HG_SPLASH_SLIDE", "0.92"))   # 坡面摩擦(1/秒)
+SPLASH_REST_LIFE = float(os.environ.get("HG_SPLASH_REST", "1.65"))     # 滚动滑移阶段最久多久(s)
 SPLASH_STILL_LIFE = float(os.environ.get("HG_SPLASH_STILL", "0.22"))   # **停住之后**再留多久(s)
-SPLASH_SLOPE_GAIN = float(os.environ.get("HG_SPLASH_SLOPE", "0.78"))
-SPLASH_MIN_VX = float(os.environ.get("HG_SPLASH_MINVX", "3.0"))       # 小于它就当停住(px/s)
+SPLASH_SLOPE_GAIN = float(os.environ.get("HG_SPLASH_SLOPE", "0.86"))
+SPLASH_MIN_VX = float(os.environ.get("HG_SPLASH_MINVX", "2.6"))       # 小于它就当停住(px/s)
 
 
 def _autofit_font(btn, base_size, pad=6.0, floor=0.6):
@@ -2396,6 +2396,8 @@ class _SandBgPopup(Popup):
             self._ov_rect = Rectangle(pos=(0, 0), size=(0, 0))
         self.bind(pos=self._upd_popup_bg, size=self._upd_popup_bg)
         self.bind(_anim_alpha=self._upd_overlay)         # 自己那块也要跟着开/关动画淡入淡出
+        self._ctr_bound = None
+        self._apply_light_theme()
 
     def _upd_popup_bg(self, inst, _value):
         self._popup_bg.pos = inst.pos
@@ -2461,7 +2463,7 @@ class _SandBgPopup(Popup):
                 # ⚠️ 竖屏开的弹窗**也要登记** —— 否则"竖屏开着弹窗再转横屏"时
                 #    没人通知它 (2026-10-06 r32-1号 设备实测的那条 E1 缺陷)。
                 layer.track_popup(self)
-            Clock.schedule_once(self._apply_light_theme, 0)
+            self._apply_light_theme()
             self._set_overlay_rotated(False)     # 竖屏: 走自带遮罩(自己那块收起)
             return
         # 横屏: 不再把弹窗挂 Window(Window 不旋转), 改挂旋转层让其随层旋转成竖构图。
@@ -2494,7 +2496,7 @@ class _SandBgPopup(Popup):
         self._anim_alpha = 1.
         self.dispatch('on_open')
         self._set_overlay_rotated(True)          # 横屏: 自带那层只盖 55% 屏宽, 换自己那块正方形
-        Clock.schedule_once(self._apply_light_theme, 0)
+        self._apply_light_theme()
 
     def _align_center(self, *_args):
         """ModalView 原版是 `if self._is_open: self.center = self._window.center`。
@@ -2595,14 +2597,22 @@ class _SandBgPopup(Popup):
         self._is_open = False
 
     def _apply_light_theme(self, *_):
-        """清空 _container 深色背景,替换为浅色"""
+        """清空 _container 深色背景,替换为浅色（幂等，首帧同步生效避免黑底闪烁）。"""
         try:
-            container = self.content.parent
-            container.canvas.before.clear()
-            with container.canvas.before:
-                Color(*self._bg_rgb, 1)
-                self._ctr_bg = Rectangle(pos=container.pos, size=container.size)
-            container.bind(pos=self._upd_ctr_bg, size=self._upd_ctr_bg)
+            container = getattr(self, "container", None)
+            if container is None and self.content is not None:
+                container = self.content.parent
+            if container is None:
+                return
+            if getattr(self, "_ctr_bound", None) is not container:
+                container.canvas.before.clear()
+                with container.canvas.before:
+                    Color(*self._bg_rgb, 1)
+                    self._ctr_bg = Rectangle(pos=container.pos, size=container.size)
+                container.bind(pos=self._upd_ctr_bg, size=self._upd_ctr_bg)
+                self._ctr_bound = container
+            else:
+                self._upd_ctr_bg(container, None)
         except Exception:
             pass
 
@@ -5073,17 +5083,18 @@ class HourglassWidget(Widget):
             return -1
         profile = self._mound_profile
         apex = self._mound_apex()
-        if profile is None or apex <= 2.0 or v_impact <= 0.0:
+        if profile is None or v_impact <= 0.0:
             return -1
         rng = self._splash_random()
         diameter = max(6.0, self._contact_flow_diameter())
-        # Half of churn launches right at the crater rim; half skips gently down the upper slope.
-        saltate = rng.random() < 0.55 and apex > 18.0
+        # When a visible cone has formed, most churn skips gently down the upper-mid slope;
+        # on initial floor contact (including ultra-long fine streams), fan out immediately at the rim.
+        saltate = rng.random() < 0.68 and apex > 14.0
         if saltate:
-            slope_reach = min(0.62 * self._R_inner, max(1.4 * diameter, apex * 1.15))
-            offset = side * rng.uniform(0.55 * diameter, slope_reach)
+            slope_reach = min(0.68 * self._R_inner, max(1.6 * diameter, apex * 1.25))
+            offset = side * rng.uniform(0.50 * diameter, slope_reach)
         else:
-            offset = side * rng.uniform(0.35, 1.15) * (0.5 * diameter)
+            offset = side * rng.uniform(0.55, 1.35) * (0.5 * diameter)
         x = self._cx + offset
         height, free, thick = profile.column(offset, apex)
         if not free and thick > 0.0:
@@ -5096,11 +5107,11 @@ class HourglassWidget(Widget):
         reference = self._splash_reference_speed or float(v_impact)
         if saltate:
             # Low grazing hop hugging the cone slope so downhill rolling cascade is vivid.
-            speed = reference * rng.uniform(0.18, 0.36) * self._splash_speed_scale
-            angle = rng.uniform(math.radians(66.0), math.radians(84.0))
+            speed = reference * rng.uniform(0.22, 0.44) * self._splash_speed_scale
+            angle = rng.uniform(math.radians(68.0), math.radians(85.0))
         else:
-            speed = reference * rng.uniform(0.16, 0.34) * self._splash_speed_scale
-            angle = rng.uniform(math.radians(46.0), math.radians(76.0))
+            speed = reference * rng.uniform(0.18, 0.36) * self._splash_speed_scale
+            angle = rng.uniform(math.radians(52.0), math.radians(78.0))
         vx = side * math.sin(angle) * speed
         vy = math.cos(angle) * speed
         scale = self._particle_motion_scale
@@ -5126,7 +5137,7 @@ class HourglassWidget(Widget):
             return -1
         rng = self._splash_random()
         diameter = max(6.0, self._contact_flow_diameter())
-        offset = side * rng.uniform(0.45, 1.35) * (0.5 * diameter)
+        offset = side * rng.uniform(0.40, 1.85) * (0.5 * diameter)
         x = self._cx + offset
         height, free, thick = profile.column(offset, apex)
         if height <= 1.5 or (not free and thick > 0.0):
@@ -5138,7 +5149,7 @@ class HourglassWidget(Widget):
         hw, hh = max(0.45, 0.5 * kw * px), max(0.45, 0.5 * kh * px)
         gd = rng.uniform(SPLASH_GRAV_LO, SPLASH_GRAV_HI)
         reference = self._splash_reference_speed or float(v_impact)
-        vx = side * reference * rng.uniform(0.14, 0.34) * self._splash_speed_scale
+        vx = side * reference * rng.uniform(0.20, 0.42) * self._splash_speed_scale
         y_surface = self._lower_sand_bot + height + 0.35 * hh
         i = self._s_append(x, y_surface, vx, 0.0, hw, hh, gd)
         self.srest[i] = 1e-4
@@ -5148,9 +5159,10 @@ class HourglassWidget(Widget):
     def _spawn_bg_splashes(self, dt):
         """复用近期真实撞击位置和速度, 同时产生抛物线飞溅、坑口翻腾与斜坡滚落细粒。"""
         hits = self._contact_hits
-        while hits and self._mound_flow_clock - hits[0][0] > 0.06:
+        while hits and (self._mound_flow_clock - hits[0][0] > 0.06
+                        or hits[0][0] > self._mound_flow_clock + 1e-6):
             hits.popleft()
-        if not hits:
+        if not hits or self._first_impact_clock is None:
             self._bg_splash_acc = 0.0
             return
         rate = SPLASH_BG_PER_PARTICLE * self.pn if SPLASH_BG_PER_PARTICLE > 0 else SPLASH_BG_RATE
@@ -5160,6 +5172,7 @@ class HourglassWidget(Widget):
         self._bg_splash_acc = min(self._bg_splash_acc - count, rate / 60.0)
         rng = self._splash_random()
         samples = tuple(hits)
+        low_mound = self._mound_apex() <= 2.5
         for k in range(count):
             _, x, speed = samples[rng.randrange(len(samples))]
             slot = k % 10
@@ -5167,7 +5180,10 @@ class HourglassWidget(Widget):
             if rng.random() < 0.35:
                 side = -side
             if slot in (2, 6, 9):
-                self._eject_slope_roller(side, speed)
+                if low_mound:
+                    self._eject_impact_churn(side, speed)
+                else:
+                    self._eject_slope_roller(side, speed)
             elif slot in (4, 8):
                 self._eject_impact_churn(side, speed)
             else:
@@ -5349,6 +5365,10 @@ class HourglassWidget(Widget):
                     # Each equal-mass release samples the fast and slow lanes.
                     slot = spawn_index // 2 if spawn_index % 2 else spawn_count - 1 - spawn_index // 2
                     phase = (math.tau * slot + phase) / spawn_count
+                elif b13 and self._sand_released == 0.0 and spawn_index == 0:
+                    # Sync the first physical contact carrier with the fastest visible center grain.
+                    x_off *= 0.12
+                    phase = math.tau * 0.985
                 trail_time = random.uniform(0.018, 0.032)
                 i = self.pn
                 self.px[i] = cx + x_off
@@ -6108,7 +6128,7 @@ class HourglassWidget(Widget):
         half_chord = math.sqrt(max(0.0, self._R_inner ** 2
                                    - (self._R_inner - height) ** 2))
         s1 = _smoothstep(0.0, 0.25, p)
-        s2 = 1.0 - _smoothstep(0.85, 1.0, p)
+        s2 = 1.0 - _smoothstep(0.97, 1.0, p)
         # d 仍乘 s1/s2 包络(评审: "d 继续乘原有的随沙量出现、收敛的包络"), 满球/空球自动收敛成平面。
         # b 不需要额外的 p 增长项 —— C 本身随沙量变化(半弦宽), 已含"慢慢出来"。
         from_mouth = max(0.0, self._upper_sand_bot + height
@@ -6457,9 +6477,10 @@ class HourglassWidget(Widget):
                 #    用户原话: "至少附近他要有嘛, 有强到弱嘛, 正态分布啥的"。
                 _t = frac ** 1.8                    # 0→0 1→1, 前段慢后段快 ⇒ 前半程更密
                 dx = side * (start + (foot - start) * _t)
-                y = base + prof.contact(dx, apex)
-                if not prof.free_surface(dx, apex):
+                y_col, is_free, thick = prof.column(dx, apex)
+                if not is_free or thick <= SURFACE_MARKER_INSET + 1.0:
                     continue
+                y = base + y_col
                 _h = 1.5
                 _sl = (prof.contact(dx + _h, apex) - prof.contact(dx - _h, apex)) / (2.0 * _h)
                 # 远端(坡脚)只保留 25% 不透明度 ⇒ 落点附近密而亮、越往外越稀越淡

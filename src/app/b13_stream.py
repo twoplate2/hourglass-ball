@@ -52,9 +52,9 @@ def _birth_material():
     lip_shift = packed_lanes - lanes
 
     # Continuous power-law edge scatter starting from 0 (no detached gap!):
-    # most edge grains hug the column, while a tail of loose grains drifts further out.
-    u_out = np.clip((np.abs(lanes) - 0.56) / 0.44, 0.0, 1.0)
-    fringe_amp = np.sign(lanes) * (u_out ** 1.45) * (rng.random(BLOCK) ** 1.75)
+    # dense halo of edge grains hugging the core with a softer outer tail.
+    u_out = np.clip((np.abs(lanes) - 0.48) / 0.52, 0.0, 1.0)
+    fringe_amp = np.sign(lanes) * (u_out ** 1.28) * (rng.random(BLOCK) ** 1.65)
     fringe_wobble = rng.uniform(-1.0, 1.0, BLOCK)
     arch_u = rng.random(BLOCK)
 
@@ -147,7 +147,8 @@ def sample_grains(
     t_scale = time_scale_for_duration(end)
     rate = _target_grain_rate(end, half, floor_depth, grain_scale)
 
-    arch_span = min(0.22 * end, 0.18 / t_scale)
+    arch_span = min(0.20 * end, 0.125 / t_scale)
+    tail_pinch = min(0.10 * end, 0.13 / t_scale)
     min_factor = transit.lane_factor(1.0, -1.0)
     max_flight = transit.age_at(limit + 8.0 * grain_scale) / max(0.25, min_factor) + arch_span + 0.03
 
@@ -179,7 +180,9 @@ def sample_grains(
     arch_delay = arch_span * (0.72 * radial * radial + 0.28 * arch_u[ids] * radial)
     birth = first_exit + t_nom + arch_delay
 
-    tail_cutoff = float(end) - min(0.12 * end, 0.042 / t_scale) * (0.75 * radial * radial + 0.25 * arch_u[ids])
+    # Rounded dome tail cutoff timed strictly to the final neck-emptying window so
+    # the full mouth stays flush while supply exists and rounds cleanly on detach.
+    tail_cutoff = float(end) - tail_pinch * (0.72 * radial * radial + 0.22 * arch_u[ids])
     live_birth = (birth <= time) & (birth <= tail_cutoff)
     if not np.any(live_birth):
         empty = np.empty(0, dtype=np.float64)
@@ -214,21 +217,25 @@ def sample_grains(
     lip_blend = np.exp(-released / max(12.0, 2.6 * half))
     eff_lane = lane + lip_shift[ids] * lip_blend
 
+    # Gentle inward pinch strictly during the final neck-emptying moment.
+    tail_rem = np.clip((float(end) - birth) / max(1e-6, tail_pinch), 0.0, 1.0)
+    tail_narrow = 0.62 + 0.38 * (tail_rem * tail_rem * (3.0 - 2.0 * tail_rem))
+
     # Gentle cohort-advected contour breathing (travels downward with the grains).
     rel_env = 1.0 - np.exp(-released / max(8.0, 1.4 * half))
     knots = birth * t_scale * 4.2 + (seed_shift & 63)
     w_fluct, sway_fluct = _cohort_waves(knots, wave_width, wave_sway)
 
     usable_half = max(0.65 * grain_scale, half - 0.32 * grain_scale)
-    core_half = usable_half * w_core * (1.0 + 0.028 * rel_env * w_fluct)
-    axis_x = half * (0.016 * rel_env * sway_fluct)
+    core_half = usable_half * w_core * tail_narrow * (1.0 + 0.028 * rel_env * w_fluct)
+    axis_x = half * (0.016 * rel_env * sway_fluct) * tail_narrow
 
     x = axis_x + eff_lane * core_half
 
     # Continuous shear-layer dispersion on outer grains (connected seamlessly to core).
-    spread_grow = 1.0 - np.exp(-released / (2.0 * half + 28.0))
-    spread_span = (0.105 * half + 2.1 * grain_scale) * spread_grow
-    x += fringe_amp[ids] * spread_span + fringe_wobble[ids] * (0.45 * grain_scale * spread_grow)
+    spread_grow = 1.0 - np.exp(-released / (2.0 * half + 26.0))
+    spread_span = (0.088 * half + 1.65 * grain_scale) * spread_grow * tail_narrow
+    x += fringe_amp[ids] * spread_span + fringe_wobble[ids] * (0.42 * grain_scale * spread_grow * tail_narrow)
 
     inst_speed = transit.speed_at(eff_age) / t_scale
     stretch = np.clip(1.0 + 0.00065 * (inst_speed - STREAM_RELEASE_SPEED), 1.0, 1.32)
@@ -242,17 +249,13 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
         return None
     transit = hourglass_transit(end, half)
     t_scale = time_scale_for_duration(end)
+    arch_span = min(0.20 * end, 0.125 / t_scale)
+    tail_pinch = min(0.10 * end, 0.13 / t_scale)
 
-    lead_age = max(0.0, time - first_exit) * transit.lane_factor(0.0, 1.0)
-    nose_depth = transit.depth_at(lead_age)
-    if nose_depth <= 1.2 * grain_scale:
-        return None
-
-    # Pull the solid core ribbon slightly behind the fastest leading discrete grains
-    # once the stream has extended beyond the lip so the very tip is always led by
-    # loose pioneer grains rather than a blurry solid tip.
-    lead_gap = min(0.28 * nose_depth, max(0.0, (nose_depth - 8.0) * 0.35), 9.0 + 0.32 * half)
-    ribbon_nose = max(0.0, nose_depth - lead_gap)
+    dt_open = max(0.0, time - first_exit)
+    # Center median grain depth (fastest +jitter pioneer grains run naturally ahead
+    # by ~5-7%, so the ribbon never protrudes beyond the discrete grain front).
+    ribbon_nose = transit.depth_at(dt_open)
     if ribbon_nose <= 1.0 * grain_scale:
         return None
 
@@ -264,7 +267,7 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     # Start slightly inside the packed lip (-1.8) so there is zero gap at the neck seam.
     z_top = -1.8 * grain_scale if time <= end else max(0.0, tail_depth)
     z_bot = min(float(deepest) + 1.5 * grain_scale, ribbon_nose)
-    if z_bot - z_top <= 1.2 * grain_scale:
+    if z_bot - z_top <= 1.0 * grain_scale:
         return None
 
     zs = np.linspace(z_top, z_bot, RIBBON_ROWS, dtype=np.float64)
@@ -278,25 +281,37 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     rel_env = 1.0 - np.exp(-pos_z / max(8.0, 1.4 * half))
     w_fluct, sway_fluct = _cohort_waves(cohort_births * t_scale * 4.2 + (seed_shift & 63), wave_width, wave_sway)
 
+    # Exact physical arrival envelope r_env(z, t) matching sample_grains() arch_delay
+    # and lane_factor(r) = 1 - 0.14*r^2: guarantees the ribbon NEVER extends wider
+    # than the actual arrived outer discrete grains (zero bald sausage tip!).
+    lag_budget = np.maximum(1e-6, 0.72 * arch_span + 0.1628 * flight_ages)
+    r_env = np.sqrt(np.clip((dt_open - flight_ages) / lag_budget, 0.0, 1.0))
+
+    # Matching rounded-dome tail pinch & surviving outer-lane envelope at final detach.
+    tail_rem = np.clip((float(end) - cohort_births) / max(1e-6, tail_pinch), 0.0, 1.0)
+    tail_narrow = 0.62 + 0.38 * (tail_rem * tail_rem * (3.0 - 2.0 * tail_rem))
+    r_tail = np.sqrt(np.clip((float(end) - cohort_births) / max(1e-6, 0.72 * tail_pinch), 0.0, 1.0))
+
     # At z <= 0 match the full mouth half-width `half`; downstream match `usable_half * w_core`.
     lip_t = np.clip(pos_z / max(10.0, 2.0 * half), 0.0, 1.0)
     base_half = half * (1.0 - lip_t) + max(0.65 * grain_scale, half - 0.32 * grain_scale) * lip_t
-    radii = base_half * w_core * (1.0 + 0.028 * rel_env * w_fluct)
-    centers = half * (0.016 * rel_env * sway_fluct)
+    # Only round the ribbon's top cap once the supply has actually detached (time > end),
+    # keeping the lip 100% flush with the packed neck while upper sand still feeds it.
+    tail_shape = (0.16 + 0.84 * r_tail) if time > end else np.ones_like(r_tail)
+    radii = base_half * w_core * tail_narrow * tail_shape * (1.0 + 0.028 * rel_env * w_fluct)
+    centers = half * (0.016 * rel_env * sway_fluct) * tail_narrow
 
-    # Cohesive rounded tongue at the opening front + compact discrete-grain tip dissolve.
+    # Taper ribbon strictly inside the arrived discrete-grain envelope and dissolve
+    # grain-by-grain near the pointed spearhead tip where discrete grains take over.
     fade = np.ones_like(zs)
-    if ribbon_nose < deepest + 1.8 * half + 24.0:
-        tongue_len = min(max(12.0, 1.50 * half), max(4.0, 0.85 * ribbon_nose))
-        u_tongue = np.clip((ribbon_nose - pos_z) / tongue_len, 0.0, 1.0)
-        tip_shape = np.sqrt(np.clip(1.0 - (1.0 - u_tongue) ** 2, 0.0, 1.0))
-        radii = radii * (0.18 + 0.82 * tip_shape)
-
-        nose_span = min(max(9.0 * grain_scale, 0.50 * half + 6.0), max(3.5, 0.48 * ribbon_nose))
-        u_nose = np.clip((ribbon_nose - pos_z) / nose_span, 0.0, 1.0)
-        fade *= u_nose * u_nose * (3.0 - 2.0 * u_nose)
+    if ribbon_nose < deepest + 2.2 * half + 64.0:
+        radii = radii * (0.12 + 0.88 * r_env)
+        u_tip = np.clip((r_env - 0.12) / 0.50, 0.0, 1.0)
+        fade *= u_tip * u_tip * (3.0 - 2.0 * u_tip)
     if time > end:
-        tail_span = max(14.0, 2.0 * half + 20.0)
+        u_rtail = np.clip((r_tail - 0.06) / 0.38, 0.0, 1.0)
+        fade *= u_rtail * u_rtail * (3.0 - 2.0 * u_rtail)
+        tail_span = max(4.0, 0.38 * half)
         u_tail = np.clip((pos_z - tail_depth) / tail_span, 0.0, 1.0)
         fade *= u_tail * u_tail * (3.0 - 2.0 * u_tail)
 
@@ -365,12 +380,13 @@ void main(void) {
     float h1 = hash21(cell_id);
     float h2 = hash21(cell_id + vec2(19.7, 47.3));
 
-    // Right at the lip (lip_u == 0) fill up to u = 0.98 with full opacity so
-    // there is ZERO horizontal seam below the packed neck; downstream feather
-    // smoothly from 0.56..0.94 so discrete grains define the entire outer edge.
-    float inner_edge = mix(0.88, 0.56, v_meta.y);
-    float outer_edge = mix(0.99, 0.93, v_meta.y);
-    float radial_alpha = 1.0 - smoothstep(inner_edge, outer_edge, u);
+    // Right at the lip (lip_u == 0) fill up to u = 0.99 with full opacity so
+    // there is ZERO horizontal seam below the packed neck; downstream add
+    // cellular grain-edge roughness so the core merges seamlessly into outer grains.
+    float inner_edge = mix(0.88, 0.46, v_meta.y);
+    float outer_edge = mix(0.99, 0.90, v_meta.y);
+    float u_edge = u + (h1 - 0.5) * 0.18 * v_meta.y;
+    float radial_alpha = 1.0 - smoothstep(inner_edge, outer_edge, u_edge);
     // Grain-by-grain dissolve at the opening nose & draining tail (no blurry fog tip).
     float cell_fade = v_meta.x >= 0.995
         ? 1.0
