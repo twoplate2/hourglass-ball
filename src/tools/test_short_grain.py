@@ -62,6 +62,18 @@ class ShortGrainTests(unittest.TestCase):
 
 
 class B13StreamTests(unittest.TestCase):
+    def test_steady_core_stays_near_the_centre_through_passing_packets(self):
+        import numpy as np
+        from b13_stream import _ribbon_profile
+
+        for seed in (13, 97, 191):
+            offsets, radii = [], []
+            for time in np.linspace(10., 13., 91):
+                depths, centre, radius, *_ = _ribbon_profile(time, 50., 17., 240., 1., 245., 0., seed)
+                offsets.append(np.interp(90., depths, centre))
+                radii.append(np.interp(90., depths, radius))
+            self.assertLess(np.ptp(offsets), .23 * np.mean(radii))
+
     def test_opening_carrier_keeps_its_mass_and_starts_with_a_grain_sized_share(self):
         from b13_stream import opening_contact_shares
 

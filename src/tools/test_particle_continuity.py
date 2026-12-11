@@ -620,7 +620,7 @@ class BirthStorageTests(unittest.TestCase):
             if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='_P_FIELDS' for t in n.targets))
         self.assertTrue({'pbt','pbm'}.issubset(fields),'出生材质必须随真实粒子存储和回收')
         source=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='HourglassWidget')
-        methods={'_newbuf','_p_alloc','_p_grow','_p_to_dicts','_p_from_dicts'}
+        methods={'_newbuf','_p_alloc','_p_grow','_p_to_dicts','_p_from_dicts','_compact_after_hits'}
         cls=ast.ClassDef(name='Storage',bases=[],keywords=[],decorator_list=[],body=[n for n in source.body
             if isinstance(n,ast.FunctionDef) and n.name in methods])
         namespace={'_np':np if numpy_backend else None,'_P_FIELDS':fields}
@@ -631,6 +631,22 @@ class BirthStorageTests(unittest.TestCase):
         for name,values in {'pwp':[.2,.4],'ptl':[.02,.03],'pbt':[.05,1.25],
                             'pbm':[1.,2.],'psz':[1,2]}.items():getattr(w,name)[:]=values
         return w
+
+    def test_impact_compaction_keeps_every_surviving_column_in_order(self):
+        for numpy_backend in (True, False):
+            with self.subTest(numpy_backend=numpy_backend):
+                w = self.storage(numpy_backend)
+                w._p_grow(6)
+                w.pn = 6
+                columns = [v for v in vars(w).values() if isinstance(v, (list, np.ndarray))]
+                for index, values in enumerate(columns):
+                    values[:6] = [index * 10 + i for i in range(6)]
+                w._compact_after_hits([0, 2, 5])
+                self.assertEqual(w.pn, 3)
+                for index, values in enumerate(columns):
+                    self.assertEqual(list(values[:3]), [index * 10 + i for i in (1, 3, 4)])
+                w._compact_after_hits([0, 1, 2])
+                self.assertEqual(w.pn, 0)
 
     def test_birth_time_and_scale_survive_actual_growth_and_dict_compaction(self):
         for numpy_backend in (True,False):

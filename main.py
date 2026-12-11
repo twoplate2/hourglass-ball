@@ -4756,13 +4756,29 @@ class HourglassWidget(Widget):
         self._p_from_dicts(value)
         self._p_refresh_view()
 
+    def _compact_after_hits(self, hits):
+        """Drop impacted carriers in one stable pass over the live attributes."""
+        n = self.pn
+        new_count = n - len(hits)
+        if _np is not None:
+            keep = _np.ones(n, dtype=bool)
+            keep[hits] = False
+            for field in _P_FIELDS:
+                values = getattr(self, field)
+                values[:new_count] = values[:n][keep]
+        else:
+            removed = set(hits)
+            survivors = [i for i in range(n) if i not in removed]
+            for field in _P_FIELDS:
+                values = getattr(self, field)
+                values[:new_count] = [values[i] for i in survivors]
+        self.pn = new_count
+
     def _p_to_dicts(self, new_from=None):
         """数组 -> dict 列表。
 
-        只有外部读者和 **numpy 缺席时的标量兜底路径**用它; 向量化路径每帧不再构建。
-
-        `new_from`: 本帧新生的起始下标。标量兜底路径靠它把 `_step_dt`(帧内偏步长)
-        带回去 —— 漏了的话新粒子会拿到整帧 dt, 落得更远、提前触底, 画面就变了。
+        为快照和外部读者保留字典表示。传入本帧新生的起始下标 new_from
+        时，快照还包含这些粒子的帧内偏步长。
         """
         pn = self.pn
         px = self.px
@@ -4796,10 +4812,10 @@ class HourglassWidget(Widget):
         return particles
 
     def _p_from_dicts(self, particles):
-        """dict 列表 -> 数组。标量兜底路径与 `particles` 的写入端共用。
+        """dict 列表 -> 数组。用于恢复快照及写入 particles 属性。
 
         缺字段按渲染层的既有默认值补(wobble 系列 0、trail_time 0.08), 让只写部分字段的
-        外部工具仍能把粒子放进来; 兜底路径的 dict 由 `_p_to_dicts` 生成, 字段必然齐。
+        外部工具仍能把粒子放进来。
         """
         n = len(particles)
         self._p_grow(n)
@@ -5493,8 +5509,6 @@ class HourglassWidget(Widget):
         lower_top = self._lower_sand_top
         lower_center = self._lower_y_c
         tube_lim = max(1.0, neck_w - ow)
-        new_list = []
-        append_particle = new_list.append
         append_flare = self.flares.append
         lower_bot = self._lower_sand_bot
         Ri2 = self._R_inner * self._R_inner      # _sand_half_w 内联用(值与原来一致)
@@ -5557,33 +5571,40 @@ class HourglassWidget(Widget):
                                       motion_scale, now)
                     if _pm:
                         _pm("phys_replay")
-                    keep = _np.ones(pn, dtype=bool)
-                    keep[hit_idx] = False
-                    newpn = pn - nhit
-                    for _name in _P_FIELDS:
-                        _arr = getattr(self, _name)
-                        _arr[:newpn] = _arr[:pn][keep]
-                    self.pn = newpn
+                    self._compact_after_hits(hit_idx)
                     if _pm:
                         _pm("phys_compact")
         else:
-            # numpy 缺席时的兜底: 数组 -> dict -> 原标量循环 -> 写回数组。
-            particles = self._p_to_dicts(self._spawn_from)
-            for p in particles:
-                # 局部变量缓存:原来每颗粒几十次 dict 查找,这里改成读一次写回一次。
-                # 所有算式与随机数调用顺序保持逐字不变, 保证粒子流与画面完全一致。
-                step_dt = p.pop("_step_dt", dt)
-                y = p["y"]
-                vy = p["vy"]
+            # Scalar contact order is observable through the splash RNG. Read
+            # the live columns directly; only x, y and vy change on a survivor.
+            px, py, pvy = self.px, self.py, self.pvy
+            pxo, pwp, pwa, psz = self.pxo, self.pwp, self.pwa, self.psz
+            pdt, pbt = self.pdt, self.pbt
+            hits = []
+            motion_rows = None
+            if b13 and _np is not None and self.pn >= 64:
+                # Batch only the ballistic arithmetic. Keep collision and splash
+                # decisions in their original order, including partial birth steps.
+                live = slice(0, self.pn)
+                positions, speeds = transit.motion(flow_clock - pbt[live], pxo[live] / self._taper["t_in"],
+                                                   pwp[live] / math.pi - 1., gen_y, glass_scale, birth=pbt[live])
+                motion_rows = zip(positions.tolist(), speeds.tolist())
+            for i in range(self.pn):
+                step_dt = float(pdt[i])
+                y = float(py[i])
+                vy = float(pvy[i])
                 old_y, old_vy = y, vy
-                x_offset = p["x_offset"]
-                p_x_prev = p["x"]
-                wobble_phase = p["wobble_phase"]
-                wobble_amp = p["wobble_amp"]
-                size = p["size"]
-                if b13:
-                    y, vy = transit.motion(flow_clock - p["_birth_time"], x_offset / self._taper["t_in"],
-                                           wobble_phase / math.pi - 1., gen_y, glass_scale, birth=p["_birth_time"])
+                x_offset = float(pxo[i])
+                p_x_prev = float(px[i])
+                wobble_phase = float(pwp[i])
+                wobble_amp = float(pwa[i])
+                size = int(psz[i])
+                if motion_rows is not None:
+                    y, vy = next(motion_rows)
+                elif b13:
+                    birth = float(pbt[i])
+                    y, vy = transit.motion(flow_clock - birth, x_offset / self._taper["t_in"],
+                                           wobble_phase / math.pi - 1., gen_y, glass_scale, birth=birth)
                 else:
                     y += vy * step_dt + 0.5 * g * step_dt * step_dt
                     vy += g * step_dt
@@ -5605,8 +5626,9 @@ class HourglassWidget(Widget):
                     hit = y <= (hy - KILL_INSET)
                 hit_dt = 0.0
                 if hit:
-                    self._sand_landed += p.get("_sand_mass", 0.0)
-                    if p.get("_quiet_contact"):
+                    hits.append(i)
+                    self._sand_landed += float(self.pmass[i])
+                    if self.pquiet[i]:
                         continue
                     d = old_y - hy
                     distance = d if d > 0 else 0
@@ -5693,11 +5715,9 @@ class HourglassWidget(Widget):
                                 if sp >= 0:
                                     self.sdt[sp] = max(0.0, step_left)
                     continue
-                p["y"] = y
-                p["vy"] = vy
-                p["x"] = x
-                append_particle(p)
-            self._p_from_dicts(new_list)
+                py[i], pvy[i], px[i] = y, vy, x
+            if hits:
+                self._compact_after_hits(hits)
         self.mound_peak_offset = peak_offset
         grains_landed = self._sand_landed > landed_before
         if b13 and not self.pn:

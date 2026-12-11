@@ -92,7 +92,9 @@ def _cohort_waves(phase_knots, wave_width, wave_sway):
     i1 = (idx + 1) & 511
     w = wave_width[i0] + (wave_width[i1] - wave_width[i0]) * frac
     s = wave_sway[i0] + (wave_sway[i1] - wave_sway[i0]) * frac
-    return w, s
+    # Keep the width signal, but damp its left/right imbalance for both the
+    # visible grains and the core. Passing packets can still thicken one side.
+    return w, .58 * s
 
 
 # Both renderers track the same left/right packets by their time at the lip.
