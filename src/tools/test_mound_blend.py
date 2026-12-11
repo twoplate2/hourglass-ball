@@ -26,13 +26,27 @@ def model():
     cls=ns['_MoundProfile'];xs=np.linspace(-180,180,65)
     a=cls(180,(-.6*np.abs(xs)+np.sin(xs/20)*1.7).tolist())
     b=cls(180,(-.6*np.abs(xs)+np.cos(xs/27)*1.2).tolist())
-    w=SimpleNamespace(elapsed=0.,_mound_frames=[(a.shape,a),(b.shape,b)],
+    w=SimpleNamespace(elapsed=0.,duration=50.,_mound_frames=[(a.shape,a),(b.shape,b)],
                       _mound_frame_k=None,_mound_shape_cache=None,_mound_curve_cache=None,
                       _mound_blend_columns=None, _taper={"t_in": 27.}, _R_inner=180., _sand_landed=.5)
     return ns,w
 
 
 class MoundBlendTests(unittest.TestCase):
+    def test_sustained_feed_preserves_landing_height_and_both_slopes(self):
+        ns, w = model()
+        w._sand_landed = .855
+        reference = w._mound_frames[0][1]
+        xs = reference.radius * np.linspace(-.85, .85, 35)
+        ref_height = reference.apex_for_fraction(w._sand_landed)
+        expected = reference.contact_np(xs, ref_height)
+        ns['_sync_mound_frame'](w)
+        actual = w._mound_profile
+        height = actual.apex_for_fraction(w._sand_landed)
+        # Absolute positions include the centre, not just slope differences.
+        np.testing.assert_allclose(actual.contact_np(xs, height), expected,
+                                   rtol=0., atol=.005 * reference.radius)
+
     def test_fed_pile_retains_a_free_slope_on_both_sides(self):
         ns, w = model()
         w._sand_landed = .913

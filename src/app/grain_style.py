@@ -101,7 +101,9 @@ class B13Transit(NamedTuple):
         # At the end, a full stream crosses a short space above the bed.
         # Its bulk exit speed follows volumetric discharge / aperture area.
         discharge_speed = 4. * B13_REFERENCE_RADIUS**3 / (3. * duration * half**2)
-        span = min(.35 * duration, 2.0 / scale)
+        # Preserve a longer packing ramp on very short timers. At normal
+        # speed, an early boost shortens the exposed stream above the bed.
+        span = min(.35 * duration, (1.2 + .8 * short) / scale)
         return cls(v0, gravity, 0.12 * short * short, duration - span, span,
                    max(0., min(8. * v0, discharge_speed - v0)))
 
@@ -109,7 +111,8 @@ class B13Transit(NamedTuple):
         u = _unit_interval((birth - self.packing_start) / self.packing_span)
         # Loose grains retain their individual slower paths after the bulk
         # packet hits. Choose by persistent material, never by frame time.
-        share = _unit_interval((jitter + .95) / .32)
+        packed = _unit_interval((jitter + .95) / .32)
+        share = .65 * packed + .35 * _unit_interval((1. + jitter) * .5)
         return self.packed_speed * u * u * (3. - 2. * u) * share
 
     def at_clock(self, clock):

@@ -3243,23 +3243,21 @@ class HourglassWidget(Widget):
         blend = phase - int(phase)
         inclination = 1.
         closing = 0.
-        crest = 0.
         if FLOW_RENDERER == "b13":
             # The stream first lays down a shallow patch. Open its slopes as
             # sand accumulates, solving the same deposited volume each time.
             opening = 3. * (self._taper["t_in"] / self._R_inner)**2
             inclination = .22 + .78 * _smoothstep(0., opening, self._sand_landed)
-            inclination *= 1. - .965 * _smoothstep(.86, .995, self._sand_landed)
-            closing = _smoothstep(.68, .92, self._sand_landed)
-            if closing:
-                # The shoulders can follow the glass while the stream still
-                # builds a sloping pile. Lose the crest as the headroom closes.
-                crest = .14 * _smoothstep(.006, .105, 1. - self._sand_landed)
+            # Keep the deposited slope and landing height together until the
+            # remaining volume is small enough to round into the upper walls.
+            # A one-second charge deposits several percent per frame. Start
+            # rounding it earlier so the shoulders do not catch up in a step.
+            short = _smoothstep(0., 4., 5. - self.duration)
+            closing = _smoothstep(.86 - .18 * short, .995 - .075 * short, self._sand_landed)
             if closing == 1.:
-                # The cap is independent of phase. Once the crest is gone
-                # its inverse and contact tables can also span deposits.
+                # The final cap is independent of phase and deposited mass.
                 k, blend, inclination = 0, 0., 1.
-        key = (k, blend, inclination, closing, crest)
+        key = (k, blend, inclination, closing)
         if getattr(self, "_mound_frame_k", None) == key:
             return
         from mound_blend import VolumeColumns, blend_profile
@@ -3268,7 +3266,7 @@ class HourglassWidget(Widget):
             self._mound_blend_columns = VolumeColumns(low.radius, low.xs)
         self._mound_frame_k = key
         self._mound_profile = blend_profile(low, high, blend, self._mound_blend_columns,
-                                            inclination, closing, crest)
+                                            inclination, closing)
         self._mound_shape = self._mound_profile.shape
         self._mound_shape_cache = self._mound_curve_cache = None
 
@@ -5427,7 +5425,7 @@ class HourglassWidget(Widget):
                     # 🔴 2026-10-10: **只压线宽, 不动随机数流**(上面那次 `random.random()`
                     #    照抽, 只是结果被盖掉) ⇒ 同 seed 下粒子的位置/相位/寿命一字不变。
                     size = FLOW_WIDTH_CAP
-                if birth < spread_until:
+                if birth < spread_until or (b13 and birth > transit.packing_start):
                     # Each equal-mass release samples the fast and slow lanes.
                     slot = spawn_index // 2 if spawn_index % 2 else spawn_count - 1 - spawn_index // 2
                     phase = (math.tau * slot + phase) / spawn_count
