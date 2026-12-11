@@ -641,6 +641,7 @@ class TextureStream(StreamArea):
         super().__init__(widget)
         self.image = GrainImage(self.origin, self.size, self.jet)
         self.source_count = 0
+        self.has_image = False
         self.texture = Texture.create(size=self.size, colorfmt="rgba")
         self.texture.add_reload_observer(self.upload)
         self.upload(self.texture)
@@ -654,19 +655,23 @@ class TextureStream(StreamArea):
         texture.blit_buffer(self.image.rgba.ravel(), colorfmt="rgba", bufferfmt="ubyte")
 
     def update(self, grains, surface_y, pigment, gap, ribbon_data=None, seed_offset=0.0, grain_scale=1.0):
-        if not len(grains.x):
+        if not len(grains.x) and ribbon_data is None:
             self.clear()
             return
         self.image.paint(grains, surface_y, pigment, gap)
+        if ribbon_data is not None:
+            self.image.add_core_behind_grains(ribbon_data, surface_y, pigment, seed_offset, grain_scale)
         self.upload(self.texture)
         self.source_count = len(grains.x)
+        self.has_image = True
         self.context.flag_update()
 
     def clear(self):
-        if self.source_count:
+        if self.has_image:
             self.image.rgba.fill(0)
             self.upload(self.texture)
             self.source_count = 0
+            self.has_image = False
             self.context.flag_update()
 
 

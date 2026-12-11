@@ -32,6 +32,19 @@ def _load_accumulator():
         return None
 
 
+def _cell_hash(x, y):
+    """Vectorized hash21 used by the B13 ribbon fragment shader."""
+    a = np.remainder(x * np.float32(.1031), 1.)
+    b = np.remainder(y * np.float32(.1031), 1.)
+    offset = a * (b + 33.33) + b * (a + 33.33) + a * (a + 33.33)
+    return np.remainder((a + offset + (b + offset)) * (a + offset), 1.)
+
+
+def _smooth_unit(t):
+    t = np.clip(t, 0., 1.)
+    return t * t * (3. - 2. * t)
+
+
 class GrainImage:
     def __init__(self, origin, size, jet):
         self.left, self.bottom = origin
@@ -45,6 +58,8 @@ class GrainImage:
         self.y = self.bottom + np.arange(height, dtype=np.float32) + .5
         self.depth = (self.outlet - self.y) / self.scale
         x = (self.left + np.arange(self.width, dtype=np.float32) + .5 - self.cx) / self.scale
+        self.x = x
+        self.mouth_half = half
         self.inside_lip = np.abs(x) <= half
         self.core = .48 * np.maximum(0., 1. - (x / (.75 * half)) ** 2) ** 2
         t = np.clip((self.depth - 4.) / 39., 0., 1.)
@@ -96,6 +111,48 @@ class GrainImage:
         image[:, :, 3] = np.rint(255. * alpha)
         for channel, shade in enumerate((18., 20., 17.)):
             image[:, :, channel] = np.clip(np.rint(255. * pigment[channel] + shade * tone), 0., 255.)
+
+    def add_core_behind_grains(self, profile, surface_y, pigment, seed_offset, grain_scale):
+        """Rasterize the same moving ribbon into the single Adreno-safe texture."""
+        zs, centers, radii, fade, tex_v, lip = profile
+        low, high = np.searchsorted(self.y, self.outlet - self.scale * zs[[-1, 0]])
+        left, right = np.searchsorted(self.x, [(centers - radii).min(), (centers + radii).max()])
+        if low >= high or left >= right:
+            return
+
+        rows, cols = slice(low, high), slice(left, right)
+        def interpolate(values):
+            return np.interp(self.depth[rows], zs, values).astype(np.float32)[:, None]
+
+        u = (self.x[cols] - interpolate(centers)) / np.maximum(interpolate(radii), 1e-6)
+        v = interpolate(tex_v)
+        cell_x = u * max(3., self.mouth_half / (1.85 * max(.6, grain_scale))) + seed_offset
+        ix, iy = np.floor(cell_x), np.floor(v)
+        h1 = _cell_hash(ix, iy)
+        h2 = _cell_hash(ix + 19.7, iy + 47.3)
+        lip_u = interpolate(lip)
+        edge = np.abs(u) + (h1 - .5) * .18 * lip_u
+        inner, outer = .88 - .42 * lip_u, .99 - .09 * lip_u
+        opacity = 1. - _smooth_unit((edge - inner) / (outer - inner))
+        visibility = interpolate(fade)
+        opacity *= np.where(visibility >= .995, 1., _smooth_unit((visibility * 1.24 - .36 * h1) / .82))
+        floor = .5 * (surface_y[left:right] + surface_y[left + 1:right + 1])
+        opacity *= ((np.abs(u) < 1.) & (visibility > .002) & (opacity > .004)
+                    & (self.y[rows, None] >= floor))
+
+        # Compose behind the foreground discs. Kivy expects straight RGBA bytes.
+        image = self.rgba[rows, cols]
+        foreground = image[:, :, 3].astype(np.float32) / 255.
+        behind = opacity * (1. - foreground)
+        alpha = foreground + behind
+        weight = behind / np.maximum(alpha, 1e-8)
+        relief = np.clip(-.5 * (cell_x - ix - .5) + .7 * (v - iy - .5), -.6, .6)
+        tone = .95 * (h1 + h2 - 1.) + .10 * relief
+        for channel, shade in enumerate((18., 20., 16.5)):
+            bg = np.clip(255. * pigment[channel] + tone * shade, 0., 255.)
+            fg = image[:, :, channel]
+            fg[:] = np.rint(fg + weight * (bg - fg))
+        image[:, :, 3] = np.rint(255. * alpha)
 
     def _accumulate_numpy(self, x, y, support, tones, low, high, reach, total, dye):
         scale = self.scale
