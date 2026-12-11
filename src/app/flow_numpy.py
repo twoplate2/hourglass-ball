@@ -118,7 +118,7 @@ def step(px, py, pvy, pxo, pwp, pwa, psz, pdt, n, c):
         #    (含 NaN: 两边都取 mound_top)。省掉一次 n 长度的 where 与一份临时数组。
         hy_eff = hy
     else:
-        hit = y <= (mound_top - ki)
+        hit = y <= (min(mound_top, c.get("contact_ceiling", mound_top)) - ki)
         hy_eff = mound_top
     if hit.any():
         d = old_y - hy_eff

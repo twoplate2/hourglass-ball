@@ -62,6 +62,45 @@ class ShortGrainTests(unittest.TestCase):
 
 
 class B13StreamTests(unittest.TestCase):
+    def test_empty_cup_waits_for_visible_grains_at_the_floor(self):
+        from b13_stream import first_visible_floor_contact, sample_grains
+        import numpy as np
+
+        for period, scale, seed in ((50., 1., 97), (5., .7, 13), (60000., 1.5, 29)):
+            half, floor = 20.46681, 449.0098
+            t = first_visible_floor_contact(period, half, floor, scale, seed)
+            def crossing_count(clock):
+                grains = sample_grains(clock, period, half, floor, scale, floor + 100.,
+                                       floor_depth=floor, opening_seed=seed)
+                return np.count_nonzero(grains.depth >= floor)
+            self.assertLess(crossing_count(t - .0001), 3)
+            self.assertGreaterEqual(crossing_count(t + .0001), 3)
+
+    def test_airborne_edges_vary_independently_while_the_lip_stays_full(self):
+        import numpy as np
+        from b13_stream import _ribbon_profile
+        from grain_style import hourglass_transit
+
+        edges = []
+        downstream = []
+        transit = hourglass_transit(50., 17.)
+        delay = (transit.age_at(140.) - transit.age_at(70.)) / transit.lane_factor(.8, 0.)
+        for t in np.linspace(10., 13., 91):
+            z, center, radius, *_ = _ribbon_profile(t, 50., 17., 240., 1., 245., 0., 97)
+            self.assertAlmostEqual(radius[0], 17.)
+            self.assertAlmostEqual(center[0], 0.)
+            edges.append([np.interp(70., z, radius - center),
+                          np.interp(70., z, radius + center)])
+            z, center, radius, *_ = _ribbon_profile(t + delay, 50., 17., 240., 1., 245., 0., 97)
+            downstream.append([np.interp(140., z, radius - center),
+                               np.interp(140., z, radius + center)])
+        sides = np.asarray(edges)
+        # At normal size each side must change by more than a grain diameter.
+        self.assertTrue((np.ptp(sides, axis=0) > 2.).all(), np.ptp(sides, axis=0))
+        self.assertLess(abs(np.corrcoef(sides.T)[0, 1]), .8)
+        for upstream, later in zip(sides.T, np.asarray(downstream).T):
+            self.assertGreater(np.corrcoef(upstream, later)[0, 1], .95)
+
     def test_original_flight_curve_still_bounds_dilute_transit(self):
         from grain_style import b13_depth, b13_flight
 

@@ -5458,6 +5458,15 @@ class HourglassWidget(Widget):
         sqrt = math.sqrt
         _cx_arr, _cy_arr, _c_x0, _c_scale, _c_n1 = self._mound_contact_curve()
         contact_ceiling=contact_upper_bound(mound_top,(_cx_arr,_cy_arr,_c_x0,_c_scale,_c_n1),cx,tube_lim)
+        if b13 and self.pn and self._first_impact_clock is None and _np is not None:
+            from b13_stream import first_visible_floor_contact
+            outlet = 2. * self._neck_y - self._taper["y_bot"]
+            stream = getattr(self, "_b13_mesh", None) or getattr(self, "_b13_lines", None)
+            visible_contact = first_visible_floor_contact(
+                self.duration, self._taper["t_in"] / glass_scale, (outlet - lower_bot) / glass_scale,
+                (SAND_MATERIAL_COARSE / 1.8) ** .5, self._opening_seed, getattr(stream, "stride", 1))
+            if flow_clock < visible_contact:
+                contact_ceiling = -math.inf
         _use_curve = len(_cx_arr) > 1
         if _pm:
             _pm("phys_curve")               # 接触曲线(129 次 `contact`) + 步长常量
