@@ -23,8 +23,8 @@ class VolumeColumns:
             weights.append((right*abs(right)-left*abs(left))*.5)
         # Follow the inner arc at the crown. Farther out, ease its slope
         # towards the wall so the exposed sand never ends in a flat shelf.
-        crown = .07 * radius
-        shoulder = .09 * radius
+        crown = .50 * radius
+        shoulder = .12 * radius
         self.round_cap = tuple(-min(y, crown) + shoulder * math.expm1(-max(0., y-crown)/shoulder)
                                for y in bottom[::2])
         self.bottom=bottom;self.top=top;self.weights=weights
@@ -98,7 +98,8 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.):
     if closing:
         # Only the exposed top becomes round. The outer shoulders still meet
         # the glass, and the same inverse solves both the contact and draw height.
-        result.shape = tuple(a + closing*(b-a) for a,b in zip(result.shape,columns.round_cap))
+        result.shape = (columns.round_cap if closing == 1. else
+                        tuple(a + closing*(b-a) for a,b in zip(result.shape,columns.round_cap)))
     result.xs=low.xs;result.flat=low.flat
     result.slope_l=abs(result.shape[0])/result.radius
     result.slope_r=abs(result.shape[-1])/result.radius

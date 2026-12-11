@@ -247,9 +247,14 @@ def sample_grains(
     lane = lane[live_birth]
 
     age = time - birth
-    factor = transit.lane_factor(lane, jitter[ids])
+    grain_jitter = jitter[ids]
+    factor = transit.lane_factor(lane, grain_jitter)
     eff_age = age * factor
     depth = transit.depth_at(eff_age) - inlet_lift
+    drift = None
+    if time > transit.packing_start:
+        drift = transit.packed_drift(birth, grain_jitter)
+        depth += age * drift
 
     keep = (depth > -1.8 * grain_scale) & (depth <= limit)
     if not np.any(keep):
@@ -300,6 +305,8 @@ def sample_grains(
     x += fringe_amp[ids] * spread_span + fringe_wobble[ids] * (0.42 * grain_scale * spread_grow * tail_narrow)
 
     inst_speed = transit.speed_at(eff_age) / t_scale
+    if drift is not None:
+        inst_speed += drift[keep] / t_scale
     stretch = np.clip(1.0 + 0.00065 * (inst_speed - STREAM_RELEASE_SPEED), 1.0, 1.32)
     size = radii[ids] * grain_scale
     return Grains(serial, x, depth, size, tones[ids], stretch)
@@ -388,9 +395,10 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
         # After separation the last grains still fall at full opacity. Let
         # their moving gaps show through as the packed backing breaks up.
         # Retain backing farther downstream while a long jet is still dense.
-        travel = min(1.0, tail_depth / max(4.0 * grain_scale, 0.40 * half))
+        bulk_depth = tail_depth + (time - end) * transit.packed_speed
+        travel = min(1.0, bulk_depth / max(4.0 * grain_scale, 0.40 * half))
         travel *= travel * (3.0 - 2.0 * travel)
-        ahead = np.clip((pos_z - tail_depth) / max(8.0 * grain_scale, 2.5 * half), 0.0, 1.0)
+        ahead = np.clip((pos_z - bulk_depth) / max(8.0 * grain_scale, 2.5 * half), 0.0, 1.0)
         support = 1.0 - travel * (1.0 - ahead * ahead)
         radii *= support
         fade *= support

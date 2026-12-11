@@ -8,7 +8,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/app"))
 from b13_stream import _ribbon_profile, sample_grains
-from grain_style import B13_REFERENCE_RADIUS as R, hourglass_transit, stream_core_width_ratio
+from grain_style import B13_REFERENCE_RADIUS as R, hourglass_transit, stream_core_width_ratio, time_scale_for_duration
 from neck_geometry import inner_width
 
 
@@ -120,6 +120,22 @@ class RecordedFlowTests(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(g.depth)))
         done = sample_grains(5.0 + 2.0 * flow.age_at(floor), 5.0, half, 250.0, floor_depth=floor, opening_seed=97)
         self.assertEqual(len(done.serial), 0)
+
+    def test_last_bulk_crosses_short_headroom_ahead_of_loose_grains(self):
+        # 3.64 left dozens of equal-mass carriers aloft at 50.40 s.
+        # Check transport independently of the bed geometry and renderer.
+        for period in (5., 50.):
+            with self.subTest(period=period):
+                half, flow = glass(period)
+                jitter = np.linspace(-1., 1., 101)
+                lane = np.linspace(-.8, .8, 101)
+                age = .4 / time_scale_for_duration(period)
+                heights, _ = flow.motion(age, lane, jitter, 32., 1., birth=period)
+                self.assertLess(np.mean(heights > 0.), .18)
+                self.assertGreater(np.max(heights), 0.)
+                for i in (0, 50, 100):
+                    y, _ = flow.motion(age, lane[i], jitter[i], 32., 1., birth=period)
+                    self.assertAlmostEqual(y, heights[i])
 
 
 if __name__ == "__main__":

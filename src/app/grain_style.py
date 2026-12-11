@@ -87,6 +87,9 @@ class B13Transit(NamedTuple):
     v0: float
     gravity: float
     slip_spread: float = 0.0
+    packing_start: float = math.inf
+    packing_span: float = 1.0
+    packed_speed: float = 0.0
 
     @classmethod
     @lru_cache(maxsize=32)
@@ -95,7 +98,19 @@ class B13Transit(NamedTuple):
         v0 = STREAM_RELEASE_SPEED * scale
         gravity = STREAM_GRAVITY * scale * scale
         short = _unit_interval((5.0 - duration) / 4.0)
-        return cls(v0, gravity, 0.12 * short * short)
+        # At the end, a full stream crosses a short space above the bed.
+        # Its bulk exit speed follows volumetric discharge / aperture area.
+        discharge_speed = 4. * B13_REFERENCE_RADIUS**3 / (3. * duration * half**2)
+        span = min(.35 * duration, 2.0 / scale)
+        return cls(v0, gravity, 0.12 * short * short, duration - span, span,
+                   max(0., min(8. * v0, discharge_speed - v0)))
+
+    def packed_drift(self, birth, jitter):
+        u = _unit_interval((birth - self.packing_start) / self.packing_span)
+        # Loose grains retain their individual slower paths after the bulk
+        # packet hits. Choose by persistent material, never by frame time.
+        share = _unit_interval((jitter + .95) / .32)
+        return self.packed_speed * u * u * (3. - 2. * u) * share
 
     def at_clock(self, clock):
         return self
@@ -138,6 +153,11 @@ class B13Transit(NamedTuple):
         eff_age = age * factor
         depth = self.depth_at(eff_age)
         speed = factor * self.speed_at(eff_age)
+        latest_birth = birth.max(initial=0.) if hasattr(birth, "ndim") else birth
+        if latest_birth is not None and latest_birth > self.packing_start:
+            drift = self.packed_drift(birth, jitter)
+            depth += drift * age
+            speed += drift
         return outlet - scale * depth, -scale * speed
 
     def cohorts(self, start, end, clock, floor_depth, duration, rate):

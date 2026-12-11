@@ -3249,7 +3249,11 @@ class HourglassWidget(Widget):
             opening = 3. * (self._taper["t_in"] / self._R_inner)**2
             inclination = .22 + .78 * _smoothstep(0., opening, self._sand_landed)
             inclination *= 1. - .965 * _smoothstep(.86, .995, self._sand_landed)
-            closing = _smoothstep(.88, .995, self._sand_landed)
+            closing = _smoothstep(.68, .92, self._sand_landed)
+            if closing == 1.:
+                # The final cap depends only on the glass geometry. Reuse its
+                # volume inverse and contact tables as deposited mass changes.
+                k, blend, inclination = 0, 0., 1.
         key = (k, blend, inclination, closing)
         if getattr(self, "_mound_frame_k", None) == key:
             return
