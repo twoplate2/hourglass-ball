@@ -21,7 +21,12 @@ def _configure_accumulator(library):
                         vector, lip, ctypes.c_int, surface, ctypes.c_float, ctypes.c_float,
                         ctypes.c_float, image]
     compose.restype = None
-    return accumulate, compose
+    ribbon = getattr(library, "b13_core", None)
+    if ribbon is not None:
+        floats = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
+        ribbon.argtypes = [ctypes.c_int] * 8 + [floats] * 4 + [surface] + [ctypes.c_float] * 5 + [image]
+        ribbon.restype = None
+    return accumulate, compose, ribbon
 
 
 @lru_cache(maxsize=1)
@@ -34,10 +39,13 @@ def _load_accumulator():
 
 def _cell_hash(x, y):
     """Vectorized hash21 used by the B13 ribbon fragment shader."""
-    a = np.remainder(x * np.float32(.1031), 1.)
-    b = np.remainder(y * np.float32(.1031), 1.)
+    a = x * np.float32(.1031)
+    b = y * np.float32(.1031)
+    a -= np.floor(a)
+    b -= np.floor(b)
     offset = a * (b + 33.33) + b * (a + 33.33) + a * (a + 33.33)
-    return np.remainder((a + offset + (b + offset)) * (a + offset), 1.)
+    value = (a + offset + (b + offset)) * (a + offset)
+    return value - np.floor(value)
 
 
 def _smooth_unit(t):
@@ -51,7 +59,9 @@ class GrainImage:
         self.width, height = size
         self.cx, self.outlet, self.scale, half = jet
         self.rgba = np.zeros((height, self.width, 4), dtype=np.uint8)
-        self.accumulate, self.compose = _load_accumulator() or (None, None)
+        self.accumulate, self.compose, self.paint_core = _load_accumulator() or (None, None, None)
+        if self.paint_core is not None:
+            self.core_rows = np.empty((height, 5), dtype=np.float32)
         self.coverage = np.empty((height, self.width), dtype=np.float32)
         self.dye = np.empty_like(self.coverage)
         # Texture rows and Kivy coordinates both run from bottom to top.
@@ -121,12 +131,28 @@ class GrainImage:
             return
 
         rows, cols = slice(low, high), slice(left, right)
+        half_cells = max(3., self.mouth_half / (1.85 * max(.6, grain_scale)))
+        if self.paint_core is not None:
+            params = self.core_rows[:high-low]
+            for i, values in enumerate((centers, radii, fade, tex_v, lip)):
+                params[:, i] = np.interp(self.depth[rows], zs, values)
+            # Only visible cells can contribute. Share their two hashes across all pixels.
+            x0 = math.floor(seed_offset - half_cells) - 1
+            y0 = math.floor(params[:, 3].min())
+            xs = np.arange(x0, math.ceil(seed_offset + half_cells) + 2, dtype=np.float32)
+            ys = np.arange(y0, math.floor(params[:, 3].max()) + 1, dtype=np.float32)[:, None]
+            hashes = np.stack((_cell_hash(xs, ys), _cell_hash(xs + 19.7, ys + 47.3)), axis=-1)
+            surface = .5 * (surface_y[left:right] + surface_y[left+1:right+1])
+            self.paint_core(self.width, low, high, left, right, x0, y0, len(xs),
+                            self.x, self.y, params, hashes, np.ascontiguousarray(surface, dtype=np.float64),
+                            half_cells, seed_offset, *(255. * c for c in pigment), self.rgba)
+            return
         def interpolate(values):
             return np.interp(self.depth[rows], zs, values).astype(np.float32)[:, None]
 
         u = (self.x[cols] - interpolate(centers)) / np.maximum(interpolate(radii), 1e-6)
         v = interpolate(tex_v)
-        cell_x = u * max(3., self.mouth_half / (1.85 * max(.6, grain_scale))) + seed_offset
+        cell_x = u * half_cells + seed_offset
         ix, iy = np.floor(cell_x), np.floor(v)
         h1 = _cell_hash(ix, iy)
         h2 = _cell_hash(ix + 19.7, iy + 47.3)

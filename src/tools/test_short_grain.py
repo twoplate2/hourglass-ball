@@ -173,7 +173,7 @@ class B13StreamTests(unittest.TestCase):
         import numpy as np
         from unittest.mock import patch
         from b13_raster import GrainImage, _configure_accumulator
-        from b13_stream import REFERENCE_HALF, sample_grains
+        from b13_stream import REFERENCE_HALF, _ribbon_profile, sample_grains
 
         source = Path(__file__).resolve().parents[1] / "build/recipes/b13raster/raster.c"
         compiler = shutil.which("cl" if os.name == "nt" else "cc")
@@ -193,11 +193,17 @@ class B13StreamTests(unittest.TestCase):
             with patch("b13_raster._load_accumulator", return_value=native):
                 actual = GrainImage(origin, size, jet)
             surface = 220. + .21 * np.arange(size[0]+1)
-            for t, pitch in ((.02, .6), (2., 1.), (4.95, 2.), (10., 1.)):
+            self.assertIsNotNone(actual.paint_core)
+            for t, pitch in ((.02, .6), (2., 1.), (4.95, 2.), (5.12, 1.), (10., 1.)):
                 grains = sample_grains(t, 5., REFERENCE_HALF, 350., pitch)
+                ribbon = _ribbon_profile(t, 5., REFERENCE_HALF, 350., pitch, 430., 0., 97)
                 for image in (reference, actual):
                     image.paint(grains, surface, (.72,.25,.34), 326.)
                 self.assertLessEqual(np.abs(actual.rgba.astype(int)-reference.rgba).max(), 1)
+                if ribbon is not None:
+                    for image in (reference, actual):
+                        image.add_core_behind_grains(ribbon, surface, (.72,.25,.34), 16.781, pitch)
+                    self.assertLessEqual(np.abs(actual.rgba.astype(int)-reference.rgba).max(), 1)
             if os.name == "nt":
                 import _ctypes
                 _ctypes.FreeLibrary(library._handle)

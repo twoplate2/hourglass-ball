@@ -46,6 +46,64 @@ static uint8_t channel(float value)
     return (uint8_t)nearbyintf(value);
 }
 
+static float smooth_unit(float t)
+{
+    if (t <= 0.f) return 0.f;
+    if (t >= 1.f) return 1.f;
+    return t * t * (3.f - 2.f * t);
+}
+
+/* The blend of two byte-range colours is already in [0,255]. Round ties to
+ * even, as in NumPy rint, without a general-purpose libm rounding call. */
+static inline uint8_t blend_byte(float value)
+{
+    /* At 2^23 the float spacing is one, including for the largest channel. */
+    float rounded = 8388608.f + value;
+    return (uint8_t)(rounded - 8388608.f);
+}
+
+/* Composite the core behind the existing straight-alpha grain pixels. The
+ * texture cell hashes are shared, but edge coverage and relief are per pixel. */
+EXPORT void b13_core(int width, int low, int high, int left, int right,
+                     int x0, int y0, int cells, const float *x, const float *y,
+                     const float *params, const float *hashes, const double *surface,
+                     float half_cells, float seed, float red, float green, float blue,
+                     uint8_t *rgba)
+{
+    const float pigment[] = {red, green, blue}, shade[] = {18.f, 20.f, 16.5f};
+    for (int row = low; row < high; ++row, params += 5) {
+        float center = params[0], radius = fmaxf(params[1], 1e-6f);
+        float fade = params[2], v = params[3], lip = params[4];
+        if (fade <= .002f) continue;
+        float iy = floorf(v), inner = .88f - .42f * lip, outer = .99f - .09f * lip;
+        const float *line = hashes + 2 * (size_t)((int)iy - y0) * cells;
+        for (int col = left; col < right; ++col) {
+            uint8_t *pixel = rgba + 4 * ((size_t)row * width + col);
+            if (pixel[3] == 255 || y[row] < surface[col - left]) continue;
+            float u = (x[col] - center) / radius;
+            if (fabsf(u) >= 1.f) continue;
+            float cell_x = u * half_cells + seed, ix = floorf(cell_x);
+            const float *hash = line + 2 * ((int)ix - x0);
+            float edge = fabsf(u) + (hash[0] - .5f) * .18f * lip;
+            float opacity = 1.f - smooth_unit((edge - inner) / (outer - inner));
+            if (fade < .995f)
+                opacity *= smooth_unit((fade * 1.24f - .36f * hash[0]) / .82f);
+            if (opacity <= .004f) continue;
+            float fg = pixel[3] / 255.f, behind = opacity * (1.f - fg);
+            float alpha = fg + behind, weight = behind / alpha;
+            float relief = -.5f * (cell_x - ix - .5f) + .7f * (v - iy - .5f);
+            float tone = .95f * (hash[0] + hash[1] - 1.f)
+                       + .10f * (relief < -.6f ? -.6f : relief > .6f ? .6f : relief);
+            for (int k = 0; k < 3; ++k) {
+                float bg = pigment[k] + tone * shade[k];
+                bg = bg < 0.f ? 0.f : bg > 255.f ? 255.f : bg;
+                pixel[k] = blend_byte(pixel[k] + weight * (bg - pixel[k]));
+            }
+            pixel[3] = blend_byte(255.f * alpha);
+        }
+    }
+}
+
 EXPORT void b13_composite(int width, int height, const float *total, const float *dye,
                           const float *y, const float *extinction, const float *body,
                           const float *core, const uint8_t *inside_lip, int above_outlet,

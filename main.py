@@ -4825,8 +4825,8 @@ class HourglassWidget(Widget):
             pli[k] = 1.0 if d.get("is_light", False) else 0.0
             pmass[k] = d.get("_sand_mass", 0.0)
             # Legacy injected particles acquire a stable material birth once.
-            pbt[k] = d.get("_birth_time", getattr(self,"elapsed",0.0))
-            pbm[k] = d.get("_birth_scale", getattr(self,"_particle_motion_scale",1.0))
+            pbt[k] = d["_birth_time"] if "_birth_time" in d else getattr(self, "elapsed", 0.0)
+            pbm[k] = d["_birth_scale"] if "_birth_scale" in d else getattr(self, "_particle_motion_scale", 1.0)
         self.pn = n
 
     def _replay_hits(self, hit_idx, hit_dt, mound_top, motion_scale, now):
