@@ -164,6 +164,62 @@ def opening_contact_shares(end, half, floor_depth, grain_scale, opening_seed, st
                  zip(arrivals, (.002, .012, .026, .08, .22, .66)))
 
 
+class _BirthWindow:
+    """Keep a bounded window of immutable optical birth data, never live positions."""
+
+    CAPACITY = 8192
+    CHUNK = 512
+
+    def __init__(self, end, half, rate, seed_shift, first_exit):
+        self.end, self.rate = end, rate
+        self.seed_shift, self.first_exit = seed_shift, first_exit
+        self.transit = hourglass_transit(end, half)
+        self.scale = time_scale_for_duration(end)
+        self.arch = min(.20 * end, .125 / self.scale)
+        self.pinch = min(.14 * end, .34 / self.scale)
+        self.start = self.stop = 0
+        self.fields = None
+
+    def _generate(self, start, stop):
+        _, lanes, jitter, _, _, _, _, _, arch_u, widths, sways = _birth_material()
+        serial = np.arange(start, stop, dtype=np.int64)
+        ids, radial, birth = _birth_samples(serial, self.rate, self.seed_shift, self.arch)
+        birth = self.first_exit + birth
+        lane = lanes[ids]
+        grain_jitter = jitter[ids]
+        factor = self.transit.lane_factor(lane, grain_jitter)
+        drift = self.transit.packed_drift(birth, grain_jitter)
+        cutoff = self.end - self.pinch * (.72 * radial * radial + 1.45 * arch_u[ids])
+        remaining = np.clip((self.end - birth) / max(1.e-6, self.pinch), 0., 1.)
+        narrow = _last_packet_width(remaining, minimum=.59)
+        phase = birth * self.scale * EDGE_KNOTS_PER_SECOND + (self.seed_shift & 63)
+        width, sway = _cohort_waves(phase, widths, sways)
+        return serial, ids, birth, lane, factor, drift, birth <= cutoff, narrow, width + np.sign(lane) * sway
+
+    def read(self, first, last):
+        if first < self.start or first > self.stop:
+            self.start = self.stop = first
+        if last > self.stop:
+            if last - self.start > self.CAPACITY:
+                left, right = first - self.start, self.stop - self.start
+                for values in self.fields:
+                    values[:right-left] = values[left:right]
+                self.start = first
+            stop = min(self.start + self.CAPACITY, max(last, self.stop + self.CHUNK))
+            chunk = self._generate(self.stop, stop)
+            if self.fields is None:
+                self.fields = [np.empty(self.CAPACITY, dtype=x.dtype) for x in chunk]
+            for values, new in zip(self.fields, chunk):
+                values[self.stop-self.start:stop-self.start] = new
+            self.stop = stop
+        return (x[first-self.start:last-self.start] for x in self.fields)
+
+
+@lru_cache(maxsize=2)
+def _birth_window(end, half, rate, seed_shift, first_exit):
+    return _BirthWindow(end, half, rate, seed_shift, first_exit)
+
+
 def sample_grains(
     time,
     end,
@@ -180,6 +236,7 @@ def sample_grains(
     first_exit_lift=0.0,
     neck=None,
     landed=None,
+    cached=False,
 ):
     """Sample persistent airborne grains in <0.45 ms with exact first-contact sync."""
     (
@@ -221,42 +278,39 @@ def sample_grains(
     first = max(0, math.floor(nom_min * rate) - 2)
     first += (-first) % max(1, stride)
     last = max(first, math.ceil(nom_max * rate) + 2)
-    serial = np.arange(first, last, max(1, stride), dtype=np.int64)
-    if not serial.size:
-        empty = np.empty(0, dtype=np.float64)
-        return Grains(serial, empty, empty, empty, empty, empty)
-
-    seed_shift = int(opening_seed or 0) * 6364136223846793005 & (BLOCK - 1)
-    ids, radial, birth = _birth_samples(serial, rate, seed_shift, arch_span)
-    lane = lanes[ids]
-    birth = first_exit + birth
-
-    # Rounded dome tail cutoff timed strictly to the final neck-emptying window so
-    # the full mouth stays flush while supply exists and rounds cleanly on detach.
-    # Let individual slots stop feeding at different times even near the
-    # axis. A radius-only cutoff leaves a densely packed last central plug.
-    tail_cutoff = float(end) - tail_pinch * (0.72 * radial * radial + 1.45 * arch_u[ids])
-    live_birth = (birth <= time) & (birth <= tail_cutoff)
-    if not np.any(live_birth):
+    if first >= last:
         empty = np.empty(0, dtype=np.float64)
         return Grains(np.empty(0, dtype=np.int64), empty, empty, empty, empty, empty)
 
-    serial = serial[live_birth]
-    ids = ids[live_birth]
-    birth = birth[live_birth]
-    lane = lane[live_birth]
+    seed_shift = int(opening_seed or 0) * 6364136223846793005 & (BLOCK - 1)
+    cached = cached and stride == 1 and last - first <= _BirthWindow.CAPACITY
+    if cached:
+        window = _birth_window(end, half, rate, seed_shift, first_exit)
+        serial, ids, birth, lane, factor, packed, allowed, narrow, waves = window.read(first, last)
+        live_birth = (birth <= time) & allowed
+    else:
+        serial = np.arange(first, last, max(1, stride), dtype=np.int64)
+        ids, radial, birth = _birth_samples(serial, rate, seed_shift, arch_span)
+        lane = lanes[ids]
+        birth = first_exit + birth
+        # Radius alone would leave a dense plug at the end of the stream.
+        cutoff = float(end) - tail_pinch * (0.72 * radial * radial + 1.45 * arch_u[ids])
+        live_birth = (birth <= time) & (birth <= cutoff)
+        serial, ids, birth, lane = (a[live_birth] for a in (serial, ids, birth, lane))
+        grain_jitter = jitter[ids]
+        factor = transit.lane_factor(lane, grain_jitter)
 
     age = time - birth
-    grain_jitter = jitter[ids]
-    factor = transit.lane_factor(lane, grain_jitter)
     eff_age = age * factor
     depth = transit.depth_at(eff_age) - inlet_lift
     drift = None
     if time > transit.packing_start:
-        drift = transit.packed_drift(birth, grain_jitter)
+        drift = packed if cached else transit.packed_drift(birth, grain_jitter)
         depth += age * drift
 
     keep = (depth > -1.8 * grain_scale) & (depth <= limit)
+    if cached:
+        keep &= live_birth
     if not np.any(keep):
         empty = np.empty(0, dtype=np.float64)
         return Grains(np.empty(0, dtype=np.int64), empty, empty, empty, empty, empty)
@@ -275,22 +329,19 @@ def sample_grains(
     lip_blend = np.exp(-released / max(12.0, 2.6 * half))
     eff_lane = lane + lip_shift[ids] * lip_blend
 
-    # Gentle inward pinch strictly during the final neck-emptying moment.
-    tail_rem = np.clip((float(end) - birth) / max(1e-6, tail_pinch), 0.0, 1.0)
-    # The supply has already thinned by lane. Avoid compressing its last
-    # few surviving grains back into the same few pixels.
-    tail_narrow = _last_packet_width(tail_rem, minimum=.59)
-
-    # Gentle cohort-advected contour breathing (travels downward with the grains).
     rel_env = 1.0 - np.exp(-released / max(8.0, 1.4 * half))
-    knots = birth * t_scale * EDGE_KNOTS_PER_SECOND + (seed_shift & 63)
-    w_fluct, sway_fluct = _cohort_waves(knots, wave_width, wave_sway)
+    if cached:
+        tail_narrow = narrow[keep]
+        side_wave = waves[keep]
+    else:
+        tail_rem = np.clip((float(end) - birth) / max(1e-6, tail_pinch), 0.0, 1.0)
+        tail_narrow = _last_packet_width(tail_rem, minimum=.59)
+        knots = birth * t_scale * EDGE_KNOTS_PER_SECOND + (seed_shift & 63)
+        w_fluct, sway_fluct = _cohort_waves(knots, wave_width, wave_sway)
+        side_wave = w_fluct + np.sign(lane) * sway_fluct
 
     usable_half = max(0.65 * grain_scale, half - 0.32 * grain_scale)
     core_half = usable_half * w_core * tail_narrow
-    # Move the shoulder of each packet with its side of the core, keeping the
-    # innermost grains centred. Its outermost grains still peel away gradually.
-    side_wave = w_fluct + np.sign(lane) * sway_fluct
     # The loose fringe follows less than the shoulder: in a dense packet
     # the core catches up with its surrounding grains, then opens out again.
     shoulder = np.abs(eff_lane) * (1.0 - 0.60 * np.abs(eff_lane) ** 2)
@@ -773,6 +824,7 @@ class TextureStream(StreamArea):
         self.source_count = 0
         self.has_image = False
         self.texture = Texture.create(size=self.size, colorfmt="rgba")
+        self.deferred = self.pending = False
         self.texture.add_reload_observer(self.upload)
         self.upload(self.texture)
         self.context = InstructionGroup()
@@ -780,24 +832,55 @@ class TextureStream(StreamArea):
         self.context.add(Color(1.0, 1.0, 1.0, 1.0))
         self.context.add(Rectangle(pos=self.origin, size=self.size, texture=self.texture))
         self.context.add(PopState("color"))
+        self.parallel = self.image.enable_parallel()
+
+    def prepare(self, seed, duration, floor, grain_scale):
+        if self.parallel:
+            _, outlet, scale, half = self.jet
+            rate = _target_grain_rate(duration, half, max(20., (outlet-floor)/scale), grain_scale)
+            shift = int(seed) * 6364136223846793005 & (BLOCK - 1)
+            _birth_window(duration, half, rate, shift, 0.).read(0, 1)
+
+    def close(self):
+        self.image.close()
+        self.parallel = self.deferred = self.pending = False
+
+    def finish(self):
+        self.deferred = False
+        if self.pending:
+            self.upload(self.texture)
+            self.context.flag_update()
 
     def upload(self, texture):
+        # Reload observers and the main canvas both use this barrier.
+        self.image.finish()
+        self.pending = False
         texture.blit_buffer(self.image.rgba.ravel(), colorfmt="rgba", bufferfmt="ubyte")
 
     def update(self, grains, surface_y, pigment, gap, ribbon_data=None, seed_offset=0.0, grain_scale=1.0):
         if not len(grains.x) and ribbon_data is None:
             self.clear()
             return
-        self.image.paint(grains, surface_y, pigment, gap)
-        if ribbon_data is not None:
-            self.image.add_core_behind_grains(ribbon_data, surface_y, pigment, seed_offset, grain_scale)
-        self.upload(self.texture)
+        args = grains, surface_y, pigment, gap, ribbon_data, seed_offset, grain_scale
+        try:
+            workers = self.image.render(*args)
+        except Exception:
+            if not self.parallel:
+                raise
+            # Complete this very frame synchronously if submission failed.
+            logging.getLogger(__name__).exception("B13 worker failure, reverting to serial")
+            self.close()
+            workers = self.image.render(*args)
         self.source_count = len(grains.x)
         self.has_image = True
-        self.context.flag_update()
+        self.pending = bool(workers and self.deferred)
+        if not self.pending:
+            self.upload(self.texture)
+            self.context.flag_update()
 
     def clear(self):
         if self.has_image:
+            self.image.finish()
             self.image.rgba.fill(0)
             self.upload(self.texture)
             self.source_count = 0
@@ -866,7 +949,22 @@ def install(widget_class):
 
     old_build, old_draw = widget_class._build_dynamic_canvas, widget_class._draw_stream
 
+    def close_stream(w):
+        stream = getattr(w, "_b13_mesh", None)
+        if isinstance(stream, TextureStream):
+            stream.close()
+
+    def finish_stream(w, stream):
+        try:
+            stream.finish()
+        except Exception:
+            logging.getLogger(__name__).exception("B13 deferred upload failed")
+            w._b13_draw_failed = True
+            use_lines(w)
+            old_draw(w)
+
     def use_lines(w):
+        close_stream(w)
         if w._b13_mesh is not None:
             w.canvas.remove(w._b13_mesh.context)
         w._b13_mesh = w._short_flow_context = None
@@ -876,6 +974,7 @@ def install(widget_class):
         w.flow_renderer = "line_pool"
 
     def build(w):
+        close_stream(w)
         w._b13_lines = None
         w._b13_lines_failed = False
         w._stream_batched = True
@@ -951,6 +1050,7 @@ def install(widget_class):
             opening_seed=seed,
             first_exit=0.0,
             floor_depth=floor_depth,
+            cached=getattr(stream, "parallel", False),
         )
         from volume_transport import volume_flow
         flow = w._outlet_flow() if hasattr(w, "_outlet_flow") else volume_flow(end, half)
@@ -1018,4 +1118,6 @@ def install(widget_class):
 
     widget_class._build_dynamic_canvas = build
     widget_class._draw_stream = draw
+    widget_class._close_b13 = close_stream
+    widget_class._finish_b13 = finish_stream
     widget_class._draw_b13_lines = draw_lines

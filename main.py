@@ -4508,7 +4508,14 @@ class HourglassWidget(Widget):
             return
         if (platform == "android" and FLOW_RENDERER == "b13" and not self.running
                 and (self.elapsed == 0 or self._opening_requested)):
+            fresh = getattr(self, "_opening_job", None) is None
             ready = self._prepare_next_opening()
+            if fresh and ready and not self._opening_requested:
+                stream = getattr(self, "_b13_mesh", None)
+                job = getattr(self, "_opening_job", None)
+                if job is not None and getattr(stream, "parallel", False):
+                    stream.prepare(job[2], self.duration, self._lower_sand_bot,
+                                   (SAND_MATERIAL_COARSE / 1.8) ** .5)
             if self._opening_requested and ready:
                 self._start_prepared_opening()
                 App.get_running_app().on_run_state_changed()
@@ -7180,6 +7187,19 @@ class HourglassWidget(Widget):
     def redraw(self):
         if not self._geom_ready:
             return
+        stream = getattr(self, "_b13_mesh", None)
+        if getattr(stream, "parallel", False) and not NECK_MOUNDSHAPE_OFF:
+            # Only the single-texture renderer owns a background raster queue.
+            # Join it on every exit, including exceptions and cancellation.
+            stream.deferred = True
+            try:
+                self._redraw_scene(True)
+            finally:
+                self._finish_b13(stream)
+        else:
+            self._redraw_scene(False)
+
+    def _redraw_scene(self, early_stream):
         remaining = self.get_remaining()
         # 材质缓存键覆盖沙体的三个颜色。
         colors = (self.sand_base, self.sand_dark, self.sand_light)
@@ -7209,6 +7229,11 @@ class HourglassWidget(Widget):
             self._bind_surface_colours()
 
         h_mound = self._mound_height_px()
+        if early_stream:
+            # Rasterization needs the current contact surface. Canvas order
+            # stays fixed while the CPU prepares the rest of this same frame.
+            self._draw_mound_shape(h_mound)
+            self._draw_stream()
         upper_height = self._upper_sand_height_px()
         # ⚠️ 高度每帧在变, **UV 不能跟着归一化**: 基准永远是完整纹理的四角,
         # 只按 h/直径 截取 —— 否则沙越少纹理越扁, 读起来像橡皮(见 crop_tex_coords)。
@@ -7278,7 +7303,7 @@ class HourglassWidget(Widget):
             for _b in (self._mound_carve, self._mound_band):
                 if _b is not None:
                     _b.clear(); _b.flush()
-        else:
+        elif not early_stream:
             self._draw_mound_shape(h_mound)
         # The shared surface, not an independent completion timer, owns the neck.
         side = self._neck_sand_side()
@@ -7459,7 +7484,8 @@ class HourglassWidget(Widget):
         if not NECK_MISC_OFF:
             self._project_stream_contact()
             self._draw_contact_grains()
-        self._draw_stream()
+        if not early_stream:
+            self._draw_stream()
         if (self._mat_over_rect is None and NECK_MAT_OVER
                 and self._sand_material is not None):
             # 🔴 **惰性创建**: 必须在**画布建完之后**再加, 否则会被 `_stream_pools`
@@ -9632,6 +9658,9 @@ class HourglassApp(App):
         self._benchmark_closing = True
         if self._benchmark_active():
             self._benchmark_runner.cancel()
+        close_stream = getattr(self.hourglass, "_close_b13", None)
+        if close_stream is not None:
+            close_stream()
         self.hourglass._stop_completion_sound()
         if self.hourglass._completion_spoken is not None:
             self.hourglass._completion_spoken.close()

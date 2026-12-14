@@ -26,6 +26,19 @@ def _configure_accumulator(library):
         floats = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
         ribbon.argtypes = [ctypes.c_int] * 8 + [floats] * 4 + [surface] + [ctypes.c_float] * 5 + [image]
         ribbon.restype = None
+    if ribbon is not None and hasattr(library, "b13_submit"):
+        ptr = ctypes.c_void_p
+        library.b13_create.restype = ptr
+        library.b13_create.argtypes = []
+        library.b13_destroy.argtypes = library.b13_wait.argtypes = [ptr]
+        library.b13_destroy.restype = library.b13_wait.restype = None
+        # The two asynchronous calls use the same checked array types as
+        # the serial kernels. Width and pigment are supplied only once.
+        library.b13_ribbon.argtypes = [ptr, *ribbon.argtypes[1:15], image]
+        library.b13_ribbon.restype = None
+        library.b13_submit.argtypes = [ptr, *accumulate.argtypes, *compose.argtypes[4:]]
+        library.b13_submit.restype = ctypes.c_int
+        accumulate.pool_library = library
     return accumulate, compose, ribbon
 
 
@@ -53,8 +66,42 @@ def _smooth_unit(t):
     return t * t * (3. - 2. * t)
 
 
+class _RasterQueue:
+    """One outstanding frame. Keep every borrowed NumPy buffer alive until join."""
+
+    def __init__(self, library):
+        self.lib = library
+        self.buffers = None
+        self.handle = library.b13_create()
+        if not self.handle:
+            raise RuntimeError("B13 worker creation failed")
+
+    def start(self, discs, shading, ribbon):
+        self.buffers = discs, shading, ribbon
+        try:
+            if ribbon is not None:
+                self.lib.b13_ribbon(self.handle, *ribbon[1:15], ribbon[-1])
+            return self.lib.b13_submit(self.handle, *discs, *shading[4:])
+        except BaseException:
+            self.finish()
+            raise
+
+    def finish(self):
+        if self.buffers is not None:
+            self.lib.b13_wait(self.handle)
+            self.buffers = None
+
+    def close(self):
+        if getattr(self, "handle", None):
+            self.lib.b13_destroy(self.handle)
+            self.handle = self.buffers = None
+
+    __del__ = close
+
+
 class GrainImage:
     def __init__(self, origin, size, jet):
+        self.queue = None
         self.left, self.bottom = origin
         self.width, height = size
         self.cx, self.outlet, self.scale, half = jet
@@ -77,7 +124,40 @@ class GrainImage:
         self.above_outlet = int(np.searchsorted(self.y, self.outlet, side="right"))
         self.body_depth = np.clip((self.depth - 38.) / 150., 0., 1.)
 
-    def paint(self, grains, surface_y, pigment, gap):
+    def enable_parallel(self):
+        # At low resolutions waking workers costs more than the saved work.
+        lib = getattr(self.accumulate, "pool_library", None)
+        if lib is None or self.width * len(self.y) < 120000 or len(self.y) < 640:
+            return False
+        if self.queue is None:
+            try:
+                self.queue = _RasterQueue(lib)
+            except (OSError, RuntimeError, MemoryError):
+                return False
+        return True
+
+    def finish(self):
+        if self.queue is not None:
+            self.queue.finish()
+
+    def close(self):
+        if self.queue is not None:
+            self.queue.close()
+            self.queue = None
+
+    def render(self, grains, surface_y, pigment, gap, profile, seed_offset, grain_scale):
+        self.finish()
+        # A bare ribbon (no visible discs) can use the ordinary serial path.
+        batch = [] if self.queue is not None and len(grains.x) else None
+        self.paint(grains, surface_y, pigment, gap, batch=batch)
+        if profile is not None:
+            self.add_core_behind_grains(profile, surface_y, pigment, seed_offset,
+                                        grain_scale, batch=batch if batch else None)
+        if not batch:
+            return 0
+        return self.queue.start(batch[0], batch[1], batch[2] if len(batch) == 3 else None)
+
+    def paint(self, grains, surface_y, pigment, gap, *, batch=None):
         self.rgba.fill(0)
         if not len(grains.x):
             return
@@ -98,8 +178,12 @@ class GrainImage:
         total.fill(0.)
         dye.fill(0.)
         if self.accumulate is not None:
-            self.accumulate(len(x), x, y, support, np.ascontiguousarray(grains.tone, dtype=np.float32),
-                            scale, self.width, low, high, total, dye)
+            args = (len(x), x, y, support, np.ascontiguousarray(grains.tone, dtype=np.float32),
+                    scale, self.width, low, high, total, dye)
+            if batch is None:
+                self.accumulate(*args)
+            else:
+                batch.append(args)
         else:
             self._accumulate_numpy(x, y, support, grains.tone, low, high, reach, total, dye)
 
@@ -109,10 +193,14 @@ class GrainImage:
         body = self.body_depth[rows] * np.clip((gap - depth - 11.) / 27., 0., 1.)
         image = self.rgba[rows]
         if self.compose is not None:
-            self.compose(self.width, high - low, total, dye, self.y[rows], self.extinction[rows],
-                         body, self.core, self.inside_lip, self.above_outlet - low,
-                         np.ascontiguousarray(surface, dtype=np.float64),
-                         255.*pigment[0], 255.*pigment[1], 255.*pigment[2], image)
+            args = (self.width, high - low, total, dye, self.y[rows], self.extinction[rows],
+                    body, self.core, self.inside_lip, self.above_outlet - low,
+                    np.ascontiguousarray(surface, dtype=np.float64),
+                    255.*pigment[0], 255.*pigment[1], 255.*pigment[2], image)
+            if batch is None:
+                self.compose(*args)
+            else:
+                batch.append(args)
             return
         tone = np.divide(dye, total, out=dye, where=total > 0.)
         alpha = -np.expm1(-self.extinction[rows, None] * total)
@@ -122,7 +210,7 @@ class GrainImage:
         for channel, shade in enumerate((18., 20., 17.)):
             image[:, :, channel] = np.clip(np.rint(255. * pigment[channel] + shade * tone), 0., 255.)
 
-    def add_core_behind_grains(self, profile, surface_y, pigment, seed_offset, grain_scale):
+    def add_core_behind_grains(self, profile, surface_y, pigment, seed_offset, grain_scale, *, batch=None):
         """Rasterize the same moving ribbon into the single Adreno-safe texture."""
         zs, centers, radii, fade, tex_v, lip = profile
         low, high = np.searchsorted(self.y, self.outlet - self.scale * zs[[-1, 0]])
@@ -143,9 +231,13 @@ class GrainImage:
             ys = np.arange(y0, math.floor(params[:, 3].max()) + 1, dtype=np.float32)[:, None]
             hashes = np.stack((_cell_hash(xs, ys), _cell_hash(xs + 19.7, ys + 47.3)), axis=-1)
             surface = .5 * (surface_y[left:right] + surface_y[left+1:right+1])
-            self.paint_core(self.width, low, high, left, right, x0, y0, len(xs),
-                            self.x, self.y, params, hashes, np.ascontiguousarray(surface, dtype=np.float64),
-                            half_cells, seed_offset, *(255. * c for c in pigment), self.rgba)
+            args = (self.width, low, high, left, right, x0, y0, len(xs),
+                    self.x, self.y, params, hashes, np.ascontiguousarray(surface, dtype=np.float64),
+                    half_cells, seed_offset, *(255. * c for c in pigment), self.rgba)
+            if batch is None:
+                self.paint_core(*args)
+            else:
+                batch.append(args)
             return
         def interpolate(values):
             return np.interp(self.depth[rows], zs, values).astype(np.float32)[:, None]

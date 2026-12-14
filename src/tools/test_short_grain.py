@@ -237,6 +237,82 @@ class B13StreamTests(unittest.TestCase):
         lines.clear()
         self.assertFalse(any(lines.counts.values()))
 
+    def test_parallel_rows_are_pixel_exact_and_reusable(self):
+        import ctypes
+        import gc
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        import numpy as np
+        from unittest.mock import patch
+        from b13_raster import GrainImage, _configure_accumulator
+        from b13_stream import REFERENCE_HALF, _ribbon_profile, sample_grains
+
+        source = Path(__file__).resolve().parents[1] / "build/recipes/b13raster/raster.c"
+        compiler = shutil.which("cl" if os.name == "nt" else "cc")
+        if not compiler:
+            self.skipTest("Native comparison requires a host C compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / ("pool.dll" if os.name == "nt" else "pool.so")
+            cmd = ([compiler, "/nologo", "/O2", "/LD", str(source), "/link", "/OUT:" + str(lib)]
+                   if os.name == "nt" else
+                   [compiler, "-O3", "-std=c99", "-ffp-contract=off", "-shared", "-fPIC",
+                    str(source), "-o", str(lib), "-pthread", "-lm"])
+            subprocess.run(cmd, cwd=tmp, check=True, capture_output=True)
+            library = ctypes.CDLL(str(lib))
+            with patch("b13_raster._load_accumulator", return_value=_configure_accumulator(library)):
+                size = (313, 1037)
+                jet = (160., 1011.3, 2.25, REFERENCE_HALF)
+                ref = GrainImage((0, 0), size, jet)
+                image = GrainImage((0, 0), size, jet)
+                small = GrainImage((0, 0), (146, 425), jet)
+            self.assertFalse(small.enable_parallel())
+            surface = 54. + .21 * np.arange(size[0]+1)
+            pigment = (.72, .25, .34)
+            counts = set()
+            try:
+                for rep in range(3):
+                    self.assertTrue(image.enable_parallel())
+                    for step, t in enumerate((.005, .38, 1.1, 1.29, 1.46, 1.7, 2.6, 3.8, 4.94, 6.)):
+                        gap = (410., 236., 57.)[rep]
+                        grains = sample_grains(t, 5., REFERENCE_HALF, gap, opening_seed=step)
+                        ribbon = _ribbon_profile(t, 5., REFERENCE_HALF, gap, 1., gap+10., 0., 97)
+                        ref.paint(grains, surface, pigment, gap)
+                        if ribbon is not None:
+                            ref.add_core_behind_grains(ribbon, surface, pigment, 16.781, 1.)
+                        workers = image.render(grains, surface, pigment, gap, ribbon, 16.781, 1.)
+                        counts.add(workers)
+                        if workers and step == 4:
+                            gc.collect()
+                        image.finish()
+                        image.finish()
+                        np.testing.assert_array_equal(ref.rgba, image.rgba)
+                    grains = sample_grains(2., 5., REFERENCE_HALF, 400.)
+                    self.assertGreater(image.render(grains, surface, pigment, 400., None, 0., 1.), 0)
+                    image.close()  # Closing mid-frame must wait for all borrowed buffers.
+                    image.close()
+                self.assertEqual(counts, {0, 1, 2, 3})
+            finally:
+                image.close()
+                if os.name == "nt":
+                    import _ctypes
+                    _ctypes.FreeLibrary(library._handle)
+
+    def test_cached_births_match_direct_sampling_across_pages(self):
+        import numpy as np
+        from b13_stream import sample_grains, _target_grain_rate
+        for period, half in ((1., 36.), (5., 30.), (50., 20.), (60000., 5.)):
+            rate = _target_grain_rate(period, half, 446., 1.)
+            for t in (.12, 4096./rate, 8193./rate, period-.09, period+.1):
+                if t > period+.11:
+                    continue
+                args = dict(floor_depth=446., opening_seed=91)
+                a = sample_grains(t, period, half, 396., **args)
+                b = sample_grains(t, period, half, 396., cached=True, **args)
+                for left, right in zip(a, b):
+                    np.testing.assert_array_equal(left, right)
+
     def test_native_disc_coverage_matches_numpy_at_native_size(self):
         import ctypes
         import os

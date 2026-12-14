@@ -164,6 +164,38 @@ class UIPolishTests(unittest.TestCase):
                                                time=time))(hg, .016)
         hg._start_prepared_opening.assert_not_called()
 
+    def test_idle_prepares_one_window_without_starting_the_clock(self):
+        stream = SimpleNamespace(parallel=True, prepare=Mock())
+        hg = SimpleNamespace(elapsed=0., duration=5., _opening_requested=False,
+                             running=False, _geom_ready=True, _opening_error=False,
+                             _opening_job=None, _b13_mesh=stream, _lower_sand_bot=12.,
+                             _tick_at=Mock())
+        def ready():
+            hg._opening_job = (None, None, 97, None)
+            return True
+        hg._prepare_next_opening = ready
+        tick = method("HourglassWidget", "tick", dict(platform="android", FLOW_RENDERER="b13",
+                                                        SAND_MATERIAL_COARSE=1.8, time=time))
+        tick(hg, .016)
+        tick(hg, .016)
+        stream.prepare.assert_called_once_with(97, 5., 12., 1.)
+        self.assertEqual(hg.elapsed, 0.)
+        self.assertFalse(hg.running)
+
+    def test_redraw_joins_workers_on_exception_and_keeps_serial_path(self):
+        stream = SimpleNamespace(parallel=True, deferred=False)
+        hg = SimpleNamespace(_geom_ready=True, _b13_mesh=stream, _finish_b13=Mock(),
+                             _redraw_scene=Mock(side_effect=RuntimeError("synthetic paint error")))
+        draw = method("HourglassWidget", "redraw", dict(NECK_MOUNDSHAPE_OFF=False))
+        with self.assertRaisesRegex(RuntimeError, "synthetic paint error"):
+            draw(hg)
+        hg._finish_b13.assert_called_once_with(stream)
+        stream.parallel = False
+        hg._redraw_scene = Mock()
+        draw(hg)
+        hg._redraw_scene.assert_called_once_with(False)
+        self.assertEqual(hg._finish_b13.call_count, 1)
+
     def test_benchmark_waits_for_play_then_counts_the_entire_first_draw(self):
         # Execute the shipped callbacks without a GL window. Simulate a 2 s
         # preparation and a slow first submission 100 ms after motion starts.
