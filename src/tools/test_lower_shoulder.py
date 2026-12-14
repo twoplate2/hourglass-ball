@@ -24,6 +24,33 @@ def glass(width, height, period):
 
 
 class CapacityTests(unittest.TestCase):
+    def test_round_receiving_bulb_holds_the_whole_charge(self):
+        for width, height in [(464, 860), (1602, 2100), (360, 820), (1904, 2496)]:
+            for seconds in (1, 2, 3, 4, 5, 15, 50, 600, 360000):
+                neck = glass(width, height, seconds)
+                r = neck.receiving_radius
+                self.assertAlmostEqual((r/neck.radius)**3, neck.charged_volume_ratio, places=12)
+                self.assertLess(r, body_metrics(width, height)[0])
+                self.assertLess(r-neck.radius, neck.gap)
+
+    def test_contracting_layer_never_rises_or_crosses_the_wall(self):
+        import numpy as np
+        for size in ((464, 860), (1602, 2100), (360, 820)):
+            for seconds in (1, 5, 50, 600, 60000):
+                neck = glass(*size, seconds)
+                top = math.inf
+                for depth in np.linspace(.999, .001, 100):
+                    fraction = depth * neck.radii[0]**3 / neck.capacity
+                    layer = neck.draining_layer(fraction)
+                    self.assertLess(layer[0][1], top)
+                    top = layer[0][1]
+                    self.assertEqual(layer[-1][1], neck.outlet)
+                    self.assertTrue(all(x <= np.interp(y, neck.heights, neck.radii) + 1.e-8
+                                        for x, y in layer))
+                    volume = math.fsum((u-v)*(a*a+a*b+b*b)/3.
+                                       for (a,u), (b,v) in zip(layer, layer[1:]))
+                    self.assertAlmostEqual(volume / neck.capacity, fraction, places=12)
+
     def test_existing_room_and_short_oversupply(self):
         for w,h,t in [(464,860,1),(464,860,2),(360,820,4),(400,875,5),(320,800,7)]:
             with self.subTest(size=(w,h),period=t):

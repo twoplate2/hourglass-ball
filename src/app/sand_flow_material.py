@@ -561,8 +561,21 @@ void main(void) {
         // B13 has no carrier throat. Break up the last sub-grain layer in
         // material space instead of leaving a solid row across the glass.
         if (sand_channel.x > 0.0 && sand_neck_fill < 1.0) {
-            float last = clamp(0.33 + 0.52 * radial * radial + 0.62 * detail, 0.17, 0.90);
-            coverage *= smoothstep(last - 0.09, last + 0.09, sand_neck_fill);
+            // Resolve the last layer into moving grain sites. Their phase
+            // follows the descending surface, even on fractional timer ticks.
+            float pitch = max(1.6, sand_geometry.y / 78.0);
+            vec2 p = vec2(sand_position.x - sand_geometry.x,
+                          sand_position.y - sand_tail.x) / pitch;
+            float nearest = 2.0;
+            for (int i = -1; i <= 1; ++i) {
+                for (int j = -1; j <= 1; ++j) {
+                    vec2 cell = floor(p) + vec2(float(i), float(j));
+                    vec2 site = cell + vec2(clump_hash(cell), clump_hash(cell + 17.0));
+                    nearest = min(nearest, length(p - site) + .25 * clump_hash(cell + 31.0));
+                }
+            }
+            float last = clamp(.73 * nearest + .055 * detail + .12 * radial * radial, .14, .94);
+            coverage *= smoothstep(last - .06, last + .06, sand_neck_fill);
         }
     }
     float tail_coverage = coverage;

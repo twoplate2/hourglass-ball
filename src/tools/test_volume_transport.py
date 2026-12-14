@@ -68,6 +68,53 @@ class TransportChecks(unittest.TestCase):
                 atol=1.0e-8,
             )
 
+    def test_final_flight_is_included_in_duration(self):
+        from volume_transport import arrival_end
+        for t in (1., 2., 3., 4., 5., 15., 50., 600., 60000., 360000.):
+            half, original = self.flow(t)
+            for gap in (25., 34., 43.):
+                stop = arrival_end(t, half, gap)
+                self.assertLess(original.start, stop)
+                self.assertLess(stop, t)
+                flow = volume_flow(t, half, stop)
+                self.assertEqual(flow.start, original.start)
+                self.assertEqual(flow.depth_at(flow.start), original.depth_at(flow.start))
+                # The centre grain can only finish by travelling the gap.
+                y = lambda at: flow.motion(at-stop, 0., 0., gap, 1., birth=stop)[0]
+                self.assertGreater(y(t-.030), 0.)
+                self.assertLessEqual(y(t), .01)
+                self.assertEqual(flow.mass(stop), 1.)
+                self.assertLess(flow.mass(stop-.01), 1.)
+                start = stop-.081
+                for hz in (30, 60, 165):
+                    ticks = np.r_[np.arange(start, stop, 1./hz), t+.08]
+                    packets = [p for a, b in zip(ticks, ticks[1:])
+                               for p in flow.cohorts(a, b, b, 2.15*R, t, 240)]
+                    self.assertAlmostEqual(math.fsum(m for _, m, _ in packets),
+                                           1.-flow.mass(start), places=10)
+                    self.assertTrue(all(start <= b <= stop and 0. <= e <= m
+                                        for b, m, e in packets))
+                    if t <= 5.:
+                        # No single packet can remove the entire last cluster.
+                        tail = [m for b, m, _ in packets if flow.tail_distance(b) < 25.]
+                        self.assertGreater(len(tail), 3)
+                        self.assertLess(max(tail)*flow.charge, 1.)
+
+    def test_loose_grains_have_the_same_motion_on_mixed_ticks(self):
+        from volume_transport import arrival_end
+        for period in (1., 5., 15., 50., 600., 60000.):
+            half, _ = self.flow(period)
+            stop = arrival_end(period, half, 32.)
+            flow = volume_flow(period, half, stop)
+            births = stop - np.array([.27, .06, .02, .001])
+            ages = np.array([.25, .065, .023, .01])
+            jitter = np.array([.7, -.2, .9, -.8])
+            bulk = np.array([True, False, True, False])
+            y, speed = flow.motion(ages, .13, jitter, 100., 1., birth=births, bulk=bulk)
+            for i, b in enumerate(births):
+                scalar = flow.motion(ages[i], .13, jitter[i], 100., 1., birth=b, bulk=bulk[i])
+                np.testing.assert_allclose(scalar, (y[i], speed[i]), atol=1.e-7, rtol=0.)
+
     def test_bell_no_extra_and_no_missing_mass(self):
         for duration in (1.0, 2.0, 5.0, 15.0, 50.0, 300.0, 6000.0, 60000.0):
             _, flow = self.flow(duration)

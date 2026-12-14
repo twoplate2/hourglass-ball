@@ -59,6 +59,9 @@ class SandNeck:
         self.cap_fraction = cap_height ** 2 * (radius - cap_height / 3.0) / self.capacity
         self.full_fraction = self.volumes[-1] / self.capacity
         self.charged_volume_ratio = 1.0 - self.cap_fraction + self.full_fraction
+        # Preserve the whole initial charge, including the filled throat.
+        # Distribute its extra volume over a sphere, never a raised central cap.
+        self.receiving_radius = radius * self.charged_volume_ratio ** (1. / 3.)
         self.gap = max(0.0, pole - self.outlet)
         self.transit = transit
         self.scale = scale
@@ -114,6 +117,39 @@ class SandNeck:
         self._last_time = elapsed
         self._last_state = (volume / self.capacity, rows, lift)
         return self._last_state
+
+    def draining_layer(self, remaining):
+        """Contract the last shallow layer into a rounded loose tail.
+
+        Resample the actual profile, gradually release its edges and solve
+        its height from the frustum volumes. No rectangular slab at the lip.
+        """
+        layer = self.upper_layer(remaining)
+        a = self.radii[0]
+        q = remaining * self.capacity
+        fraction = q / (a**3)
+        if fraction >= 1. or q <= 0.:
+            return layer
+        blend = .80 * (1. - fraction)
+        width = fraction**.27
+        top = layer[0][1] - self.outlet
+        rows = []
+        j = 0
+        levels = {math.cos(i * math.pi / 24.) for i in range(12)}
+        levels.update((y - self.outlet) / top for _, y in layer)
+        for u in sorted(levels, reverse=True):
+            y = self.outlet + top * u
+            while j + 2 < len(layer) and y < layer[j+1][1]:
+                j += 1
+            x0, y0 = layer[j]
+            x1, y1 = layer[j+1]
+            wall = x0 + (x1-x0) * (y0-y) / max(1.e-12, y0-y1)
+            radius = a * width * math.sqrt(max(0., 1. - u*u))
+            rows.append((wall + (radius-wall) * blend, u))
+        integral = math.fsum((u-v) * (x*x + x*y + y*y) / 3.
+                             for (x,u), (y,v) in zip(rows, rows[1:]))
+        height = q / integral
+        return [(x, self.outlet + height*u) for x,u in rows]
 
     def upper_layer(self, remaining):
         """Drain the last packed sand across the actual width at each height."""

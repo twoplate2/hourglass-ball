@@ -10,7 +10,7 @@ except ImportError:
 
 def follow_rising_impact(w, rise, dt, heights, inv):
     """Carry a shallow outward rebound with a rapidly rising impact surface."""
-    radius = w._R_inner
+    radius = getattr(w, "_lower_radius", w._R_inner)
     if rise <= .20 * radius * dt or np is None:
         return
     n = w._sn

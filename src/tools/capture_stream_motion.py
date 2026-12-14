@@ -134,6 +134,9 @@ def capture(args):
             # implementation, never fit the expected flow to recorded mass.
             if getattr(game, "FLOW_RENDERER", None) == "b13" and hasattr(w, "_last_release_time"):
                 report["outlet_profile"] = "swept-volume-v1"
+                if hasattr(w, "_outlet_flow"):
+                    report["outlet_profile"] = "swept-volume-v2"
+                    report["release_end"] = w._transfer_timing()[1]
             report.update(version=game.APP_VERSION,renderer=w.flow_renderer,grain=args.grain,period=args.period,
                           color=args.color,
                           sample_rate=args.fps,expected_frames=round(args.seconds*args.fps)+1)
@@ -161,7 +164,8 @@ def capture(args):
                 geo=dict(cx=float(w._cx)-crop[0],crown_y=args.height-w._upper_y_c-w._R_inner-crop[1],
                          outlet_y=args.height-(2*w._neck_y-w._taper["y_bot"])-crop[1],
                          surface_y=args.height-w.get_mound_top_y()-crop[1],half_width=w._taper["t_in"],
-                         radius=w._R_inner,background_rgb=[c*255 for c in game.hex_rgb(game.GLASS_FILL)])
+                         radius=w._R_inner,lower_radius=getattr(w, "_lower_radius", w._R_inner),
+                         background_rgb=[c*255 for c in game.hex_rgb(game.GLASS_FILL)])
                 report["frames"].append(dict(time=t,file=name,geometry=geo,native_hidden=hidden,
                     sha256=hashlib.sha256((args.output/name).read_bytes()).hexdigest(),elapsed=w.elapsed,
                     draw_state=dict(getattr(w,"_short_flow_state",{}))))
@@ -172,7 +176,7 @@ def capture(args):
                 if args.volume_audit:
                     frame = report["frames"][-1]
                     frame["carrier_mass"] = math.fsum(w.pmass[:w.pn]) + w._sand_pending
-                    if t >= args.period:
+                    if t >= report.get("release_end", args.period):
                         # Render a paired view without the free jet. Do not tick,
                         # redraw the widget or advance any random state in between.
                         stream = w._short_flow_context

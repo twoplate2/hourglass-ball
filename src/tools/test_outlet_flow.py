@@ -86,6 +86,30 @@ class OutletFlowControls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "应为"):
                 check_outlet_flow(from_curve(times, released), 1.)
 
+    def test_arrival_and_release_clocks_are_not_interchangeable(self):
+        from check_visible_sand_volume import swept_release, release_stop
+        from volume_transport import volume_flow, arrival_end
+        from neck_geometry import inner_width
+        for period in (1., 5., 15., 50.):
+            half = .5 * inner_width(period, 2.*208.845)
+            stop = arrival_end(period, half, 32.)
+            meta = dict(period=period, outlet_profile="swept-volume-v2", release_end=stop,
+                        frames=[dict(geometry=dict(surface_y=450., radius=208.845,
+                                                   lower_radius=209., outlet_y=0.))])
+            self.assertAlmostEqual(release_stop(meta), stop)
+            meta["release_end"] = period
+            with self.assertRaises(ValueError):
+                release_stop(meta)
+            flow = volume_flow(period, half, stop)
+            times = np.arange(0., period+1., 1./60.)
+            actual = [flow.mass(t) for t in times]
+            np.testing.assert_allclose(actual, swept_release(times, period, half, stop),
+                                       atol=1.e-6, rtol=0.)
+            samples = from_curve(times, np.array(actual))
+            check_outlet_flow(samples, period, reference_half=half, release_end=stop)
+            with self.assertRaises(ValueError):
+                check_outlet_flow(samples, period, reference_half=half)
+
     def test_each_side_of_the_outlet_must_match(self):
         times = np.arange(0., 6., 1. / 30.)
         good = np.minimum(1., times / 5.)
@@ -225,7 +249,7 @@ class ApplicationOutletFlowTests(unittest.TestCase):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         widget = next(node for node in tree.body if getattr(node, "name", "") == "HourglassWidget")
         names = {"_supply_duration", "_supply_elapsed", "_neck_fill_time", "_transfer_timing",
-                 "_released_fraction_at", "_upper_sand_fraction"}
+                 "_released_fraction_at", "_upper_sand_fraction", "_outlet_flow"}
         methods = [node for node in widget.body if getattr(node, "name", "") in names]
         self.assertEqual({node.name for node in methods}, names)
         namespace = {"FLOW_RENDERER": "b13"}
@@ -239,8 +263,12 @@ class ApplicationOutletFlowTests(unittest.TestCase):
                 model._sand_neck = SandNeck(radius, 99., [(half+15., 109.), (half, 80.)],
                                             hourglass_transit(duration, half), 1.)
                 model._taper = {"t_in": half, "y_bot": 432.}
+                model._lower_sand_top = 51.
                 start, cutoff, reserve = model._transfer_timing()
-                self.assertEqual((start, cutoff), (0., duration))
+                self.assertEqual(start, 0.)
+                self.assertLess(cutoff, duration)
+                self.assertEqual(model._released_fraction_at(cutoff), 1.)
+                self.assertLess(model._released_fraction_at(cutoff-.01), 1.)
                 neck = model._sand_neck
                 bulb = 4. * radius**3 / 3.
                 cap_height = neck.heights[-1] - neck.pole
@@ -255,10 +283,10 @@ class ApplicationOutletFlowTests(unittest.TestCase):
                 self.assertEqual(model._supply_elapsed, duration)
                 try:
                     from check_visible_sand_volume import swept_release
-                    np.testing.assert_allclose(values, swept_release(times, duration, half),
+                    np.testing.assert_allclose(values, swept_release(times, duration, half, cutoff),
                                                rtol=0., atol=1.e-6)
                     check_outlet_flow(from_curve(times, np.array(values)), duration,
-                                      reference_half=half)
+                                      reference_half=half, release_end=cutoff)
                 except ValueError as error:
                     raise self.failureException(str(error)) from None
 

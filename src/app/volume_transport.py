@@ -59,9 +59,24 @@ def ramp(x):
     return x * x * (3.0 - 2.0 * x)
 
 
+def tip_scale(period):
+    """Stretch the remaining volume into a longer, narrower loose stream."""
+    return 1.45 + 1.25 * min(1., max(0., (period - 1.) / 10.))
+
+
+def arrival_end(period, half, clearance):
+    """Release time of the last slice, in the glass's reference coordinates."""
+    base = B13Transit.for_glass(period, half)
+    # Allow for the slower outer lanes of the narrowing jet.
+    gap = max(0., clearance) * 1.05
+    speed = base.v0 * tip_scale(period)
+    flight = 2. * gap / (speed + math.sqrt(speed**2 + 2. * base.gravity * gap))
+    return period - min(.20 * period, flight)
+
+
 class VolumeFlow:
-    def __init__(self, duration, half):
-        self.end = duration
+    def __init__(self, duration, half, release_end=None):
+        self.end = duration if release_end is None else release_end
         self.half = half
         self.base = B13Transit.for_glass(duration, half)
         # Reference-sphere volume divided by lip area. The glass controller
@@ -70,12 +85,20 @@ class VolumeFlow:
         self.taper = min(0.65 * half, 20.0)
         self.total = self.charge + 0.5 * self.taper
         scale = time_scale_for_duration(duration)
+        # Keep the opening and gravity on the selected timer. Only the
+        # cruise and its transitions have to fit the shorter release window.
         self.start = min(0.48 * duration, self.base.age_at(2.15 * R))
+        self.tip_scale = tip_scale(duration) if release_end is not None else 1.
+        duration = self.end
         length = self.base.depth_at(self.start)
         self.at_start = volume(length)
         self.v_start = self.base.speed_at(self.start) * stream_core_width_ratio(length) ** 2
         self.rise = min(0.24 * (duration - self.start), 0.42 / scale)
         self.fall = min(0.17 * (duration - self.start), 0.30 / scale)
+        if release_end is not None:
+            # With a one-second glass even a single display interval can
+            # consume the whole exposed tail. Start decelerating earlier.
+            self.fall = min(.34 * (duration - self.start), .80 / scale)
         self.flat_start = self.start + self.rise
         self.flat_end = duration - self.fall
         self.v_end = self.base.v0
@@ -93,6 +116,8 @@ class VolumeFlow:
         self.edge_rate = min(0.16, 2.0 / half) * min(self.v_end, self.peak) / self.charge
         self.edge_share = self.edge_rate * (duration - 0.5 * self.edge_span)
         self.slip_spread = self.base.slip_spread
+        self.tip = self.taper * self.tip_scale**2
+        self.tip_start = self.flat_end - 3. * self.tip / self.peak
 
     def age_at(self, depth):
         return self.base.age_at(depth)
@@ -205,6 +230,16 @@ class VolumeFlow:
                     )
                     start = lo
         count = max(1, math.ceil(rate * (end - start)))
+        if self.tip_scale > 1. and end > self.tip_start and self.tail_distance(end) < 70.:
+            # Subdivide only the last exposed portion. Large catch-up steps
+            # must not turn into one huge final packet or erase old contacts.
+            if end - start > .005 and self.mass(end) - self.mass(start) > .5 / self.charge:
+                mid = .5 * (start + end)
+                yield from self.cohorts(start, mid, clock, floor_depth, duration, rate)
+                yield from self.cohorts(mid, end, clock, floor_depth, duration, rate)
+                return
+            amount = (self.mass(end) - self.mass(start)) * self.charge
+            count = min(64, max(1, math.ceil(amount / .30)))
         previous = self.mass(start)
         edge = self.boundary_mass(start)
         for i in range(count):
@@ -218,12 +253,53 @@ class VolumeFlow:
                 edge = next_edge
             previous = current
 
+    def free_depth(self, age):
+        return age * (self.v_end * self.tip_scale + .5 * self.base.gravity * age)
+
+    def tail_distance(self, t):
+        """Signed travel to the last slice in swept-volume coordinates.
+
+        For remaining volume q, a linear decrease in occupied section gives
+        q = x**2 / (2*tip). Match both x and its rate onto full occupancy,
+        then continue ballistically after the last release.
+        """
+        left = self.total - self.coordinate(t)
+        if getattr(t, "ndim", 0):
+            q = np.maximum(0., left - .5 * self.taper)
+            x = np.where(q < .5 * self.tip, np.sqrt(2. * self.tip * q), q + .5 * self.tip)
+            x = np.where(left < self.taper, left * self.tip_scale, x)
+            return np.where(t >= self.end, -volume(self.free_depth(np.maximum(0., t-self.end))), x)
+        if t >= self.end:
+            return -volume(self.free_depth(t - self.end))
+        if left < self.taper:
+            return left * self.tip_scale
+        q = left - .5 * self.taper
+        return math.sqrt(2. * self.tip * q) if q < .5 * self.tip else q + .5 * self.tip
+
+    def tip_rate(self, t):
+        if t >= self.end:
+            age = t - self.end
+            speed = self.v_end * self.tip_scale + self.base.gravity * age
+            return speed * stream_core_width_ratio(self.free_depth(age))**2
+        distance = self.tail_distance(t)
+        factor = self.tip / max(self.tip / self.tip_scale, distance)
+        return self.rate(t) * max(1., factor)
+
     def travel(self, length, lane, jitter):
         # Mild shear, fixed at emission, with a normalized mean close to 1.
         factor = (1.0 - 0.14 * lane * lane) * (1.0 + 0.035 * jitter)
         return position(length * factor), factor
 
     def motion(self, age, lane, jitter, outlet, scale, *, birth=None, bulk=True):
+        if birth is not None and self.tip_scale > 1.:
+            # The core and skin converge into individual loose grains.
+            # Impact effects do not select a different vertical trajectory.
+            if getattr(birth, "ndim", 0):
+                if birth.size and birth.max() >= self.tip_start:
+                    bulk = bulk | (self.tail_distance(birth) < 2. * self.tip)
+                    lane, jitter = np.broadcast_arrays(lane, jitter, birth)[:2]
+            elif birth >= self.tip_start and self.tail_distance(birth) < 2. * self.tip:
+                bulk = True
         if getattr(bulk, "ndim", 0):
             y, v = self.base.motion(age, lane, jitter, outlet, scale, birth=birth)
             if bulk.any():
@@ -243,24 +319,28 @@ class VolumeFlow:
             if not now.size:
                 return now, now
             first = float(now.flat[0])
-            if not np.all(np.abs(now - first) < 1.0e-10):
-                heights = np.fromiter((self.coordinate(t) for t in now.flat), dtype=float).reshape(
-                    now.shape
-                )
-                rates = np.fromiter((self.rate(t) for t in now.flat), dtype=float).reshape(
-                    now.shape
-                )
-                depth, factor = self.travel(heights - self.coordinate(birth), lane, jitter)
-                return outlet - scale * depth, -scale * rates * factor / (
-                    stream_core_width_ratio(depth) ** 2
-                )
-            now = first
-        distance = self.coordinate(now) - self.coordinate(birth)
-        depth, factor = self.travel(distance, lane, jitter)
-        speed = self.rate(now) * factor / (stream_core_width_ratio(depth) ** 2)
+            if np.all(np.abs(now - first) < 1.e-10):
+                now = first
+        if not getattr(now, "ndim", 0) and now < self.tip_start:
+            distance = self.coordinate(now) - self.coordinate(birth)
+            speed_now = self.rate(now)
+            depth, factor = self.travel(distance, lane, jitter)
+        else:
+            # A fixed velocity spread separates loose grains after release.
+            # Its strength is frozen at birth, independent of display rate.
+            remaining = self.tail_distance(birth)
+            distance = remaining - self.tail_distance(now)
+            speed_now = (np.fromiter((self.tip_rate(t) for t in now.flat), dtype=float).reshape(now.shape)
+                         if getattr(now, "ndim", 0) else self.tip_rate(now))
+            loose = (np.clip(1. - remaining / self.tip, 0., 1.) if getattr(birth, "ndim", 0)
+                     else max(0., 1. - remaining / self.tip))
+            spread = 1. + .14 * loose * jitter**2 if self.tip_scale > 1. else 1.
+            depth, factor = self.travel(distance * spread, lane, jitter)
+            factor = factor * spread
+        speed = speed_now * factor / (stream_core_width_ratio(depth) ** 2)
         return outlet - scale * depth, -scale * speed
 
 
 @lru_cache(maxsize=48)
-def volume_flow(duration, half):
-    return VolumeFlow(duration, half)
+def volume_flow(duration, half, release_end=None):
+    return VolumeFlow(duration, half, release_end)

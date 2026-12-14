@@ -318,8 +318,8 @@ def _tail_packet_grains(w, base, time, flow, scale, grain_scale, seed):
     Only the first sample per packet is its point of contact. Satellites cover
     its projected volume. The simulation already owns all their mass.
     """
-    left = flow.total - flow.coordinate(time)
-    if left >= 3. * flow.taper:
+    left = flow.tail_distance(time)
+    if left >= 3. * flow.tip:
         return base
     n = w.pn
     if not n:
@@ -327,7 +327,7 @@ def _tail_packet_grains(w, base, time, flow, scale, grain_scale, seed):
 
     half = flow.half
     birth = w.pbt[:n]
-    material = flow.total - flow.coordinate(birth)
+    material = flow.tail_distance(birth)
     core = w.pquiet[:n] == 2.
     outlet = 2. * w._neck_y - w._taper["y_bot"]
     depth = (outlet - w.py[:n]) / scale
@@ -335,7 +335,7 @@ def _tail_packet_grains(w, base, time, flow, scale, grain_scale, seed):
     # Reference coordinates. Divide the volume by a typical chord and the
     # projected grain footprint. The population stays fixed for a given birth.
     volume = w.pmass[:n] * (4. * REFERENCE_RADIUS**3 / 3.)
-    area = np.clip(material / flow.taper, 0., 1.)
+    area = np.clip(material / flow.tip, 0., 1.)
     pitch = (1. + .90 * (1. - area)) * half * grain_scale**2
     count = np.maximum(1, np.ceil(volume / pitch).astype(np.int64))
     parent = np.repeat(np.arange(n), count)
@@ -353,14 +353,14 @@ def _tail_packet_grains(w, base, time, flow, scale, grain_scale, seed):
     span = np.minimum(.8 * material[parent], np.minimum(8., .75 * thickness + .6))
     dy = (2. * mat[0][ids] - 1.) * span
     z = depth[parent] + np.where(primary, 0., np.maximum(-.85 * depth[parent], dy))
-    width = half * stream_core_width_ratio(z) * np.sqrt(occupied)
+    width = half * stream_core_width_ratio(z) * np.sqrt(.18 + .82 * occupied)
     x = np.where(primary, lateral[parent], width * mat[1][ids] + .10 * lateral[parent])
     radius = mat[4][ids] * grain_scale
     tone = mat[3][ids]
-    if left > flow.taper and len(base.x):
+    if left > flow.tip and len(base.x):
         # Exchange the densely overlapped interior while the ribbon still
         # covers the mouth. Surviving representatives keep their own motion.
-        mix = (left / flow.taper - 1.) * .5
+        mix = (left / flow.tip - 1.) * .5
         keep = mat[8][ids] >= mix
         stay = mat[0][base.serial & (BLOCK-1)] < mix
         def combine(previous, new):
@@ -371,7 +371,7 @@ def _tail_packet_grains(w, base, time, flow, scale, grain_scale, seed):
     return Grains(serial, x, z, radius, tone, np.ones_like(z))
 
 
-def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, opening_seed):
+def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, opening_seed, flow=None):
     """Compute the seamless lip-joined granular core backing ribbon."""
     if time <= first_exit or half <= 2.2 * grain_scale:
         return None
@@ -386,10 +386,11 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     if ribbon_nose <= 1.0 * grain_scale:
         return None
 
-    tail_depth = 0.0
-    if time > end:
-        tail_age = (time - end) * transit.lane_factor(0.0, 0.0)
-        tail_depth = transit.depth_at(tail_age)
+    from volume_transport import volume, volume_flow
+    if flow is None:
+        flow = volume_flow(end, half)
+    end = flow.end
+    tail_depth = flow.free_depth(max(0., time - end))
 
     # Start slightly inside the packed lip (-1.8) so there is zero gap at the neck seam.
     z_top = -1.8 * grain_scale if time <= end else max(0.0, tail_depth)
@@ -417,10 +418,8 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     r_env = np.sqrt(np.clip((dt_open - flight_ages) / lag_budget, 0.0, 1.0))
 
     # Integrate the trailing section in the same swept volume as the core.
-    from volume_transport import volume, volume_flow
-    flow = volume_flow(end, half)
-    remaining = flow.total - flow.coordinate(time) + volume(pos_z)
-    tail_rem = np.clip(remaining / flow.taper, 0., 1.)
+    remaining = flow.tail_distance(time) + volume(pos_z)
+    tail_rem = np.clip(remaining / flow.tip, 0., 1.)
     r_tail = np.sqrt(tail_rem)
     lip_t = np.clip(pos_z / max(10.0, 2.0 * half), 0.0, 1.0)
     base_half = half * (1.0 - lip_t) + max(0.65 * grain_scale, half - 0.32 * grain_scale) * lip_t
@@ -437,7 +436,7 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
         u_tip = np.clip((r_env - 0.12) / 0.50, 0.0, 1.0)
         fade *= u_tip * u_tip * (3.0 - 2.0 * u_tip)
     # Break the packing from the trailing edge, leaving individual grains.
-    dense = np.clip((remaining / flow.taper - .15) / .92, 0., 1.)
+    dense = np.clip((remaining / flow.tip - .15) / .92, 0., 1.)
     fade *= dense*dense*(3.-2.*dense)
     if time > end:
         travel = min(1., tail_depth / max(4.*grain_scale, .36*half))
@@ -588,7 +587,8 @@ class StreamArea:
         )
         self.surface_x = np.arange(left, left + size[0] + 1, dtype=np.float64)
         dx = self.surface_x - widget._cx
-        self.bowl = widget._lower_y_c - np.sqrt(np.maximum(0.0, widget._R_inner ** 2 - dx ** 2))
+        radius = getattr(widget, "_lower_radius", widget._R_inner)
+        self.bowl = widget._lower_y_c - np.sqrt(np.maximum(0.0, radius**2 - dx**2))
         self.origin = (left, bottom)
         self.size = size
         self.jet = (widget._cx, outlet, scale, mouth / scale)
@@ -953,14 +953,14 @@ def install(widget_class):
             floor_depth=floor_depth,
         )
         from volume_transport import volume_flow
-        flow = volume_flow(end, half)
-        if (time >= flow.flat_end - 3. * flow.taper / flow.peak
+        flow = w._outlet_flow() if hasattr(w, "_outlet_flow") else volume_flow(end, half)
+        if (time >= flow.tip_start
                 and getattr(getattr(w, "pmass", None), "ndim", 0)):
             grains = _tail_packet_grains(w, grains, time, flow, scale, grain_scale, seed)
         ribbon = _ribbon_profile(
-            time, end, half, gap, grain_scale, deepest, 0.0, seed
+            time, end, half, gap, grain_scale, deepest, 0.0, seed, flow
         )
-        if time >= end and not w.pn:
+        if time >= flow.end and not w.pn:
             ribbon = None
         if not len(grains.x) and ribbon is None:
             if hasattr(stream, "clear"):
