@@ -249,7 +249,7 @@ class B13StreamTests(unittest.TestCase):
         from b13_raster import GrainImage, _configure_accumulator
         from b13_stream import REFERENCE_HALF, _ribbon_profile, sample_grains
 
-        source = Path(__file__).resolve().parents[1] / "build/recipes/b13raster/raster.c"
+        source = Path(__file__).resolve().parents[1] / "build/b13_desktop.c"
         compiler = shutil.which("cl" if os.name == "nt" else "cc")
         if not compiler:
             self.skipTest("Native comparison requires a host C compiler")
@@ -268,6 +268,10 @@ class B13StreamTests(unittest.TestCase):
                 image = GrainImage((0, 0), size, jet)
                 small = GrainImage((0, 0), (146, 425), jet)
             self.assertFalse(small.enable_parallel())
+            # Even a stale desktop-capable library must stay serial on Android.
+            with patch("b13_raster._android_runtime", return_value=True):
+                self.assertFalse(image.enable_parallel())
+                self.assertIsNone(image.queue)
             surface = 54. + .21 * np.arange(size[0]+1)
             pigment = (.72, .25, .34)
             counts = set()
@@ -336,6 +340,13 @@ class B13StreamTests(unittest.TestCase):
             subprocess.run(command, check=True, cwd=tmp, capture_output=True)
             library = ctypes.CDLL(str(lib))
             native = _configure_accumulator(library)
+            # This is the actual source compiled by the Android recipe. A
+            # desktop worker library here would silently re-enable threads.
+            if hasattr(library, "b13_submit") or hasattr(library, "b13_create"):
+                if os.name == "nt":
+                    import _ctypes
+                    _ctypes.FreeLibrary(library._handle)
+                self.fail("Android raster library must not start a worker queue")
             origin, size, jet = (7., 14.), (176, 1021), (94., 1002.3, 2.35, REFERENCE_HALF)
             with patch("b13_raster._load_accumulator", return_value=None):
                 reference = GrainImage(origin, size, jet)

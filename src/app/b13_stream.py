@@ -296,7 +296,13 @@ def sample_grains(
         # Radius alone would leave a dense plug at the end of the stream.
         cutoff = float(end) - tail_pinch * (0.72 * radial * radial + 1.45 * arch_u[ids])
         live_birth = (birth <= time) & (birth <= cutoff)
-        serial, ids, birth, lane = (a[live_birth] for a in (serial, ids, birth, lane))
+        if not np.any(live_birth):
+            empty = np.empty(0, dtype=np.float64)
+            return Grains(np.empty(0, dtype=np.int64), empty, empty, empty, empty, empty)
+        serial = serial[live_birth]
+        ids = ids[live_birth]
+        birth = birth[live_birth]
+        lane = lane[live_birth]
         grain_jitter = jitter[ids]
         factor = transit.lane_factor(lane, grain_jitter)
 
@@ -853,28 +859,38 @@ class TextureStream(StreamArea):
 
     def upload(self, texture):
         # Reload observers and the main canvas both use this barrier.
-        self.image.finish()
-        self.pending = False
+        if self.pending:
+            self.image.finish()
+            self.pending = False
         texture.blit_buffer(self.image.rgba.ravel(), colorfmt="rgba", bufferfmt="ubyte")
 
     def update(self, grains, surface_y, pigment, gap, ribbon_data=None, seed_offset=0.0, grain_scale=1.0):
         if not len(grains.x) and ribbon_data is None:
             self.clear()
             return
+        if not self.parallel:
+            # Keep the v3.71 synchronous sequence on the tablet. Upload the
+            # current frame before returning, with no queue or deferred work.
+            self.image.paint(grains, surface_y, pigment, gap)
+            if ribbon_data is not None:
+                self.image.add_core_behind_grains(ribbon_data, surface_y, pigment, seed_offset, grain_scale)
+            self.upload(self.texture)
+            self.source_count = len(grains.x)
+            self.has_image = True
+            self.context.flag_update()
+            return
         args = grains, surface_y, pigment, gap, ribbon_data, seed_offset, grain_scale
         try:
             workers = self.image.render(*args)
         except Exception:
-            if not self.parallel:
-                raise
             # Complete this very frame synchronously if submission failed.
             logging.getLogger(__name__).exception("B13 worker failure, reverting to serial")
             self.close()
             workers = self.image.render(*args)
         self.source_count = len(grains.x)
         self.has_image = True
-        self.pending = bool(workers and self.deferred)
-        if not self.pending:
+        self.pending = bool(workers)
+        if not (self.pending and self.deferred):
             self.upload(self.texture)
             self.context.flag_update()
 

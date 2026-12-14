@@ -1,9 +1,19 @@
 """Native-pixel B13 disc coverage for a regular RGBA texture. No GL calls."""
 import math
 import ctypes
+import os
+import sys
 from functools import lru_cache
 
 import numpy as np
+
+
+def _android_runtime():
+    # python-for-android can expose sys.platform as linux. Avoid importing
+    # Kivy here: the rasterizer is also used by windowless tests.
+    return (sys.platform == "android" or hasattr(sys, "getandroidapilevel")
+            or "ANDROID_ARGUMENT" in os.environ
+            or getattr(sys.modules.get("kivy.utils"), "platform", None) == "android")
 
 
 def _configure_accumulator(library):
@@ -127,7 +137,7 @@ class GrainImage:
     def enable_parallel(self):
         # At low resolutions waking workers costs more than the saved work.
         lib = getattr(self.accumulate, "pool_library", None)
-        if lib is None or self.width * len(self.y) < 120000 or len(self.y) < 640:
+        if _android_runtime() or lib is None or self.width * len(self.y) < 120000 or len(self.y) < 640:
             return False
         if self.queue is None:
             try:
