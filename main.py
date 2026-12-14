@@ -1171,8 +1171,20 @@ class _MoundProfile:
         self._ctab_axes = (key, offs, floors, roofs)
         return offs, floors, roofs
 
+    def grid_heights(self, n, apex):
+        """Sample the current surface, never reuse heights from a previous tick."""
+        columns = getattr(self.heap, "columns", None)
+        if columns is not None:
+            return columns.sample_heights(self, n, apex)
+        r = self.radius
+        return [self.contact(-r + 2.*r*i/(n-1), apex) for i in range(n)]
+
     def fill_contact_table(self, table, x_offset, inv, apex):
         """按 contact 的运算顺序建表。每列复用几何边界，只更新峰高并依次裁到底面和顶面。"""
+        columns = getattr(self.heap, "columns", None)
+        if columns is not None:
+            table[:] = columns.sample_heights(self, len(table), apex, x_offset, inv).tolist()
+            return
         offs, floors, roofs = self.contact_table_axes(len(table), x_offset, inv)
         for k in range(len(table)):
             # 每帧真正变的只有 `apex +` 这一项, 其余全是几何常数(见 `contact_table_axes`)
@@ -1461,16 +1473,16 @@ class _QuadBand:
     ① 同一组 `points`, 逐 `Quad` 与单 `Mesh`(`vertices=[x,y,u,v]×4n`,
        `indices=[b,b+1,b+2, b,b+2,b+3]`)画出来**逐像素 0 差异** —— 用例里**含一个凹四边形**,
        因为凹角处两种三角剖分本来就会给出不同结果, 不验它等于没验;
-    ② **预分配 list 原地改、再重新赋值**照样生效(Kivy 的 list 属性不按同一性短路)。
+    ② **原地改写预分配的顶点缓冲、再重新赋值**照样生效(Kivy 的 list 属性不按同一性短路)。
        这一条是必须的: 否则为了"让属性认得出变化", 每帧都得白复制一份三千多个 float。
 
-    ⚠️ **`flush()` 每帧必须调一次** —— 顶点是在**赋值那一刻**才标脏上传的, 只改 list 不赋值
+    ⚠️ **`flush()` 每帧必须调一次** —— 顶点是在**赋值那一刻**才标脏上传的, 只改顶点缓冲而不赋值
        等于什么都没发生(静默失效: 画面冻住, 一行报错都没有)。
     """
 
     __slots__ = ("mesh", "bind", "_v", "_uv", "_n", "_zx")
 
-    def __init__(self, n, texture=None):
+    def __init__(self, n, texture=None, *, packed=False):
         # uv 与默认纹理**向一个空 `Quad` 要**, 不猜 Kivy 的默认值(猜错就是整条带偏色)
         probe = Quad(points=[0] * 8, texture=texture)
         self._n = n
@@ -1482,6 +1494,12 @@ class _QuadBand:
             b = i * 4
             idx += [b, b + 1, b + 2, b, b + 2, b + 3]
         self._uv_fill()
+        if packed:
+            # Kivy and both surface samplers consume float32 positions.
+            # Keep the native buffer instead of converting a list per draw.
+            from array import array
+            self._v = array("f", self._v)
+            self._zx = array("f", self._zx)
         # ⚠️ `BindTexture` 必须**写进指令流**(与逐 `Quad` 时 Kivy 自动加的那条同义);
         #    只给 `Mesh.texture` 赋值**不等于**绑上了纹理。见 `flow_splash_experiment` 里
         #    同一条教训("建了 BindTexture 不等于绑了这张纹理")。
@@ -1507,40 +1525,29 @@ class _QuadBand:
         """把 uv 写满一次 —— **顶点布局是 `[x, y, u, v]`**, 所以 uv 落在下标 ≡2,3 (mod 4),
         而 x/y 落在 ≡0,1。两者互不重叠 ⇒ 更新位置时**根本不必碰 uv**, 它在
         `__init__` / `set_texture` 之后就是常量。"""
-        v, u, n = self._v, self._uv, self._n
-        v[2::16] = [u[0]] * n
-        v[3::16] = [u[1]] * n
-        v[6::16] = [u[2]] * n
-        v[7::16] = [u[3]] * n
-        v[10::16] = [u[4]] * n
-        v[11::16] = [u[5]] * n
-        v[14::16] = [u[6]] * n
-        v[15::16] = [u[7]] * n
+        v = self._v
+        for o in range(0, len(v), 16):
+            v[o+2], v[o+3], v[o+6], v[o+7], v[o+10], v[o+11], v[o+14], v[o+15] = self._uv
 
     def set(self, i, pts):
-        """只写 8 个位置 —— 两条**步长 4 的切片赋值**(C 级), 不是 16 个下标写。
-
-        `pts` 的顺序与 `Quad.points` 一致(4 组 x,y)。
-        """
+        """按 Quad.points 的顺序写四个角的位置，保留原有纹理坐标。"""
         o = i * 16
         v = self._v
-        v[o:o + 16:4] = (pts[0], pts[2], pts[4], pts[6])
-        v[o + 1:o + 17:4] = (pts[1], pts[3], pts[5], pts[7])
+        v[o], v[o+1], v[o+4], v[o+5], v[o+8], v[o+9], v[o+12], v[o+13] = pts
 
     def set_uv(self, i, pts, uvs):
         """位置 + **逐条 uv**(颈部沙柱要按实际半宽/直径取纹理坐标 ⇒ 每帧都变)。"""
         o = i * 16
-        self._v[o:o + 16] = (pts[0], pts[1], uvs[0], uvs[1],
-                             pts[2], pts[3], uvs[2], uvs[3],
-                             pts[4], pts[5], uvs[4], uvs[5],
-                             pts[6], pts[7], uvs[6], uvs[7])
+        self.set(i, pts)
+        v = self._v
+        v[o+2], v[o+3], v[o+6], v[o+7], v[o+10], v[o+11], v[o+14], v[o+15] = uvs
 
     def zero(self, i):
         """单条退化 —— 等价于 `quad.points = [0] * 8`(uv 留着, 退化三角形出不了像素)。"""
         o = i * 16
         v = self._v
-        v[o:o + 16:4] = _ZERO4
-        v[o + 1:o + 17:4] = _ZERO4
+        v[o] = v[o+1] = v[o+4] = v[o+5] = 0.
+        v[o+8] = v[o+9] = v[o+12] = v[o+13] = 0.
 
     def clear(self):
         """整条退化 —— 两条**整表步长 4** 的切片赋值, 一次 C 级循环, 没有 Python 逐条。"""
@@ -1558,9 +1565,6 @@ class _QuadBand:
 
     def flush(self):
         self.mesh.vertices = self._v
-
-
-_ZERO4 = (0.0, 0.0, 0.0, 0.0)
 
 
 class _QuadView:
@@ -3652,13 +3656,9 @@ class HourglassWidget(Widget):
             apex = self._mound_apex()
             base = self._lower_sand_bot
             cx = self._cx
-            contact = prof.contact
-            xs = [0.0] * n
-            ys = [0.0] * n
-            for i in range(n):
-                dx = -r + 2.0 * r * i / (n - 1)
-                xs[i] = cx + dx
-                ys[i] = base + contact(dx, apex)
+            xs = [cx + (-r + 2.0*r*i/(n-1)) for i in range(n)]
+            heights = prof.grid_heights(n, apex)
+            ys = (base + heights).tolist() if hasattr(heights, 'tolist') else [base + h for h in heights]
             out = (xs, ys, xs[0], (n - 1) / (xs[-1] - xs[0]), n - 1)
         self._mound_curve_cache = (key, out)
         return out
@@ -5075,7 +5075,8 @@ class HourglassWidget(Widget):
             return cached
         if self.pn <= 0:
             return None
-        low = float(min(self.py[:self.pn]))
+        ys = self.py[:self.pn]
+        low = float(ys.min() if hasattr(ys, "min") else min(ys))
         high = 2.0 * self._neck_y - self._taper["y_bot"]
         inv = 32.0 / max(1e-6, high - low)
         if _np is None:
@@ -5127,6 +5128,9 @@ class HourglassWidget(Widget):
         keep = [i for i in range(n) if mask[i]] if scalar or _np is None else mask
         count = len(keep) if isinstance(keep, list) else int(_np.count_nonzero(keep))
         if count != n:
+            if _np is not None and not isinstance(keep, list):
+                # One stable gather index for every splash attribute.
+                keep = _np.flatnonzero(keep)
             for name in _S_FIELDS:
                 arr = getattr(self, name)
                 if _np is None:
@@ -6376,46 +6380,45 @@ class HourglassWidget(Widget):
             return 0.0
         return max(0.0, max(arr) * env)
 
-    def _upper_area(self, level, d, b):
-        """上球旋转体近似容量及高度导数; 与下球使用相同的径向权重口径。
-        """
-        Ri = self._R_inner
+    def _upper_columns(self):
+        # Only layout changes can move these bounds. Keep the original
+        # floating point evaluation order, including the two edge rings.
+        radius = self._R_inner
         n = MOUND_SHAPE_NODES - 1
-        w = 2.0 * Ri / n
-        area = deriv = 0.0
-        rough = self._upper_rough_now()      # ← 循环外取一次(见 `_upper_rough_at` 的 `arr` 说明)
-        # `_upper_rough_at` 的包络 —— `level` 在一次调用内不变 ⇒ 每调用只算一次(同式)
-        if Ri > 0.0:
-            _q = min(1.0, max(0.0, level / (2.0 * Ri)))
-            env = _smoothstep(0.0, 0.015, _q) * (1.0 - _smoothstep(0.97, 1.0, _q))
-        else:
-            env = 0.0
-        # 🔴 **整个循环内联**(2026-10-07 性能)。这是一个**牛顿迭代的内核**:
-        #   `_upper_solve_level` 每帧调它 ~6 次、每次 65 个节点 ⇒ 每帧 ~390 次节点迭代,
-        #   而原来**每个节点要两次函数调用**(`_upper_surface_drop` + `_upper_rough_at`)
-        #   ⇒ ~780 次/帧。设备实测 `_upper_level_for` **一次求解就要 0.39ms**, 全在这。
-        #   内联 + 把只跟几何有关的量(`dx`/`floor`/`roof`, 含一个 `sqrt`)预先算好。
-        cols = self._upper_cols                 # 布局缓存(见 `_rebuild_height_table`)
+        cols = self._upper_cols
         if cols is None or len(cols) != n + 1:
-            cols = self._upper_cols = [None] * (n + 1)
-        for i in range(n + 1):
-            c = cols[i]
-            if c is None:
-                dx = -Ri + w * i
-                fl = Ri - math.sqrt(max(0.0, Ri * Ri - dx * dx))
-                left, right = max(-Ri, dx - 0.5 * w), min(Ri, dx + 0.5 * w)
-                weight = 0.5 * (right * abs(right) - left * abs(left))
-                c = cols[i] = (dx, fl, 2.0 * Ri - fl, weight)
-            dx, floor, roof, weight = c
-            # `_upper_surface_drop` 内联(与那一份定义逐字相同)
-            if d > 0.0 and b > 1e-6:
-                u = 1.0 - (dx / b) ** 2
-                drop = d * u if u > 0.0 else 0.0
-            else:
-                drop = 0.0
-            y = level - drop
-            if rough and i < len(rough):
-                y += rough[i] * env * self._upper_wall_weights[i]
+            w = 2.0 * radius / n
+            cols = []
+            for i in range(n + 1):
+                dx = -radius + w*i
+                floor = radius - math.sqrt(max(0., radius*radius - dx*dx))
+                left = max(-radius, dx - .5*w)
+                right = min(radius, dx + .5*w)
+                weight = .5 * (right*abs(right) - left*abs(left))
+                cols.append((dx, floor, 2.*radius-floor, weight))
+            self._upper_cols = cols
+        return cols
+
+    def _upper_area(self, level, d, b, drops=None):
+        """上球体积及高度导数。一次求解内漏斗形状固定，粗糙度包络随试算高度更新。"""
+        radius = self._R_inner
+        rough = self._upper_rough_now()
+        if radius > 0.:
+            q = min(1., max(0., level / (2.*radius)))
+            env = _smoothstep(0., .015, q) * (1. - _smoothstep(.97, 1., q))
+        else:
+            env = 0.
+        cols = self._upper_columns()
+        if drops is None:
+            drops = ([self._upper_surface_drop(c[0], d, b) for c in cols]
+                     if d > 0. and b > 1.e-6 else [0.] * len(cols))
+        walls = self._upper_wall_weights
+        nr = len(rough) if rough else 0
+        area = deriv = 0.
+        for i, (_, floor, roof, weight) in enumerate(cols):
+            y = level - drops[i]
+            if i < nr:
+                y += rough[i] * env * walls[i]
             if y <= floor:
                 continue
             if y >= roof:
@@ -6435,9 +6438,10 @@ class HourglassWidget(Widget):
         """
         if d <= 0.0:                              # 无漏斗 ⇒ 调用方直接用平顶高度
             return None
+        drops = [self._upper_surface_drop(c[0], d, b) for c in self._upper_columns()]
         a = min(hi, max(lo, 0.5 * (lo + hi)))
         for _ in range(4):
-            area, deriv = self._upper_area(a, d, b)
+            area, deriv = self._upper_area(a, d, b, drops)
             if abs(area - target) <= max(1e-6, target * 1e-6):
                 return a
             if area < target:
@@ -6448,7 +6452,7 @@ class HourglassWidget(Widget):
             a = nxt if (nxt is not None and lo < nxt < hi) else 0.5 * (lo + hi)
         for _ in range(16):
             a = 0.5 * (lo + hi)
-            area, _d = self._upper_area(a, d, b)
+            area, _d = self._upper_area(a, d, b, drops)
             if abs(area - target) <= max(1e-6, target * 1e-6):
                 return a
             if area < target:
@@ -6766,19 +6770,25 @@ class HourglassWidget(Widget):
             _gap = (2.0 * self._neck_y - self._taper["y_bot"]) - (self._lower_sand_bot + apex)
             _mb *= min(1.0, max(0.0, _gap / SAND_BAND_NECK_FADE))
         self._mound_band_color.a = _mb
-        knots = self._mound_knots(apex)
-        cols = []
-        # ★ **每列只解一次 `bounds` / `shape_at`**(2026-10-06 性能, 外部评审 §5.1 的实例)。
-        #   原来一列里 `bounds` 被算 **3 次**(= 3 个 sqrt)、`shape_at` **2 次** ——
-        #   因为 `contact()` 与 `free_surface()` 各自又把它们重算了一遍。
-        #   走 `profile.column()` 一次拿齐, **定义仍然只有 `_MoundProfile` 那一份**
-        #   (没有在调用方抄第二套算式)。
-        column = profile.column
         strength = self._mound_flow_strength() if flow is not None else 0.0
         flow_diameter = self._contact_flow_diameter()
-        for dx in knots:
-            y, free, thick = column(dx, apex)
-            cols.append((cx + dx, bottom + y, free, thick))
+        columns = getattr(profile.heap, "columns", None)
+        if columns is None:
+            cols = []
+            for dx in self._mound_knots(apex):
+                y, free, thick = profile.column(dx, apex)
+                cols.append((cx + dx, bottom + y, free, thick))
+        else:
+            fixed = self._mound_knots_fixed()
+            cols = columns.draw_columns(profile, fixed, apex, cx, bottom)
+            # Intersections move with the apex. Insert right to left so the
+            # positions in the original knot tuple stay valid.
+            for dx in sorted(set(self._mound_wall_cross(apex)), reverse=True):
+                if -self._R_inner < dx < self._R_inner:
+                    idx = _bisect_left(fixed, dx)
+                    if idx == len(fixed) or fixed[idx] != dx:
+                        y, free, thick = profile.column(dx, apex)
+                        cols.insert(idx, (cx + dx, bottom + y, free, thick))
         for i in range(len(carve)):
             if i + 1 >= len(cols):
                 carve.zero(i)
@@ -6911,17 +6921,17 @@ class HourglassWidget(Widget):
                     # 上球: 漏斗 carve(专家 dingbu.md §4) —— 与下球同一套写法, 段数同样按节点数定
                     n_seg_u = max(1, MOUND_SHAPE_NODES)
                     Color(*hex_rgb(GLASS_FILL), 1)
-                    self._upper_carve = _QuadBand(n_seg_u)
+                    self._upper_carve = _QuadBand(n_seg_u, packed=True)
                     self._upper_band_color = Color(*(tuple(self.sand_light) + (0.0,)))
-                    self._upper_band = _QuadBand(n_seg_u)
+                    self._upper_band = _QuadBand(n_seg_u, packed=True)
                 if yc == self._lower_y_c:
                     # 下球: carve 按**真转折点**折线抠掉轮廓以上的沙(见 _draw_mound_shape)。
                     # 段数 = 节点数-1(含 ±R/±b/0), 在几何重建时定下来。
                     n_seg = max(1, len(self._mound_knots()) - 1 + 4)   # +4: 逐帧的壁交点
                     Color(*hex_rgb(GLASS_FILL), 1)
-                    self._mound_carve = _QuadBand(n_seg)
+                    self._mound_carve = _QuadBand(n_seg, packed=True)
                     self._mound_band_color = Color(*(tuple(self.sand_light) + (0.0,)))
-                    self._mound_band = _QuadBand(n_seg)
+                    self._mound_band = _QuadBand(n_seg, packed=True)
                     if self._mound_surface_flow is not None:
                         self.canvas.add(self._mound_surface_flow)
                 StencilUnUse()
@@ -7568,6 +7578,7 @@ class HourglassWidget(Widget):
         # Preserve the physical grains and hide only their buried drawing area.
         from short_grain_stream import visible_splash_sizes, splash_colours
         hws,hhs=self.srw,self.srh
+        surface = None
         if self._sn and self._mound_carve is not None:
             # Undo the integer round() area jump at R_inner > 210 px so 1080p PC
             # circular splashes stay crisp and fine, while preserving <=209 px tests.
@@ -7577,9 +7588,10 @@ class HourglassWidget(Widget):
                 draw_scale = max(0.58, min(1.0, 1.04 * raw_px / snapped))
             else:
                 draw_scale = 1.0
-            hws,hhs=visible_splash_sizes(self._sn,self.sx,self.sy,self.srw,self.srh,
-                                         self._mound_carve._v,self._lower_sand_bot,
-                                         draw_scale=draw_scale)
+            hws, hhs, surface = visible_splash_sizes(
+                self._sn, self.sx, self.sy, self.srw, self.srh,
+                self._mound_carve._v, self._lower_sand_bot,
+                draw_scale=draw_scale, return_surface=True)
         contact = None
         if self._sn and self._mound_carve is not None and getattr(self, '_taper', None):
             outlet = 2*self._neck_y-self._taper['y_bot']
@@ -7587,7 +7599,7 @@ class HourglassWidget(Widget):
         colours=splash_colours(self._sn,self.sx,self.sy,self.svy,self.srest,self.sstill,
             self.sgd,self.shh,self._mound_carve._v if self._mound_carve is not None else [],
             self._lower_sand_bot,self.sand_base,self.sand_light,SAND_MATERIAL_GRAIN,
-            contact=contact,svxs=getattr(self,'svx',None))
+            contact=contact,svxs=getattr(self,'svx',None),surface=surface)
         self._splash_color.rgba=(1.0,1.0,1.0,1.0)
         _batch = getattr(self, "_splash_batch", None)
         if _batch is None:

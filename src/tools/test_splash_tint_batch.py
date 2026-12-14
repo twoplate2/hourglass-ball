@@ -89,6 +89,42 @@ def widget_class():
 
 
 class SplashTintBatchTests(unittest.TestCase):
+    def test_only_newly_hidden_slots_are_uploaded_again(self):
+        ns=load_renderer()
+        batch=ns['ColoredSplashBatch'](Group())
+        for n,expected in [(25,64),(32,32),(5,32),(3,5),(3,3),(4,4),(65,128),(1,65),(0,0),(2,64)]:
+            update(batch,n,np.full((n,4),128,dtype=np.uint8))
+            mesh,_,_,tex,data,used=batch.parts[0]
+            if n:
+                self.assertEqual(len(tex.uploads[-1][0]),expected*16)
+                self.assertEqual(bytes(data[n*16:used*16]),ns['PAD']*(used-n))
+                tex.observers[0](tex)
+                self.assertEqual(tex.raw,bytes(data))
+            else:
+                self.assertEqual(len(mesh.indices),0)
+
+    def test_growing_splashes_reuse_indices_and_pad_the_reserve(self):
+        ns = load_renderer()
+        batch = ns['ColoredSplashBatch'](Group())
+        for n in (1, 2, 17, 5, 64, 65, 513, 2, 0, 513):
+            update(batch,n,np.full((n,4),123,dtype=np.uint8))
+            for i,part in enumerate(batch.parts):
+                mesh, _, _, texture, data, used = part
+                live=max(0,min(512,n-i*512))
+                self.assertEqual(len(mesh.indices),used*6)
+                if not live:
+                    self.assertEqual(used,0)
+                    continue
+                self.assertGreaterEqual(used,live)
+                self.assertEqual(data[live*16:used*16],ns['PAD']*(used-live))
+                pos=np.arange(i*512,i*512+live,dtype=float)
+                expected=np.column_stack((pos-1.,pos+9.5,pos+1.,pos+10.5))
+                self.assertEqual(data[:live*16],expected.astype('<f4').tobytes())
+            if n==1:
+                initial = batch.parts[0][0].indices
+            if n in (2,17,5,64) and len(batch.parts)==1:
+                self.assertIs(batch.parts[0][0].indices,initial)
+
     def test_colour_bytes_match_all_slots_across_the_chunk_boundary(self):
         ns=load_renderer();batch=ns['ColoredSplashBatch'](Group())
         rgba=(np.arange(513*4)%256).astype(np.uint8).reshape(-1,4);before=rgba.copy()

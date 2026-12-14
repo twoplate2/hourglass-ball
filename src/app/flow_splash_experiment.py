@@ -238,14 +238,14 @@ class SplashBatch:
                 part[5] = 0
 
 
-    def update_arrays(self, count, xs, ys, hws, hhs):
+    def update_arrays(self, count, xs, ys, hws, hhs, *, previous_count=None):
         """与 `update` **同语义**, 但数据源是**并行数组** —— 每颗省掉 3 次 dict 查找。
 
         `xs/ys/hws/hhs` 同长(numpy 数组或 list 都行); 只有前 `count` 个有效。
         分块、"索引只增不减"、`PAD` 中性化、局部上传, 全部与 `update` 一致 ——
         见那两处的注释(每一条都是踩过的)。
 
-        ⚠️ 浮点转换用 `astype("<f4")`, 与 `struct.pack("<f")` **逐位相同**
+        ⚠️ 浮点转换用 `<f4` 目标数组, 与 `struct.pack("<f")` **逐位相同**
         (项目里 `tools/test_pack_equiv.py` 对 30 万样本证过, 含 0/-0/inf/denormal)。
         """
         total = count
@@ -260,7 +260,9 @@ class SplashBatch:
             part = self._ensure_part(chunk)
             mesh, _vertices, indices, texture, data, previous = part
             if use_np:
-                blk = _np.empty((n, 4), dtype="<f4")
+                # Same float32 payload as before, written directly to the
+                # persistent texture buffer. No temporary array or bytes copy.
+                blk = _np.frombuffer(data, dtype="<f4", count=4*n).reshape(n,4)
                 x = xs[start:start + n]
                 y = ys[start:start + n]
                 hw = hws[start:start + n]
@@ -269,7 +271,7 @@ class SplashBatch:
                 blk[:, 1] = y - hh
                 blk[:, 2] = x + hw
                 blk[:, 3] = y + hh
-                data[:n * 16] = blk.tobytes()
+                del blk
             else:
                 off = 0
                 for k in range(start, start + n):
@@ -279,12 +281,21 @@ class SplashBatch:
                     off += 16
             _upload = n
             if n > previous:
-                mesh.indices = indices[:n * len(_INDICES)]
-                part[5] = n
+                # Grow the coloured splash mesh in blocks. Reserve slots are
+                # always offscreen, including the first frame after a reset.
+                capacity = n if previous_count is None else min(CHUNK, -(-n // 64) * 64)
+                if capacity > n:
+                    data[n*16:capacity*16] = PAD * (capacity-n)
+                mesh.indices = indices[:capacity * len(_INDICES)]
+                part[5] = _upload = capacity
             elif n < previous:
-                # 缩的时候**必须传到 previous** —— 索引只增不减, 那些槽位仍在被画
-                data[n * 16:previous * 16] = PAD * (previous - n)
-                _upload = previous
+                # The reserve already contains PAD on both CPU and GPU.
+                # Clear slots vacated this frame once, including after a
+                # partial shrink. A fully empty chunk drops its indices below.
+                old_live = previous if previous_count is None else min(previous, previous_count-start)
+                if old_live > n:
+                    data[n*16:old_live*16] = PAD * (old_live-n)
+                    _upload = old_live
             if _upload:
                 flow_batch_experiment.blit_texture(
                     texture, data, _upload * TEXELS_PER_SPLASH)
@@ -362,11 +373,12 @@ class SplashBatch:
 class ColoredSplashBatch(SplashBatch):
     """Static bounds meshes plus one RGBA8 texel per existing splash."""
 
-    __slots__ = ("tint_parts",)
+    __slots__ = ("tint_parts", "_last_count")
 
     def __init__(self, group):
         super().__init__(group)
         self.tint_parts = []
+        self._last_count = 0
 
     def _ensure_part(self, chunk):
         part = super()._ensure_part(chunk)
@@ -396,7 +408,8 @@ class ColoredSplashBatch(SplashBatch):
 
     def update_tinted_arrays(self, count, xs, ys, hws, hhs, colours):
         rgba = _tint_bytes(colours, count)
-        super().update_arrays(count, xs, ys, hws, hhs)
+        super().update_arrays(count, xs, ys, hws, hhs, previous_count=self._last_count)
+        self._last_count = count
         for chunk in range(-(-count // CHUNK) if count else 0):
             start = chunk * CHUNK
             n = min(CHUNK, count - start)

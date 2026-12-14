@@ -55,6 +55,27 @@ def render(batch,xs,ys,hws,hhs,curve):
 
 
 class SplashOcclusionTests(unittest.TestCase):
+    def test_reuse_centre_samples_without_changing_corner_occlusion_or_tint(self):
+        from short_grain_stream import visible_splash_sizes, splash_colours, mound_surface_at
+        curve = carve(-20, 102, 20, 98)
+        rng = np.random.default_rng(419)
+        n = 1500
+        x, y = rng.uniform(-22., 22., n), rng.uniform(90., 111., n)
+        hw, hh = rng.uniform(.5, 2., (2,n))
+        sizes = (n,x,y,hw,hh,curve,1.)
+        a,b = visible_splash_sizes(*sizes,draw_scale=.91)
+        u,v,centres = visible_splash_sizes(*sizes,draw_scale=.91,return_surface=True)
+        np.testing.assert_array_equal(a,u)
+        np.testing.assert_array_equal(b,v)
+        np.testing.assert_array_equal(centres,mound_surface_at(x,curve,1.))
+        args = (n,x,y,rng.normal(size=n),rng.integers(0,2,n),np.zeros(n),
+                rng.random(n),hh,curve,1.,(.81,.61,.32),(.95,.8,.5),.35)
+        opts = dict(svxs=rng.uniform(-50.,50.,n),contact=(0.,18.,22.))
+        expected = splash_colours(*args,**opts)
+        with patch('short_grain_stream.mound_surface_at', side_effect=AssertionError):
+            result = splash_colours(*args, surface=centres, **opts)
+        np.testing.assert_array_equal(result,expected)
+
     def test_buried_grains_have_no_visible_quad_in_either_path(self):
         for batch in (False,True):
             n,x,y,hw,hh=render(batch,[5,10,15],[1,10,15],[1]*3,[1]*3,carve(0,10,20,10))

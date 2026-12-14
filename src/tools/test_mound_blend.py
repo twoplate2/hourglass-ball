@@ -33,6 +33,71 @@ def model():
 
 
 class MoundBlendTests(unittest.TestCase):
+    def test_packed_mesh_survives_texture_change_clear_and_reuse(self):
+        tree = ast.parse((ROOT/'main.py').read_text(encoding='utf8'))
+        nodes = [n for n in tree.body if getattr(n, 'name', '') == '_QuadBand']
+        def quad(points, texture):
+            return SimpleNamespace(texture=texture,tex_coords=texture)
+        env = dict(Quad=quad,BindTexture=SimpleNamespace,Mesh=SimpleNamespace)
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),'surface','exec'),env)
+        initial = (0.,0.,1.,0.,1.,1.,0.,1.)
+        a,b = [env['_QuadBand'](3,initial,packed=packed) for packed in (False,True)]
+        self.assertEqual(b._v.itemsize,4)
+        memory = b._v
+        for op,args in [('set',(2,[i/3 for i in range(8)])),
+                        ('set_texture',(initial[::-1],)),
+                        ('set_uv',(1,range(8),initial)),
+                        ('zero',(2,)), ('clear',()), ('set',(0,range(8)))]:
+            for item in (a,b):
+                getattr(item,op)(*args)
+                item.flush()
+            self.assertIs(b.mesh.vertices,memory)
+            self.assertEqual(np.asarray(a._v,np.float32).tobytes(),b._v.tobytes())
+
+    def test_draw_nodes_reuse_only_static_geometry(self):
+        from test_lower_shoulder import Shoulder, glass
+        for duration in (1, 5):
+            ns, w = model()
+            w._lower_shoulder = Shoulder.for_neck(glass(464,860,duration))
+            w.duration = duration
+            knots = tuple(sorted({180.*math.sin(i*math.pi/64) for i in range(-32,33)}
+                                  | {180.*i/32 for i in range(-32,33)}))
+            for landed in (.003, .55, .95, .999, 1.):
+                w._sand_landed = landed
+                ns['_sync_mound_frame'](w)
+                profile = w._mound_profile
+                apex = profile.apex_for_fraction(landed)
+                for fixed in (knots, knots[::2]):
+                    for cx,bottom in ((215.5,8.125),(283.375,61.)):
+                        actual = w._mound_blend_columns.draw_columns(
+                            profile, fixed, apex, cx, bottom)
+                        expected = []
+                        for x in fixed:
+                            y, free, thickness = profile.column(x, apex)
+                            expected.append((cx+x, bottom+y, free, thickness))
+                        self.assertEqual(actual, expected)
+
+    def test_fixed_contact_grids_are_exact_for_each_new_surface(self):
+        from test_lower_shoulder import Shoulder, glass
+        for duration in (1, 5, 50):
+            ns,w = model()
+            w._lower_shoulder = Shoulder.for_neck(glass(464,860,duration))
+            w.duration = duration
+            for f in (.015,.36,.81,.95,.999,1.):
+                w._sand_landed = f
+                ns['_sync_mound_frame'](w)
+                profile = w._mound_profile
+                r=profile.radius
+                apex=profile.apex_for_fraction(f)
+                for n in (129,257):
+                    dxs=[-r+2.*r*i/(n-1) for i in range(n)]
+                    vals=profile.grid_heights(n,apex)
+                    np.testing.assert_array_equal(vals,[profile.contact(x,apex) for x in dxs])
+                    for dx,inv in ((-r,(n-1)/(2*r)),(-r+2.,.773)):
+                        table=[0.]*n
+                        profile.fill_contact_table(table,dx,inv,apex)
+                        self.assertEqual(table,[profile.contact(dx+i/inv,apex) for i in range(n)])
+
     def test_sustained_feed_preserves_landing_height_and_both_slopes(self):
         ns, w = model()
         w._sand_landed = .855

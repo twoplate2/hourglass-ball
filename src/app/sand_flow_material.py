@@ -558,6 +558,12 @@ void main(void) {
         float top = sand_tail.x + sand_tail.y * clamp(.90*(radial*radial-1.0/3.0)
                                                      +.65*(left-right),-1.0,1.0);
         coverage = 1.0 - smoothstep(top - 0.5, top + 0.5, sand_position.y);
+        // B13 has no carrier throat. Break up the last sub-grain layer in
+        // material space instead of leaving a solid row across the glass.
+        if (sand_channel.x > 0.0 && sand_neck_fill < 1.0) {
+            float last = clamp(0.33 + 0.52 * radial * radial + 0.62 * detail, 0.17, 0.90);
+            coverage *= smoothstep(last - 0.09, last + 0.09, sand_neck_fill);
+        }
     }
     float tail_coverage = coverage;
     if (sand_free.x > 0.0 && sand_position.y < sand_free.x) {
@@ -1118,24 +1124,29 @@ class MoundSurfaceFlowContext(SandFlowContext):
                 self._node_count = 0
             return
         self._mesh.texture = material.texture
-        cx = self["sand_geometry"][0]
+        cx, radius, base, _ = self["sand_geometry"]
         reach = 2.0 * diameter
         vertices = self._vertices
         count = 0
         visible = False
-        for i, (x, y, free, thick) in enumerate(cols):
-            if abs(x - cx) > reach:
-                # Keep one zero-displacement neighbour at each edge of the patch.
-                adjacent = ((i > 0 and abs(cols[i - 1][0] - cx) <= reach)
-                            or (i + 1 < len(cols) and abs(cols[i + 1][0] - cx) <= reach))
-                if not adjacent:
-                    continue
+        first, last = 0, len(cols)-1
+        while first < last and cx-cols[first][0] > reach:
+            first += 1
+        while last > first and cols[last][0]-cx > reach:
+            last -= 1
+        if abs(cols[first][0]-cx) <= reach:
+            # Preserve the zero-displacement neighbour on both sides.
+            first = max(0, first-1)
+            last = min(len(cols)-1, last+1)
+        else:
+            last = first-1
+        for i in range(first, last+1):
+            x, y, free, thick = cols[i]
             before = cols[max(0, i - 1)]
             after = cols[min(len(cols) - 1, i + 1)]
             slope = (after[1] - before[1]) / max(1e-6, after[0] - before[0])
-            radius = self['sand_geometry'][1]
             sphere_roof = radius + math.sqrt(max(0.0, radius*radius - (x-cx)**2))
-            roof = self['sand_geometry'][2] + sphere_roof
+            roof = base + sphere_roof
             depth, dx, dy = receiving_surface_profile(
                 x - cx, diameter, thick, slope, max(0.0,roof-y))
             coverage = 1.0 if depth > 0.0 else 0.0

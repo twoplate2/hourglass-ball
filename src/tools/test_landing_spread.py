@@ -29,6 +29,32 @@ def advance(w,table,scalar=False):
 
 
 class LandingSpreadTests(unittest.TestCase):
+    def test_rolling_and_stopped_grains_do_not_enter_the_jet_pass(self):
+        import splash_motion as motion
+        from unittest.mock import patch
+        w,table = particle()
+        for k,v in vars(w).copy().items():
+            if isinstance(v,np.ndarray):
+                setattr(w,k,np.repeat(v, 6))
+        w._sn = 6
+        w.shas[0] = 1.
+        w.srest[4:] = 0.
+        w.sy[4:] = 125.
+        w.svy[4:] = 10.
+        w.saway[4:] = 1.
+        w.sx[4:] = [0., 9.]
+        jet=(100.,140.,.5,np.full(20,-2.),np.full(20,2.))
+        seen = []
+        original = motion._jet
+        def trace(jet,x,*args,**kwargs):
+            seen.append(len(x))
+            return original(jet,x,*args,**kwargs)
+        with patch.object(motion, '_jet', trace):
+            keep = step(w,table,100.,1.,0.,100.,450.,1.,1.,jet)
+        np.testing.assert_array_equal(keep,[True]*4+[False,True])
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), 2)
+
     def test_contacted_grain_follows_downhill_surface_and_counts_contact_time(self):
         for scalar in (False,True):
             w,table=particle(scalar=scalar)

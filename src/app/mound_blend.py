@@ -65,7 +65,62 @@ class VolumeColumns:
         self.bottom=bottom;self.top=top;self.weights=weights
         if np is not None:
             self.bottom=np.asarray(bottom);self.top=np.asarray(top);self.weights=np.asarray(weights)
+        self._contact_axes = {}
+        self._draw_axes = None
 
+    @staticmethod
+    def _sample_axes(profile, dx):
+        r = profile.radius
+        end = len(profile.shape) - 1
+        floor, roof = zip(*(profile.bounds(x) for x in dx))
+        z = np.array([(x+r)/(2.*r)*end for x in dx])
+        left = np.clip(z.astype(np.intp), 0, end)
+        right = np.minimum(left + 1, end)
+        t = np.where((z > 0.) & (z < end), z-left, 0.)
+        return left, right, t, np.asarray(floor), np.asarray(roof)
+
+    @staticmethod
+    def _sample_surface(shape, apex, axes):
+        left, right, t, floor, roof = axes
+        shape = np.asarray(shape)
+        lo = shape[left]
+        raw = apex + (lo + (shape[right]-lo)*t)
+        return raw, np.minimum(roof, np.maximum(floor, raw))
+
+    def draw_columns(self, profile, fixed, apex, cx, bottom):
+        """Only fixed knots share interpolation weights. Re-evaluate every height."""
+        cache = self._draw_axes
+        if cache is None or cache[0] is not fixed or cache[1] != cx:
+            axes = self._sample_axes(profile, fixed)
+            cache = self._draw_axes = (fixed, cx, [cx+x for x in fixed], axes)
+        axes = cache[3]
+        floor, roof = axes[-2:]
+        raw, y = self._sample_surface(profile.shape, apex, axes)
+        free = (raw > floor) & (raw < roof)
+        return list(zip(cache[2], (bottom+y).tolist(), free.tolist(), (y-floor).tolist()))
+
+
+    def sample_heights(self, profile, n, apex, start=None, inv=None):
+        """Reuse interpolation indices and glass limits across blended surfaces.
+
+        The particle curve and splash table use different floating point
+        expressions for x. Keep both to reproduce the scalar contact exactly.
+        """
+        key = (n, start, inv)
+        axes = self._contact_axes.get(key)
+        if axes is None:
+            r = profile.radius
+            if start is None:
+                dx = [-r + 2.*r*i/(n-1) for i in range(n)]
+            else:
+                dx = [start+i/inv for i in range(n)]
+            axes = self._sample_axes(profile, dx)
+            # A resizing widget constructs fresh columns. Bound diagnostic
+            # grids too, so arbitrary sample requests cannot grow the cache.
+            if len(self._contact_axes) >= 4:
+                self._contact_axes.clear()
+            self._contact_axes[key] = axes
+        return self._sample_surface(profile.shape, apex, axes)[1]
 
 
 class BlendedArea:
@@ -76,6 +131,7 @@ class BlendedArea:
         for i,value in enumerate(shape):
             offsets.append(value)
             if i+1<len(shape):offsets.append((value+shape[i+1])*.5)
+        self.columns = columns if np is not None else None
         self.weights=columns.weights
         if np is not None:
             offsets=np.asarray(offsets)

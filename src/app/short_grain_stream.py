@@ -340,9 +340,9 @@ def _scalar_mound_surface(carve_vertices, floor):
     return surface
 
 
-def visible_splash_sizes(count,xs,ys,hws,hhs,carve_vertices,floor,*,draw_scale=1.0):
+def visible_splash_sizes(count,xs,ys,hws,hhs,carve_vertices,floor,*,draw_scale=1.0,return_surface=False):
     """Hide fully buried decals using the drawn surface; keep physical arrays intact."""
-    if not count:return hws,hhs
+    if not count:return (hws,hhs,None) if return_surface else (hws,hhs)
     try:
         import numpy as np
     except ImportError:
@@ -351,19 +351,22 @@ def visible_splash_sizes(count,xs,ys,hws,hhs,carve_vertices,floor,*,draw_scale=1
         surface = _scalar_mound_surface(carve_vertices, floor)
         visible=[ys[i]+hhs[i]>=min(surface(xs[i]-hws[i]),surface(xs[i]),surface(xs[i]+hws[i]))
                  for i in range(count)]
-        return ([hws[i] if visible[i] else 0.0 for i in range(count)],
-                [hhs[i] if visible[i] else 0.0 for i in range(count)])
+        sizes = ([hws[i] if visible[i] else 0.0 for i in range(count)],
+                 [hhs[i] if visible[i] else 0.0 for i in range(count)])
+        return (*sizes, None) if return_surface else sizes
     x,y,hw,hh=[np.asarray(a[:count]) for a in (xs,ys,hws,hhs)]
     hw = hw * draw_scale
     hh = hh * draw_scale
     samples=np.column_stack((x-hw,x,x+hw))
-    surface=mound_surface_at(samples,carve_vertices,floor).min(axis=1)
-    visible=y+hh>=surface
-    return np.where(visible,hw,0.0),np.where(visible,hh,0.0)
+    heights = mound_surface_at(samples, carve_vertices, floor)
+    edge = np.minimum(np.minimum(heights[:,0], heights[:,1]), heights[:,2])
+    visible = y+hh >= edge
+    sizes = np.where(visible,hw,0.0), np.where(visible,hh,0.0)
+    return (*sizes, heights[:,1]) if return_surface else sizes
 
 
 def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
-                   carve_vertices,floor,base,light,grain,*,contact=None,svxs=None):
+                   carve_vertices,floor,base,light,grain,*,contact=None,svxs=None,surface=None):
     """Keep bright airborne grains; merge supported grains into the pile palette.
 
     Gravity variation is immutable for a grain, including after array compaction.
@@ -409,8 +412,8 @@ def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
     if not count:return np.empty((0,4),dtype=np.uint8)
     x,y,vy,rest,still,seed,hh=[np.asarray(a[:count]) for a in
         (xs,ys,vys,rests,stills,seeds,half_heights)]
-    surface=(mound_surface_at(x,carve_vertices,floor) if carve_vertices else
-             np.full(count,floor))
+    if surface is None:
+        surface = mound_surface_at(x,carve_vertices,floor) if carve_vertices else np.full(count,floor)
     t=np.clip(np.maximum(0.0,y-surface)/(2.0*np.maximum(1.0,hh)),0.0,1.0)
     blend=np.where((rest>0.0)|(still>0.0),1.0,np.where(vy<=0.0,1.0-t*t*(3.0-2.0*t),0.0))
     if contact_strength:
@@ -422,8 +425,8 @@ def splash_colours(count,xs,ys,vys,rests,stills,seeds,half_heights,
     ground=np.clip(np.asarray(base)[None,:]+detail[:,None],0.0,1.0)
     if svxs is not None:
         vx=np.abs(np.asarray(svxs[:count],dtype=np.float64))
-        rolling=(rest>0.0)&(still<=0.0)&(vx>5.0)
-        if np.any(rolling):
+        rolling = np.flatnonzero((rest>0.0) & (still<=0.0) & (vx>5.0))
+        if len(rolling):
             roll_e=np.clip((vx[rolling]-5.0)/34.0,0.0,1.0)
             glint=seed_u[rolling]-.40
             bright=glint>=0.0
