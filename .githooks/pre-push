@@ -4,6 +4,8 @@ cd "$(git rev-parse --show-toplevel)"
 # 外观审核及原始证据保留在本地；公开推送只检查APK应用、构建和单测。
 tests="src/tools/test_release_version.py
 src/tools/test_neck_geometry.py
+src/tools/test_lower_shoulder.py
+src/tools/test_near_full.py
 src/tools/test_stream_aperture.py
 src/tools/test_receiving_surface.py
 src/tools/test_stream_sampling.py

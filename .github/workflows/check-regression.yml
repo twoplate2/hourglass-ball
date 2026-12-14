@@ -54,6 +54,8 @@ jobs:
         run: |
           python -B src/tools/test_release_version.py
           python -B src/tools/test_neck_geometry.py
+          python -B src/tools/test_lower_shoulder.py
+          python -B src/tools/test_near_full.py
           python -B src/tools/test_stream_aperture.py
           python -B src/tools/test_receiving_surface.py
           python -B src/tools/test_stream_sampling.py

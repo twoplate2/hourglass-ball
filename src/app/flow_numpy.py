@@ -200,7 +200,9 @@ def step(px, py, pvy, pxo, pwp, pwa, psz, pdt, n, c):
     # 命中粒子的沙堆中心 EMA —— 顺序必须按下标升序, 与原标量循环一致
     peak_offset = c["peak_offset"]
     if mound_top > c["lower_bot"] + 1:
-        for xv in x[hit]:
+        # 原标量路径中的静默质量样本不触发落点偏移。
+        active = hit if "quiet" not in c else hit & (c["quiet"] == 0.)
+        for xv in x[active]:
             peak_offset = peak_offset * 0.97 + (xv - cx) * 0.03
     # hit_dt 必须原样带出去: 调用方要用 `step_dt - hit_dt` 作为 splash 的 _step_dt,
     # 从 post-hit 的 vy 反推会差 ULP。

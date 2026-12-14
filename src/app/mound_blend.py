@@ -4,6 +4,7 @@ Static column geometry is shared across phases. Only 65 offsets are blended;
 the two precomputed inverses seed a small exact volume correction. No full
 capacity table is sorted or rebuilt in the animation loop.
 """
+from bisect import bisect_right
 import math
 
 try:
@@ -13,7 +14,8 @@ except ImportError:
 
 
 class VolumeColumns:
-    def __init__(self,radius,xs):
+    def __init__(self,radius,xs,shoulder=None):
+        self.shoulder = shoulder
         bottom=[];top=[];weights=[]
         for i,x in enumerate(xs):
             left=(xs[i-1]+x)*.5 if i else -radius
@@ -21,12 +23,45 @@ class VolumeColumns:
             half=math.sqrt(max(0.,radius*radius-x*x))
             bottom.append(radius-half);top.append(radius+half)
             weights.append((right*abs(right)-left*abs(left))*.5)
-        # Follow the inner arc at the crown. Farther out, ease its slope
-        # towards the wall so the exposed sand never ends in a flat shelf.
-        crown = .50 * radius
-        shoulder = .12 * radius
-        self.round_cap = tuple(-min(y, crown) + shoulder * math.expm1(-max(0., y-crown)/shoulder)
-                               for y in bottom[::2])
+        # Follow the slope away from the impact patch. Integrating a smooth
+        # change in gradient avoids a corner between the crest and the flank.
+        # Prepare the unit profile once; no exponentials per particle.
+        width = .047 * radius
+        reach = .144 * radius
+        offset = math.log1p(math.exp(-reach / width))
+        self.bank = tuple(-width * (math.log1p(math.exp((abs(x)-reach) / width)) - offset)
+                          for x in xs[::2])
+        self.lip = None
+        # Under the very last grains only the inner patch remains exposed.
+        # Continue the glass tangentially there, without moving the wall.
+        limit = .40 * radius
+        chord = math.sqrt(radius**2 - limit**2)
+        self.inner = tuple(-.989 * max(0., (y if abs(x)<=limit else
+                           radius - chord + (abs(x)-limit)*limit/chord) - radius*.0003)
+                           for x,y in zip(xs[::2],bottom[::2]))
+        if shoulder:
+            self.extra = [shoulder.at(x) for x in xs]
+            self.extra_capacity = math.fsum(w * y for w,y in zip(weights,self.extra))
+            # Spread the influence of the neck flare over the contact patch.
+            # The hard wall and volume still use the exact, unsmoothed ordinates.
+            taps = range(-3, 4)
+            weights_blur = [1. + math.cos(math.pi*j/4.) for j in taps]
+            values = [0.]*3 + self.extra[::2] + [0.]*3
+            self.lip = tuple(math.fsum(a*b for a,b in zip(weights_blur, values[i:i+7])) / 8.
+                             for i in range(len(xs[::2])))
+            # The flare rises no faster than .72 times the local sag.
+            # A shallow inner arc remains tangent at the centre.
+            self.inner = tuple(min(shoulder.height + .25*a, h + a + .0015*radius)
+                               for a,h in zip(self.inner,self.extra[::2]))
+            # A linear chord can miss the high point of the curved flare
+            # between control nodes. Account for that deficit at both ends
+            # before integrating. Physical contact still clips to exact glass.
+            residual = [max(0., self.extra[2*i+1] - bottom[2*i+1] - .5*(a+b))
+                        for i,(a,b) in enumerate(zip(self.inner,self.inner[1:]))]
+            self.inner = tuple(h + max(l,r) for h,l,r in
+                               zip(self.inner, [0.]+residual, residual+[0.]))
+            if np is not None:
+                self.extra = np.asarray(self.extra)
         self.bottom=bottom;self.top=top;self.weights=weights
         if np is not None:
             self.bottom=np.asarray(bottom);self.top=np.asarray(top);self.weights=np.asarray(weights)
@@ -34,7 +69,7 @@ class VolumeColumns:
 
 
 class BlendedArea:
-    def __init__(self,low,high,weight,shape,columns):
+    def __init__(self,low,high,weight,shape,columns,lift=None):
         self.low,self.high,self.weight=low.heap,high.heap,weight
         self.capacity=low.heap.capacity
         offsets=[]
@@ -49,6 +84,14 @@ class BlendedArea:
             self.starts=[a-b for a,b in zip(columns.bottom,offsets)]
             self.ends=[a-b for a,b in zip(columns.top,offsets)]
         self.minimum=float(min(self.starts));self.maximum=float(max(self.ends))
+        self.lift=lift
+        if lift:
+            self.capacity += lift[0] * columns.extra_capacity
+            if np is not None:
+                self.ends += lift[0] * columns.extra
+            else:
+                self.ends = [a+lift[0]*b for a,b in zip(self.ends,columns.extra)]
+            self.maximum=float(max(self.ends))
         self.iterations=0
 
     def _value_slope(self,height):
@@ -85,8 +128,8 @@ class BlendedArea:
         raise ArithmeticError('Continuous mound volume inverse did not converge')
 
 
-def blend_profile(low,high,weight,columns,inclination=1.,closing=0.):
-    if inclination == 1. and not closing:
+def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.):
+    if inclination == 1. and not closing and not columns.shoulder:
         if weight<=0.:return low
         if weight>=1.:return high
     # The original profile methods continue to own every contact/render path.
@@ -95,15 +138,105 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.):
     result.shape=tuple(a+(b-a)*weight for a,b in zip(low.shape,high.shape))
     if inclination != 1.:
         result.shape = tuple(value * inclination for value in result.shape)
+    # The usable flare is part of the glass. Its capacity does not depend
+    # on how much has landed or the shape of this frame's free surface.
+    lift = (1., columns.shoulder.at) if columns.shoulder else None
     if closing:
-        # Only the exposed top becomes round. The outer shoulders still meet
-        # the glass, and the same inverse solves both the contact and draw height.
-        cap = columns.round_cap
-        result.shape = (cap if closing == 1. else
-                        tuple(a + closing*(b-a) for a,b in zip(result.shape,cap)))
+        # A dimensionless equilibrium slope. As the available air runs out
+        # the contact patch spreads, leaving progressively shorter flanks.
+        # This is a shape law, not a mass source or a time-dependent scale.
+        room = max(0., 1.-landed)
+        last = .009 if columns.lip is not None else .004
+        slope = min(.60, .90 * max(room, last) ** (1./6.))
+        bank = columns.bank
+        if columns.lip is not None:
+            target = (slope*d+h for d,h in zip(bank, columns.lip))
+        else:
+            target = (slope*d for d in bank)
+        if room < last:
+            target = tuple(b + (a-b)*(room/last) for a,b in zip(target,columns.inner))
+        if closing == 1.:
+            result.shape = tuple(target)
+        else:
+            result.shape = tuple(a + closing*(b-a) for a,b in zip(result.shape, target))
     result.xs=low.xs;result.flat=low.flat
     result.slope_l=abs(result.shape[0])/result.radius
     result.slope_r=abs(result.shape[-1])/result.radius
-    result.heap=BlendedArea(low,high,weight,result.shape,columns)
+    result.heap=BlendedArea(low,high,weight,result.shape,columns,lift)
     result._ctab_axes=None;result._geom_cache={}
     return result
+
+
+class Shoulder:
+    """Capacity inside the existing lower flare above the round bulb.
+
+    The gap is measured down from the waist. Leave the stream room to detach:
+    the refilling surface never takes more than a fifth of the centre gap.
+    At the sides the mirrored inner taper is the hard limit.
+    """
+    # Match the relative headspace of the reference five-second glass.
+    FREE_VOLUME = 0.0043
+
+    @classmethod
+    def for_neck(cls, neck):
+        excess = neck.charged_volume_ratio - 1.0 - cls.FREE_VOLUME
+        if excess <= 0.0 or neck.gap <= 0.0 or not 0. < neck.radii[-1] < neck.radius:
+            return None
+        return cls(neck, excess)
+
+    def __init__(self, neck, excess):
+        radius = neck.radius
+        self.width = neck.radii[-1]
+        self.xs = sorted(set(neck.radii).union(self.width*i/128 for i in range(129)))
+        max_step = self.width / 128
+        curvature = radius**2 / (radius**2 - self.width**2)**1.5
+        margin = max_step**2 * curvature / 8
+        # Same frustum breakpoints as the primed upper reservoir.
+        sags, limits = [], []
+        for x in self.xs:
+            j = bisect_right(neck.radii, x)
+            wall = 0.
+            if j >= len(neck.radii):
+                wall = neck.heights[-1] - neck.outlet
+            elif j:
+                a, b = neck.radii[j-1:j+1]
+                f = (x-a)/(b-a)
+                wall = neck.heights[j-1] + f*(neck.heights[j]-neck.heights[j-1]) - neck.outlet
+            sag = neck.sag(x)
+            sags.append(sag)
+            limits.append(.97 * max(0., neck.gap + sag - wall - margin))
+        limits[-1] = 0.
+
+        def shape(height):
+            # A smooth minimum keeps the free surface sloping at the junction.
+            lift = []
+            for sag, limit in zip(sags, limits):
+                desired = height + .72 * sag
+                lift.append(limit * desired / (limit**8 + desired**8)**.125)
+            return lift
+
+        def volume(lift):
+            return sum((b-a)*(a*h0+b*h1) for a,b,h0,h1 in
+                       zip(self.xs, self.xs[1:], lift, lift[1:]))
+
+        low, high = 0., .20 * neck.gap
+        target = excess * neck.capacity
+        for _ in range(16):
+            mid = (low+high)*.5
+            if volume(shape(mid)) < target:
+                low = mid
+            else:
+                high = mid
+        lift = shape(high)
+        fraction = min(1., target / max(1e-12, volume(lift)))
+        self.values = tuple(h*fraction for h in lift)
+        self.height = self.values[0]
+
+    def at(self, x):
+        x = abs(x)
+        if x >= self.width:
+            return 0.
+        i = bisect_right(self.xs, x) - 1
+        fraction = (x-self.xs[i]) / (self.xs[i+1]-self.xs[i])
+        a, b = self.values[i], self.values[i+1]
+        return a + (b-a)*fraction
