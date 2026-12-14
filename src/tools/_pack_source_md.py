@@ -24,6 +24,7 @@ LANG = {".py": "python", ".sh": "bash", ".spec": "ini", ".yml": "yaml", ".yaml":
 CODE_ORDER = ["main.py", "src/app/__init__.py", "src/app/app_version.py",
               "src/app/stream_rendering.py",
               "src/app/frame_benchmark.py", "src/app/flow_numpy.py",
+              "src/app/volume_transport.py",
               "src/app/flow_texture_experiment.py", "src/app/flow_batch_experiment.py",
               "src/app/sand_flow_material.py", "src/app/flow_splash_experiment.py",
               "src/app/flow_gpu_experiment.py", "src/app/marker_batch_experiment.py",

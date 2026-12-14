@@ -319,7 +319,6 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     transit = hourglass_transit(end, half)
     t_scale = time_scale_for_duration(end)
     arch_span = min(0.20 * end, 0.125 / t_scale)
-    tail_pinch = min(0.14 * end, 0.34 / t_scale)
 
     dt_open = max(0.0, time - first_exit)
     # Center median grain depth (fastest +jitter pioneer grains run naturally ahead
@@ -344,7 +343,6 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     w_core = stream_core_width_ratio(pos_z)
 
     flight_ages = transit.age_at(pos_z)
-    cohort_births = time - flight_ages
     seed_shift = int(opening_seed or 0) * 6364136223846793005 & (BLOCK - 1)
     wave_width, wave_sway = _birth_material()[9:11]
     rel_env = 1.0 - np.exp(-pos_z / max(8.0, 1.4 * half))
@@ -359,10 +357,13 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     lag_budget = np.maximum(1e-6, 0.72 * arch_span + 0.1628 * flight_ages)
     r_env = np.sqrt(np.clip((dt_open - flight_ages) / lag_budget, 0.0, 1.0))
 
-    # Matching rounded-dome tail pinch & surviving outer-lane envelope at final detach.
-    tail_rem = np.clip((float(end) - cohort_births) / max(1e-6, tail_pinch), 0.0, 1.0)
-    tail_narrow = _last_packet_width(tail_rem)
-    r_tail = np.sqrt(np.clip((float(end) - cohort_births) / max(1e-6, 0.72 * tail_pinch), 0.0, 1.0))
+    # Integrate the trailing section in the same swept volume as the core.
+    from volume_transport import volume, volume_flow
+    flow = volume_flow(end, half)
+    remaining = flow.total - flow.coordinate(time) + volume(pos_z)
+    tail_rem = np.clip(remaining / flow.taper, 0., 1.)
+    tail_narrow = np.ones_like(tail_rem)
+    r_tail = np.sqrt(tail_rem)
 
     # At z <= 0 match the full mouth half-width `half`; downstream match `usable_half * w_core`.
     lip_t = np.clip(pos_z / max(10.0, 2.0 * half), 0.0, 1.0)
@@ -395,7 +396,7 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
         # After separation the last grains still fall at full opacity. Let
         # their moving gaps show through as the packed backing breaks up.
         # Retain backing farther downstream while a long jet is still dense.
-        bulk_depth = tail_depth + (time - end) * transit.packed_speed
+        bulk_depth = tail_depth
         travel = min(1.0, bulk_depth / max(4.0 * grain_scale, 0.40 * half))
         travel *= travel * (3.0 - 2.0 * travel)
         ahead = np.clip((pos_z - bulk_depth) / max(8.0 * grain_scale, 2.5 * half), 0.0, 1.0)

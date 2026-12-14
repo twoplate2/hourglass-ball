@@ -20,6 +20,7 @@ src/tools/test_splash33_impulse.py
 src/tools/test_short_grain.py
 src/tools/test_grain_style.py
 src/tools/test_outlet_flow.py
+src/tools/test_volume_transport.py
 src/tools/test_opening_transit.py
 src/tools/test_recorded_flow.py
 src/tools/test_mound_blend.py

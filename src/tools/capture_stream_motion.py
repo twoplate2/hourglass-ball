@@ -6,6 +6,7 @@ wall-clock recording. --benchmark additionally measures real offscreen work.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -21,7 +22,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def capture(args):
     args.output.mkdir(parents=True, exist_ok=False)
     helper = load_module("motion_capture_helpers", ROOT / "src/tools/material_visual_probe.py")
-    report = dict(completed=False, frames=[], timing="fixed logical steps; real GL pixels; not FPS",
+    if args.seed is not None:
+        helper.SEED = args.seed
+    report = dict(completed=False, opening_seed=args.seed, volume_audit=args.volume_audit, frames=[], timing="fixed logical steps; real GL pixels; not FPS",
                   source_files=source_manifest(args.runtime, helper), dimensions=[args.width,args.height])
     target = args.output / "motion.json"
     def save():
@@ -45,6 +48,11 @@ def capture(args):
         report["hidden_at_creation"]=native_hidden_check(Window,Config)
         try:
             sys.path[:0]=[str(args.runtime/"src/app"),str(args.runtime/"src"),str(args.runtime)]
+            if args.b13_path:
+                import b13_stream
+                renderer = (b13_stream.TextureStream if args.b13_path == "texture"
+                            else b13_stream.HybridStream)
+                b13_stream.stream_for_renderer = lambda _gpu: renderer
             game=load_module("motion_runtime",args.runtime/"main.py")
             now=[helper.EPOCH]
             class FakeTime:
@@ -91,7 +99,15 @@ def capture(args):
                 args.start=boundary-args.seconds/2
                 report["boundary_time"]=boundary
                 report["boundary_type"]=args.wrap
+            if args.seed is not None:
+                w._opening_seed = args.seed
             w.toggle()
+            if args.seed is not None and w._opening_seed != args.seed:
+                raise RuntimeError("Opening seed did not take effect")
+            if args.b13_path:
+                report["b13_path"] = type(w._b13_mesh).__name__
+                if not isinstance(w._b13_mesh, renderer):
+                    raise RuntimeError("Requested B13 path was not used")
             logical=0.0
             def advance(target_time):
                 nonlocal logical
@@ -114,6 +130,10 @@ def capture(args):
                 stream_fbo['modelview_mat']=Matrix()
                 with stream_fbo:ClearColor(*game.hex_rgb(game.GLASS_FILL),1);ClearBuffers()
                 report['stream_only_scope']='Same actual short context and clock on glass background; excludes splash and other layers'
+            # Old captures keep the linear contract. Identify the selected
+            # implementation, never fit the expected flow to recorded mass.
+            if getattr(game, "FLOW_RENDERER", None) == "b13" and hasattr(w, "_last_release_time"):
+                report["outlet_profile"] = "swept-volume-v1"
             report.update(version=game.APP_VERSION,renderer=w.flow_renderer,grain=args.grain,period=args.period,
                           color=args.color,
                           sample_rate=args.fps,expected_frames=round(args.seconds*args.fps)+1)
@@ -147,6 +167,31 @@ def capture(args):
                     draw_state=dict(getattr(w,"_short_flow_state",{}))))
                 if hasattr(w, "sand_transfer_state"):
                     report["frames"][-1]["transfer"] = w.sand_transfer_state()
+                if args.b13_path and not isinstance(w._b13_mesh, renderer):
+                    raise RuntimeError("B13 path changed during capture")
+                if args.volume_audit:
+                    frame = report["frames"][-1]
+                    frame["carrier_mass"] = math.fsum(w.pmass[:w.pn]) + w._sand_pending
+                    if t >= args.period:
+                        # Render a paired view without the free jet. Do not tick,
+                        # redraw the widget or advance any random state in between.
+                        stream = w._short_flow_context
+                        index = w.canvas.children.index(stream)
+                        w.canvas.remove(stream)
+                        try:
+                            fbo.add(w.canvas)
+                            try:
+                                fbo.draw()
+                                without = bytes(fbo.pixels)
+                            finally:
+                                fbo.remove(w.canvas)
+                        finally:
+                            w.canvas.insert(index, stream)
+                        off = args.output / ("%04d-no-stream.png" % i)
+                        image = Image.frombytes("RGBA", (args.width, args.height), without)
+                        image.transpose(Image.Transpose.FLIP_TOP_BOTTOM).convert("RGB").save(off)
+                        frame["no_stream"] = off.name
+                        frame["no_stream_sha256"] = hashlib.sha256(off.read_bytes()).hexdigest()
                 if stream_fbo is not None:
                     stream_fbo.add(w._short_flow_context)
                     try:stream_fbo.draw();stream_raw=bytes(stream_fbo.pixels)
@@ -157,7 +202,9 @@ def capture(args):
                 if trace:
                     from check_particle_release import require_stream_pixels
                     require_stream_pixels(report["frames"][-1],args.output)
-                if i%30==0:save();print("MOTION_FRAME",i,flush=True)
+                if i % (300 if args.volume_audit else 30) == 0:
+                    save()
+                    print("MOTION_FRAME", i, flush=True)
             report["final_physics"]=helper.physical_state(w,game)
             if trace:report["continuity"]=dict(passed=True,births=trace.births,
                 contacts=trace.contacts,survivor_steps=trace.survivor_steps,mesh_frames=len(report["frames"]))
@@ -169,6 +216,8 @@ def capture(args):
                     random.seed(helper.SEED)
                     if game._np is not None:game._np.random.seed(helper.SEED)
                     w._front_seed=.75;w.last_frame,w.last_tick=helper.EPOCH,None
+                    if args.seed is not None:
+                        w._opening_seed = args.seed
                     w.toggle();advance(args.start)
                 def draw_frame():
                     native_hidden_check(Window,Config)
@@ -199,5 +248,12 @@ if __name__=="__main__":
     p.add_argument("--trace",action="store_true")
     p.add_argument("--stream-mask",action="store_true",help="Also capture the actual short context alone at every same-state frame")
     p.add_argument("--benchmark",action="store_true")
+    p.add_argument("--seed", type=int, help="Set both the opening seed and random streams")
+    p.add_argument("--b13-path", choices=("texture", "hybrid"), help="Select the PC B13 renderer")
+    p.add_argument("--volume-audit", action="store_true",
+                   help="Save mass samples and same-clock post-deadline frames without the stream")
     args=p.parse_args();args.runtime=args.runtime.resolve();args.output=args.output.resolve()
+    if args.volume_audit and (args.start != 0 or args.color != 0 or args.crop_stream
+                              or args.wrap or args.seconds <= args.period or not args.b13_path):
+        p.error("Volume audit needs --b13-path, full gold frames from 0 through settling")
     capture(args)

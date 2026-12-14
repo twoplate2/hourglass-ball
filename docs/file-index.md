@@ -52,6 +52,7 @@ GitHub 定时任务需要配置推送到默认分支后才生效，实际启动�
 | [pymunk_sand.py](../src/app/pymunk_sand.py) | 06 接入游戏后的真实颗粒碰撞、颈部供沙、下沙接触与粒子绘制；上下沙体保留计时体积模型 |
 | [requirements-pc.txt](../src/app/requirements-pc.txt) | 当前 PC 运行依赖；回退后不需要 Pymunk |
 | [frame_benchmark.py](../src/app/frame_benchmark.py) | 帧间隔采样、统计、曲线、报告与测试状态恢复 |
+| [volume_transport.py](../src/app/volume_transport.py) | 累计出沙量、沙芯与表层质量分配、归零后在途运动 |
 | [flow_numpy.py](../src/app/flow_numpy.py) | 主沙流的向量化物理内核，与标量路径保持等价 |
 | [splash_motion.py](../src/app/splash_motion.py) | 飞溅弹道、接触后贴坡阻尼、涨堆埋藏停稳和重新入流剔除；复用原粒子身份 |
 | [short_grain_stream.py](../src/app/short_grain_stream.py) | 持续短粒渲染、固定微粒细节和实际沙面遮挡；3.10保留已发布3.9实现 |
@@ -86,6 +87,7 @@ Android hook 由打包器调用；shell 工具使用 Git Bash。此目录不装�
 | [check_pymunk_release.py](../src/tools/check_pymunk_release.py) | 推送前检查 PC 接入测试、已审阅配图、源码摘要与已提交内容；只递增版本时绑定原测试提交复用结果，不接受沙流源码变化、部分或中断测试 |
 | [test_pymunk_release.py](../src/tools/test_pymunk_release.py) | 新专项发布检查的正反例：通过、漏测、失败、空图、路径越界、过期报告与未提交源码 |
 | [check_release_version.py](../src/tools/check_release_version.py) | 检查 `--base` / `--head` 的版本递增与中文标题，兼容旧目录历史 |
+| [test_volume_transport.py](../src/tools/test_volume_transport.py) | 非匀速独立积分、开场和尾沙容量、标量与数组一致性、跨归零不重复释放 |
 | [test_release_version.py](../src/tools/test_release_version.py) | 无窗口测试版本规则和统一版本来源 |
 | [test_repository_layout.py](../src/tools/test_repository_layout.py) | 检查资源路径、文档链接、文件索引和暂存区隔离 |
 | [_prepush.sh](../src/tools/_prepush.sh) | 兼容 shell 入口，执行当前沙流证据、关联反例、防息屏和基础检查；不自动运行完整应用回归 |

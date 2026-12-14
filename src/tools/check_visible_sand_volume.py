@@ -6,6 +6,8 @@ free jet and its gaps. This estimates occupied volume from a projection.
 """
 
 import argparse
+import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -18,7 +20,18 @@ VISIBLE_VOLUME_ERROR = .025  # fraction of the initial packed volume
 PHYSICS_STEP = 1. / 120.  # logical time step in capture_stream_motion
 
 
-def measure(capture, opening_samples=None):
+def _gold(path, size, expected=None):
+    raw = path.read_bytes()
+    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f"图像摘要不匹配 {path.name}")
+    with Image.open(io.BytesIO(raw)) as image:
+        if list(image.size) != list(size):
+            raise ValueError(f"图像尺寸不匹配 {path.name}")
+        rgb = np.asarray(image.convert("RGB"), dtype=np.int16)
+    return (rgb[:, :, 0] - rgb[:, :, 2] > 45) & (rgb[:, :, 0] - rgb[:, :, 1] > 14)
+
+
+def measure(capture, opening_samples=None, *, tail_samples=None):
     meta = json.loads((capture / "motion.json").read_text(encoding="utf8"))
     frames = meta["frames"]
     if (not meta["completed"] or meta["color"] != 0 or meta.get("crop_box")
@@ -40,9 +53,7 @@ def measure(capture, opening_samples=None):
     visible_run = 0
     cx = round(geo['cx'])
     for frame in frames:
-        with Image.open(capture / frame["file"]) as image:
-            rgb = np.asarray(image.convert("RGB"), dtype=np.int16)
-        gold = (rgb[:, :, 0] - rgb[:, :, 2] > 45) & (rgb[:, :, 0] - rgb[:, :, 1] > 14)
+        gold = _gold(capture / frame["file"], size, frame.get("sha256"))
         if not connected:
             # A large pre-drawn heap could hide a missing jet's mass in the
             # total. Look for a deposit on the floor while the jet is detached.
@@ -63,10 +74,21 @@ def measure(capture, opening_samples=None):
             top = int(central_rows[0]) if central_rows.size else None
             opening_samples.append((frame["time"], top, above, below, crossed))
             visible_run = visible_run + 1 if crossed else 0
+        if tail_samples is not None and frame["time"] >= meta["period"]:
+            # Both images use the SAME charge and clock. Other lower layers
+            # include splashes; the pixel difference is not a particle count.
+            name = frame.get("no_stream")
+            if not name or not frame.get("no_stream_sha256"):
+                raise ValueError(f"{frame['time']:.3f} 秒缺少同帧隐藏自由沙流的原图或摘要")
+            other = _gold(capture / name, size, frame["no_stream_sha256"])
+            rest = float(np.dot(other[outlet:].sum(axis=0), rings))
+            tail_samples.append((frame["time"], below - rest, rest))
         volumes.append((above, below))
     capacity = volumes[0][0]
     if not .95 < capacity / (4. * radius**3 / 3.) < 1.05 or volumes[0][1]:
         raise ValueError("首帧应当是满上杯、空下杯")
+    if tail_samples is not None:
+        tail_samples[:] = [(t, jet / capacity, rest / capacity) for t, jet, rest in tail_samples]
     return [(f["time"], a/capacity, b/capacity) for f, (a, b) in zip(frames, volumes)]
 
 
@@ -80,7 +102,59 @@ def check(samples):
     return worst
 
 
-def check_outlet_flow(samples, duration, *, pixels=False):
+def swept_release(times, duration, reference_half):
+    """Independent volume-law reference, in the 208.845 px reference glass.
+
+    Integrate the analytic contracted section instead of the renderer's
+    interpolation table. Integrate cubic velocity transitions by Simpson's
+    rule, exact on each full or partial ramp. Never read the runtime ledger.
+    """
+    if not math.isfinite(reference_half) or reference_half <= 0.:
+        raise ValueError("缺少有效的出口半径")
+    radius = 208.845
+    t = np.clip(np.asarray(times, dtype=float), 0., duration)
+    short = np.clip((10. - max(.5, duration)) / 9., 0., 1.)
+    scale = 1. + 1.72 * short**2 + 3.35 * short**8
+    v0, gravity = 15. * scale, 160. * scale**2
+    k = 2. * 380. / 88.**2
+
+    def column_volume(depth):
+        # Integral of (.64 + .36 * (1 + k*z)**(-.29))**2 dz.
+        log = np.log1p(k * depth)
+        return (.64**2 * depth + 2. * .64 * .36 * np.expm1(.71 * log) / (.71 * k)
+                + .36**2 * np.expm1(.42 * log) / (.42 * k))
+
+    def transition(dt, span, initial, final):
+        def speed(u):
+            return initial + (final - initial) * u**2 * (3. - 2.*u)
+        u = dt / span
+        return dt * (initial + 4. * speed(.5*u) + speed(u)) / 6.
+
+    start = min(.48 * duration, (math.sqrt(v0**2 + 4.3 * gravity * radius) - v0) / gravity)
+    head = start * (v0 + .5 * gravity * start)
+    initial = (v0 + gravity * start) * (.64 + .36 * (1. + k * head)**(-.29))**2
+    rise = min(.24 * (duration - start), .42 / scale)
+    fall = min(.17 * (duration - start), .30 / scale)
+    capacity = 4. * radius**3 / (3. * reference_half**2)
+    taper = min(.65 * reference_half, 20.)
+    end = capacity + .5 * taper
+    plateau = ((end - column_volume(head) - .5 * (initial * rise + v0 * fall))
+               / (duration - start - .5 * (rise + fall)))
+    before = np.minimum(t, start)
+    depth = before * (v0 + .5 * gravity * before)
+    swept = (column_volume(depth)
+             + transition(np.clip(t - start, 0., rise), rise, initial, plateau)
+             + plateau * np.clip(t - start - rise, 0., duration - start - rise - fall)
+             + transition(np.maximum(t - duration + fall, 0.), fall, plateau, v0))
+    core = (swept - .5 * np.maximum(0., swept - (end-taper))**2 / taper) / capacity
+    span = min(.14 * duration, .34 / scale)
+    rate = min(.16, 2./reference_half) * min(v0, plateau) / capacity
+    edge = rate * (t - .5 * np.maximum(0., t - duration + span)**2 / span)
+    cumulative = core * (1. - rate * (duration - .5 * span)) + edge
+    return np.where(t >= duration, 1., cumulative)
+
+
+def check_outlet_flow(samples, duration, *, pixels=False, reference_half=None):
     """Check both sides of the outlet against one full bulb per selected period.
 
     Time starts at the start button. Samples must include the deadline and tail.
@@ -108,7 +182,9 @@ def check_outlet_flow(samples, duration, *, pixels=False):
     # between frames, the target stops there even though the next frame is later.
     starts = np.flatnonzero(times < duration)
     ends = np.searchsorted(times, np.minimum(times[starts] + window, duration) - 1e-9)
-    expected = np.minimum(times / duration, 1.)
+    # Legacy captures and uniform-flow controls retain their original law.
+    expected = (np.minimum(times / duration, 1.) if reference_half is None
+                else swept_release(times, duration, reference_half))
     target = expected[ends] - expected[starts]
     errors = []
     for name, discharged in (("出口以上减少", 1. - above), ("出口以下增加", below)):
@@ -185,12 +261,63 @@ def check_first_crossing(frames, samples, duration):
         raise ValueError("缺少连续两帧颈下金沙及颗粒记录，首落无法核验")
 
 
+def phase_errors(frames, samples, period):
+    """Report both TC-06 failures even when the global worst is elsewhere."""
+    first_landing = next((row["time"] for row in frames
+                          if row["transfer"]["landed"] > 1e-9), None)
+    if first_landing is None:
+        return ["缺少入堆记录，无法区分首落前和收尾"]
+    errors = []
+    for label, rows in (
+        ("首落前", [s for s in samples if s[0] < first_landing]),
+        ("停供后", [s for s in samples if s[0] >= period]),
+    ):
+        if not rows:
+            errors.append(f"{label}缺少采样")
+            continue
+        t, above, below = max(rows, key=lambda s: abs(s[1] + s[2] - 1.))
+        if abs(above + below - 1.) > VISIBLE_VOLUME_ERROR:
+            errors.append(f"{label} {t:.3f} 秒，可见总量 {above+below:.2%}，"
+                          f"出口以上 {above:.2%}，出口以下 {below:.2%}")
+    return errors
+
+
+def check_tail_transfer(frames, tail_samples, period, *, above_at=None):
+    """Audit a sparse tail independently, even if an overfull bed hides it."""
+    stopped = [f for f in frames if f["time"] >= period]
+    if not stopped or len(stopped) != len(tail_samples):
+        raise ValueError("停供后缺少完整的同帧对照")
+    worst = None
+    for frame, (time, visible, rest) in zip(stopped, tail_samples):
+        if time != frame["time"] or not all(math.isfinite(v) for v in (visible, rest)):
+            raise ValueError("停供后同帧对照时刻不一致或体积无效")
+        flight = frame["transfer"]["flight"]
+        # Include any visible sand still above the lip. Exclude the final
+        # residual jet so no material is credited as landing twice.
+        above = 0. if above_at is None else above_at[time]
+        growth = tail_samples[-1][2] - rest
+        available = visible + above - tail_samples[-1][1]
+        error = max(abs(visible - flight), abs(available - growth))
+        if worst is None or error > worst[0]:
+            worst = error, time, visible, flight, growth
+    error, time, visible, flight, growth = worst
+    if error > VISIBLE_VOLUME_ERROR:
+        raise ValueError(f"停供后 {time:.3f} 秒，账本在途 {flight:.3%}，"
+                         f"可见自由沙流 {visible:.3%}，下杯其余部分此后增长 {growth*100:.3f} 个百分点")
+
+
 def check_capture(capture):
     meta = json.loads((capture / "motion.json").read_text(encoding="utf8"))
     opening = []
-    samples = measure(capture, opening)
+    tail = [] if meta.get("volume_audit") else None
+    samples = measure(capture, opening, tail_samples=tail)
     errors = []
     geo = meta["frames"][0]["geometry"]
+    profile = meta.get("outlet_profile", "linear")
+    if profile not in ("linear", "swept-volume-v1"):
+        raise ValueError("未知出沙曲线，不能判定")
+    reference_half = (208.845 * geo["half_width"] / geo["radius"]
+                      if profile == "swept-volume-v1" else None)
     try:
         check_opening_inventory(opening, geo["radius"], geo["half_width"])
     except ValueError as error:
@@ -200,11 +327,18 @@ def check_capture(capture):
     except ValueError as error:
         errors.append(f"可见总量：{error}")
     try:
-        check_outlet_flow(samples, meta["period"], pixels=True)
+        check_outlet_flow(samples, meta["period"], pixels=True, reference_half=reference_half)
     except ValueError as error:
         errors.append(f"可见流量：{error}")
     frames = meta["frames"]
     if all("transfer" in frame for frame in frames):
+        errors.extend(phase_errors(frames, samples, meta["period"]))
+        if tail is not None:
+            try:
+                check_tail_transfer(frames, tail, meta["period"],
+                                    above_at={t: above for t, above, _ in samples})
+            except ValueError as error:
+                errors.append(str(error))
         try:
             check_first_crossing(frames, samples, meta["period"])
         except ValueError as error:
@@ -213,6 +347,10 @@ def check_capture(capture):
         for frame in frames:
             state = frame["transfer"]
             amounts = [state[k] for k in ("upper", "neck", "flight", "landed")]
+            if tail is not None and not math.isclose(frame.get("carrier_mass", math.nan),
+                                                     state["flight"], rel_tol=0., abs_tol=1e-9):
+                errors.append(f"{frame['time']:.3f} 秒真实在途样本与账本不一致")
+                break
             if (any(not math.isfinite(v) or v < -1e-9 for v in amounts)
                     or abs(sum(amounts) - 1.) > 1e-9):
                 errors.append(f"运行记录：{frame['time']:.2f} 秒的沙量不守恒")
@@ -221,7 +359,7 @@ def check_capture(capture):
                            state["flight"] + state["landed"]))
         else:
             try:
-                check_outlet_flow(ledger, meta["period"])
+                check_outlet_flow(ledger, meta["period"], reference_half=reference_half)
             except ValueError as error:
                 errors.append(f"逐秒出沙量：{error}")
             if frames[-1]["transfer"]["landed"] < 1. - 1e-8:

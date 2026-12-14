@@ -2750,6 +2750,7 @@ class HourglassWidget(Widget):
         self.particle_acc = 0.0
         self._sprite_birth_index = 0
         self._sprite_birth_shift = None
+        self._last_release_time = 0.0
         self._sand_released = 0.0
         self._sand_landed = 0.0
         self._sand_pending = 0.0
@@ -3317,7 +3318,10 @@ class HourglassWidget(Widget):
 
     def _released_fraction_at(self, elapsed):
         if FLOW_RENDERER == "b13":
-            return max(0., min(1., elapsed / self.duration))
+            from grain_style import B13_REFERENCE_RADIUS
+            from volume_transport import volume_flow
+            half = self._taper["t_in"] * B13_REFERENCE_RADIUS / self._R_inner
+            return volume_flow(self.duration, half).mass(elapsed)
         from grain_style import tail_emission_time
         start, end, _reserve = self._transfer_timing()
         if elapsed <= start:
@@ -3885,6 +3889,7 @@ class HourglassWidget(Widget):
         self.particle_acc = 0.0
         self._sprite_birth_index = 0
         self._sprite_birth_shift = None
+        self._last_release_time = 0.0
         self._sand_released = self._sand_landed = self._sand_pending = 0.0
         self._sand_active = False
         self._opening_seed = None
@@ -4814,7 +4819,7 @@ class HourglassWidget(Widget):
             if new_from is not None and i >= new_from:
                 d["_step_dt"] = float(pdt[i])
             if quiet[i]:
-                d["_quiet_contact"] = True
+                d["_quiet_contact"] = float(quiet[i])
             append(d)
         return particles
 
@@ -5253,6 +5258,22 @@ class HourglassWidget(Widget):
             self.pwp[j] = math.pi * (1. + jitter)
         self.pn = stop
 
+    def _split_bulk(self, index, remaining, edge_mass, velocity):
+        # One optical packet and one dense packet share the released mass.
+        # Only the surface packet can trigger an impact effect.
+        j = index + 1
+        self._p_grow(j + remaining + 1)
+        for field in _P_FIELDS:
+            values = getattr(self, field)
+            values[j] = values[index]
+        self.pmass[j] = edge_mass
+        self.pmass[index] -= edge_mass
+        # 0 = emitter, 1 = quiet boundary, 2 = quiet interior.
+        # This value survives compaction, pause and benchmark snapshots.
+        self.pquiet[index] = 2.
+        self.pvy[j] = velocity
+        self.pn = j + 1
+
     def update_particles(self, dt, flow_dt=None):
         if not self._geom_ready:
             return
@@ -5273,11 +5294,14 @@ class HourglassWidget(Widget):
         from short_grain_stream import stream_pitch,source_half_width,sprite_radius,emission_scale,coherent_birth,contact_upper_bound
         from grain_style import B13_REFERENCE_RADIUS, tail_emission_time, tail_remaining_time
         b13 = FLOW_RENDERER == "b13"
-        transit = self._b13_transit if b13 else None
+        transit = None
+        if b13:
+            from volume_transport import volume_flow
+            half = self._taper["t_in"] * B13_REFERENCE_RADIUS / self._R_inner
+            transit = volume_flow(self.duration, half)
         glass_scale = self._R_inner / B13_REFERENCE_RADIUS
         flow_clock = self.elapsed + self._stream_settle_age if b13 else self.elapsed
-        if b13:
-            gen_y += self._sand_neck.opening(flow_clock)[2]
+        # For B13 the initial charge already reaches the lip.
         sprite_pitch=stream_pitch(self._R_inner,SAND_MATERIAL_COARSE,self._taper['t_in'])
         self._spawn_from = self.pn          # 没走 spawn 分支时也不能留旧值
         _pm = _PROF_MARK                    # 区间打点(默认 None ⇒ 一次局部读 + 一次判空)
@@ -5320,11 +5344,11 @@ class HourglassWidget(Widget):
             tail_span = self._sand_tail_span
             tapering = emit_end > end - tail_span
             if b13:
-                # B13 renders its own persistent stream; keep lightweight dated
-                # mass/contact carriers (~240-480/s) for exact volume & splash timing.
+                # Do not infer the last release time by multiplying mass by
+                # duration: the new extrusion law is deliberately nonlinear.
                 floor_depth = (gen_y - self._lower_sand_bot) / glass_scale
                 contact_rate = min(480.0, max(180.0, 240.0 * motion_scale))
-                cohorts = list(transit.cohorts(self._sand_released * end, emit_end,
+                cohorts = list(transit.cohorts(self._last_release_time, emit_end,
                                                flow_clock, floor_depth, end, contact_rate))
                 spawn_count = len(cohorts)
             else:
@@ -5378,7 +5402,7 @@ class HourglassWidget(Widget):
             spread_until = transit.age_at(2. * B13_REFERENCE_RADIUS) if getattr(transit, "slip_spread", 0.) else 0.
             for spawn_index in range(spawn_count):
                 if b13:
-                    birth, mass = cohorts[spawn_index]
+                    birth, mass, edge_mass = cohorts[spawn_index]
                 else:
                     self.particle_acc -= 1
                     remaining_budget = max(0.0, self.particle_acc) / rate
@@ -5425,7 +5449,7 @@ class HourglassWidget(Widget):
                     # 🔴 2026-10-10: **只压线宽, 不动随机数流**(上面那次 `random.random()`
                     #    照抽, 只是结果被盖掉) ⇒ 同 seed 下粒子的位置/相位/寿命一字不变。
                     size = FLOW_WIDTH_CAP
-                if birth < spread_until or (b13 and birth > transit.packing_start):
+                if birth < spread_until or (b13 and birth > transit.base.packing_start):
                     # Each equal-mass release samples the fast and slow lanes.
                     slot = spawn_index // 2 if spawn_index % 2 else spawn_count - 1 - spawn_index // 2
                     phase = (math.tau * slot + phase) / spawn_count
@@ -5469,11 +5493,18 @@ class HourglassWidget(Widget):
                 self.pmass[i] = mass
                 self.pquiet[i] = 0.
                 self.pn = i + 1
+                if b13 and 0. < edge_mass < mass:
+                    _, vy = transit.base.motion(0., x_off / self._taper["t_in"],
+                                                phase / math.pi - 1., gen_y, glass_scale, birth=birth)
+                    self._split_bulk(i, spawn_count-spawn_index-1, edge_mass, vy)
+                    i += 1
+                    mass = edge_mass
                 if b13 and _np is not None and birth < min(.12, .04 * end) and flow_clock < self._fall_delay:
                     self._split_opening_carrier(i, birth, mass, flow_clock, glass_scale,
                                                 spawn_count - spawn_index - 1,
                                                 self._sand_released == 0. and spawn_index == 0)
             if b13:
+                self._last_release_time = max(self._last_release_time, emit_end)
                 self._sand_released = self._released_fraction_at(emit_end)
             elif spawn_count:
                 self._sand_released += self._sand_pending
@@ -5566,7 +5597,8 @@ class HourglassWidget(Widget):
                 if b13:
                     consts["b13_motion"] = transit.motion(
                         flow_clock - self.pbt[:pn], self.pxo[:pn] / self._taper["t_in"],
-                        self.pwp[:pn] / math.pi - 1., gen_y, glass_scale, birth=self.pbt[:pn])
+                        self.pwp[:pn] / math.pi - 1., gen_y, glass_scale, birth=self.pbt[:pn],
+                        bulk=self.pquiet[:pn] == 2.)
                 hit_idx, hit_dt, peak_offset = _flow_numpy.step(
                     self.px, self.py, self.pvy, self.pxo, self.pwp, self.pwa,
                     self.psz, self.pdt, pn, consts)
@@ -5594,7 +5626,8 @@ class HourglassWidget(Widget):
                 # decisions in their original order, including partial birth steps.
                 live = slice(0, self.pn)
                 positions, speeds = transit.motion(flow_clock - pbt[live], pxo[live] / self._taper["t_in"],
-                                                   pwp[live] / math.pi - 1., gen_y, glass_scale, birth=pbt[live])
+                                                   pwp[live] / math.pi - 1., gen_y, glass_scale, birth=pbt[live],
+                                            bulk=self.pquiet[live] == 2.)
                 motion_rows = zip(positions.tolist(), speeds.tolist())
             for i in range(self.pn):
                 step_dt = float(pdt[i])
@@ -5611,7 +5644,8 @@ class HourglassWidget(Widget):
                 elif b13:
                     birth = float(pbt[i])
                     y, vy = transit.motion(flow_clock - birth, x_offset / self._taper["t_in"],
-                                           wobble_phase / math.pi - 1., gen_y, glass_scale, birth=birth)
+                                           wobble_phase / math.pi - 1., gen_y, glass_scale, birth=birth,
+                                           bulk=self.pquiet[i] == 2.)
                 else:
                     y += vy * step_dt + 0.5 * g * step_dt * step_dt
                     vy += g * step_dt

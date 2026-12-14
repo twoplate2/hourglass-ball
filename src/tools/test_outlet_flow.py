@@ -103,12 +103,115 @@ class OutletFlowControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "应为"):
             check_outlet_flow(from_curve(times, released), 600.)
 
+    def test_linear_and_swept_flow_are_not_interchangeable(self):
+        times = np.arange(0., 6., 1./60.)
+        linear = from_curve(times, np.minimum(times / 5., 1.))
+        self.assertEqual(check_outlet_flow(linear, 5.), 1.)
+        with self.assertRaisesRegex(ValueError, "出口"):
+            check_outlet_flow(linear, 5., reference_half=30.)
+
+    def test_swept_curve_must_debit_the_same_amount_on_both_sides(self):
+        from check_visible_sand_volume import swept_release
+        times = np.arange(0., 6., 1./60.)
+        reference = swept_release(times, 5., 30.)
+        self.assertLess(reference[70], .024)
+        self.assertEqual(reference[0], 0.)
+        self.assertTrue(np.all(reference[times >= 5.] == 1.))
+        correct = from_curve(times, reference)
+        self.assertEqual(check_outlet_flow(correct, 5., reference_half=30.), 1.)
+        for col in (1, 2):
+            faulty = correct.copy()
+            faulty[120:150, col] += .04
+            for pixels in (True, False):
+                with self.assertRaisesRegex(ValueError, "出口"):
+                    check_outlet_flow(faulty, 5., reference_half=30., pixels=pixels)
+
     def test_missing_opening_tail_or_intermediate_frames_cannot_pass(self):
         times = np.arange(0., 6., 1. / 30.)
         samples = from_curve(times, np.minimum(1., times / 5.))
         for incomplete in (samples[10:], samples[times <= 5.], samples[::45]):
             with self.assertRaises(ValueError):
                 check_outlet_flow(incomplete, 5.)
+
+
+class VisibleMassRegressions(unittest.TestCase):
+    """TC-06: correct ledger and final fill must not hide either visual defect."""
+
+    def replay(self, *, shortfall_before_contact=0., shortfall_after_stop=0.):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        from check_visible_sand_volume import check_capture
+
+        frames, samples = [], []
+        for i in range(391):
+            t = i / 60.
+            released = min(t / 5., 1.)
+            landed = float(np.interp(t, [0., 1.45, 302/60, 5.35], [0., 0., .9575, 1.]))
+            state = dict(upper=1. - released, neck=0., flight=released - landed,
+                         landed=landed)
+            frames.append(dict(time=t, geometry=dict(radius=195., half_width=28.),
+                               draw_state=dict(rendered_particles=int(0. < t < 5.35)),
+                               transfer=state))
+            below = released
+            if i == 70:
+                below -= shortfall_before_contact
+            if i == 302:
+                below -= shortfall_after_stop
+            samples.append((t, 1. - released, below))
+
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+            (folder / "motion.json").write_text(
+                json.dumps(dict(period=5., frames=frames)), encoding="utf-8")
+            with patch("check_visible_sand_volume.measure", return_value=samples), \
+                 patch("check_visible_sand_volume.check_opening_inventory"):
+                return check_capture(folder)
+
+    def test_v367_opening_and_tail_are_reported_together(self):
+        with self.assertRaises(ValueError) as error:
+            self.replay(shortfall_before_contact=.223805, shortfall_after_stop=.044192)
+        self.assertIn("首落前", str(error.exception))
+        self.assertIn("1.167", str(error.exception))
+        self.assertIn("停供后", str(error.exception))
+        self.assertIn("5.033", str(error.exception))
+
+    def test_v367_sparse_tail_rejected_even_with_complete_final_fill(self):
+        with self.assertRaisesRegex(ValueError, "停供后.*5.033"):
+            self.replay(shortfall_after_stop=.044192)
+
+    def test_full_looking_bed_cannot_replace_the_last_airborne_sand(self):
+        from check_visible_sand_volume import check_tail_transfer
+
+        end = [dict(time=302/60, transfer=dict(flight=.0425)),
+               dict(time=6.5, transfer=dict(flight=0.))]
+        # Both synthetic images sum to 100%, but the first has a premature
+        # deposit instead of the grains still in flight in the v3.67 ledger.
+        with self.assertRaisesRegex(ValueError, "账本在途"):
+            check_tail_transfer(end, [(302/60, .000259, .999741), (6.5, 0., 1.)], 5.)
+        check_tail_transfer(end, [(302/60, .0425, .9575), (6.5, 0., 1.)], 5.)
+
+    def test_tail_must_explain_later_growth_with_one_fixed_denominator(self):
+        from check_visible_sand_volume import check_tail_transfer
+
+        frames = [dict(time=5., transfer=dict(flight=.03)),
+                  dict(time=6., transfer=dict(flight=0.))]
+        # Both totals are within their individual tolerances, but a 3%
+        # visible tail cannot explain 5.65 percentage points of growth.
+        with self.assertRaisesRegex(ValueError, "增长"):
+            check_tail_transfer(frames, [(5., .03, .948), (6., 0., 1.0045)], 5.)
+
+    def test_missing_or_misaligned_tail_cannot_approve_a_capture(self):
+        from check_visible_sand_volume import check_tail_transfer
+
+        frames = [dict(time=5., transfer=dict(flight=.03)),
+                  dict(time=6., transfer=dict(flight=0.))]
+        for data in ([], [(6., 0., 1.)], [(5.01, .03, .97), (6., 0., 1.)]):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                check_tail_transfer(frames, data, 5.)
+
+    def test_in_flight_sand_can_balance_a_still_empty_lower_bulb(self):
+        self.assertEqual(self.replay(), 391)
 
 
 class ApplicationOutletFlowTests(unittest.TestCase):
@@ -151,7 +254,11 @@ class ApplicationOutletFlowTests(unittest.TestCase):
                 self.assertEqual(model._upper_sand_fraction(), 0.)
                 self.assertEqual(model._supply_elapsed, duration)
                 try:
-                    check_outlet_flow(from_curve(times, np.array(values)), duration)
+                    from check_visible_sand_volume import swept_release
+                    np.testing.assert_allclose(values, swept_release(times, duration, half),
+                                               rtol=0., atol=1.e-6)
+                    check_outlet_flow(from_curve(times, np.array(values)), duration,
+                                      reference_half=half)
                 except ValueError as error:
                     raise self.failureException(str(error)) from None
 
