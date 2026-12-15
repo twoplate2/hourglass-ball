@@ -206,9 +206,9 @@ def main():
 
                     touch = Touch()
                     check(area.on_touch_down(touch), "spacer accepts hold")
-                    check(area._hold_event.timeout == 3, "hold timeout is exactly 3 seconds")
+                    check(area._hold_event.timeout == 2, "hold timeout is exactly 2 seconds")
                     area.on_touch_up(touch)
-                    check(area._hold_event is None and self._benchmark_popup is None,
+                    check(area._hold_event is None and self._dev_popup is None,
                           "early release cancels hold")
                     moving = Touch()
                     area.on_touch_down(moving)
@@ -219,7 +219,7 @@ def main():
                     area.on_touch_up(moving)
                     self._hold_touch = Touch()
                     area.on_touch_down(self._hold_touch)
-                    Clock.schedule_once(self.start_full_benchmark, 3.25)
+                    Clock.schedule_once(self.start_full_benchmark, 2.25)
                 except Exception:
                     import traceback
                     traceback.print_exc()
@@ -1055,7 +1055,7 @@ def main():
                 #    **红着的闸门等于没有闸门; 而"提前 return 的闸门"连红都看不见。**
                 #    现在照**生产路径**走: 长按 → 隐藏菜单 → 菜单里的「性能测试」
                 #    (那两行就是 `bench_btn` 的 on_press: `_close_dev_menu()` + `on_benchmark()`)。
-                check(self._dev_popup is not None, "real 3-second hold opens the dev menu")
+                check(self._dev_popup is not None, "real 2-second hold opens the dev menu")
                 if self._dev_popup is not None:
                     check(self._dev_popup.title == "沙漏设置   v%s" % app_module.APP_VERSION,
                           "dev menu title includes the application version")

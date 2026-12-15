@@ -97,6 +97,84 @@ def hourglass(running=False, elapsed=20.0):
     return hg
 
 
+class SettingsHoldTests(unittest.TestCase):
+    """Run the real hold handler without creating a Kivy window."""
+
+    def setUp(self):
+        class Widget:
+            x, y, width, height, right, top = 120, 6, 80, 50, 200, 56
+            parent = None
+
+            def collide_point(self, x, y):
+                return self.x <= x <= self.right and self.y <= y <= self.top
+
+            def on_touch_down(self, touch):
+                return False
+
+        src = (ROOT / "src/app/frame_benchmark.py").read_text(encoding="utf8")
+        cls = next(node for node in ast.parse(src).body if isinstance(node, ast.ClassDef)
+                   and node.name == "BenchmarkHoldArea")
+        clock = Mock()
+        clock.schedule_once.side_effect = lambda callback, delay: Mock()
+        scope = dict(Widget=Widget, Clock=clock, dp=float)
+        exec(compile(ast.Module([cls], []), "frame_benchmark.py", "exec"), scope)
+        self.open = Mock()
+        self.area = scope["BenchmarkHoldArea"](self.open)
+        self.area._forward_tap = Mock()
+        self.clock = clock
+
+    def press(self, x, y):
+        touch = SimpleNamespace(pos=(x, y), x=x, y=y, grab=Mock(), ungrab=Mock(),
+                                grab_current=self.area)
+        self.assertTrue(self.area.on_touch_down(touch))
+        touch.grab.assert_called_once_with(self.area)
+        return touch
+
+    def test_two_second_hold_in_new_area_opens_once_without_toggling(self):
+        a = self.area
+        touch = self.press(90, 130)
+        callback, delay = self.clock.schedule_once.call_args.args
+        self.assertEqual(delay, 2.)
+        self.open.assert_not_called()
+        callback(delay)
+        a.on_touch_up(touch)
+        self.open.assert_called_once_with()
+        a._forward_tap.assert_not_called()
+        self.assertIsNone(a._touch)
+
+    def test_expansion_respects_buttons_and_screen_bounds(self):
+        a = self.area
+        self.assertEqual(a._hit_rect(), (80, 6, 240, 156))
+        left = SimpleNamespace(collide_point=lambda x, y: x <= 114 and y <= 56)
+        right = SimpleNamespace(collide_point=lambda x, y: x >= 206 and y <= 56)
+        a.parent = SimpleNamespace(children=[left, a, right])
+        for point in ((114, 55), (206, 55), (79, 85), (241, 85), (160, 5), (160, 157)):
+            self.assertFalse(a.collide_point(*point), point)
+        for point in ((80, 156), (240, 156), (160, 30), (160, 130)):
+            self.assertTrue(a.collide_point(*point), point)
+
+    def test_short_tap_passes_only_from_extended_area(self):
+        a = self.area
+        a.on_touch_up(self.press(160, 31))
+        a._forward_tap.assert_not_called()
+        touch = self.press(160, 92)
+        event = a._hold_event
+        a.on_touch_up(touch)
+        event.cancel.assert_called_once()
+        a._forward_tap.assert_called_once_with(touch)
+        self.open.assert_not_called()
+
+    def test_cancelled_drag_is_not_a_short_tap(self):
+        a = self.area
+        touch = self.press(160, 90)
+        touch.x, touch.pos = 180, (180, 90)
+        a.on_touch_move(touch)
+        self.assertIsNone(a._hold_event)
+        a.on_touch_up(touch)
+        self.open.assert_not_called()
+        a._forward_tap.assert_not_called()
+
+
 class UIPolishTests(unittest.TestCase):
     def state_label(self, elapsed, running=False, benchmark=False, *, requested=False, error=False):
         app = SimpleNamespace(hourglass=SimpleNamespace(

@@ -471,52 +471,28 @@ def frame_statistics(intervals):
 
 
 class BenchmarkHoldArea(Widget):
-    """长按 3 秒进开发者菜单。**命中区比可见面积大得多**(见 `collide_point`)。
+    """长按底栏版本号打开沙漏设置。扩大命中区，不改变底栏布局。
 
-    ## 为什么要把命中区做大(2026-10-07 用户要求)
-
-    用户原话:「把长按版本号出窗口的响应区域**大幅提高**, 至少增加 50% 的长度和宽度」。
-
-    底栏贴着屏幕的**最下沿**(下面只剩根布局 padding dp(6)) —— 那一带正是安卓的
-    系统手势区, 手指按在那儿很容易被系统先吃掉, 或者干脆按到屏幕外。而这块地方
-    在宽屏上其实**很宽**(`_fit_bottom_widths`: 版本区把余量全吃掉), 所以真正难按的
-    是**高度方向**。
-
-    ⇒ 宽 ×1.5(左右各 25%)、高 ×2 且**全部向上长**(不向下, 下面只有 6dp)。
-    **只改命中判定, 不动布局尺寸** —— 撑大 `size` 会把四个按钮挤走(`size_hint=(None,1)`
-    的定宽子控件在 `BoxLayout` 里不被压缩)。
-
-    ⚠️ 扩大区会盖到相邻按钮(左边两个)与画布底部一条。**两条都不抢**:
-    * 落在可用兄弟控件上的点 ⇒ 让给按钮(`_hits_sibling`)。右侧的 `开始/重置` 天然安全
-      —— `BoxLayout` 的 `children` 是**倒序**, 它们比本控件先派发; 左边两个在它之后,
-      所以必须自己挡, 否则按钮靠里的那几毫米会变成死区。
-    * 盖到画布那一条(高 ≈ dp(50))里**有 72.5% 原来是"点沙漏开始/暂停"的热区**(实测
-      `tools/_probe_hold_area.py`) ⇒ **只有"按住不放 ≥3 秒"才归我们, 短按一律还给画布**
-      (`_forward_tap`)。**扩大长按区不该顺手制造一块死区。**
+    入口靠近屏幕下沿，额外高度全部向上延伸。相邻按钮保留原有点击范围，
+    伸入沙漏的区域仍接受画布短按。拖动取消后不再触发任何点击。
     """
 
-    HOLD_HIT_W = 1.5      # 命中区宽 = 可见宽 ×1.5(左右各让出 25%)
-    HOLD_HIT_UP = 1.0     # 命中区向上多长 = 一个自身高度 ⇒ 总高 = 可见高 ×2
+    HOLD_SECONDS = 2.0
+    HOLD_HIT_W = 2.0       # 左右各增加半个控件宽度
+    HOLD_HIT_UP = 2.0      # 向上增加两个控件高度
 
     def __init__(self, activate, **kwargs):
         super().__init__(**kwargs)
         self._activate = activate
         self._touch = None
         self._hold_event = None
-        self._fired = False        # 这一下"长按真的触发了"没有(区分"触发"与"被取消")
 
     def _in_visible(self, pos):
         """点是不是落在**可见矩形**里 —— 判定"这一下要不要还给下面的画布"用。"""
         return Widget.collide_point(self, *pos)
 
     def _forward_tap(self, touch):
-        """把这一下**还给沙漏画布** —— 扩大区长出来的那一条里, **72.5%** 的地方原来
-        点一下是"开始/暂停"的热区(实测 `tools/_probe_hold_area.py`)。既然是我们把长按区
-        撑大的, 就不该顺手把这块变成死区 ⇒ **只有"按住不放"才归我们, 短按一律透传**。
-
-        ⚠️ 只透传给 `hourglass` 一个目标, 不做通用"找底下那个控件"(通用重放要模拟整个
-           `children` 遍历 + 旋转层变换, 风险远大于收益)。那一带上本来就只有画布。
-        """
+        """把扩展区域的短按交还沙漏画布，沿用沙漏自身的轮廓判定。"""
         from kivy.app import App
         app = App.get_running_app()
         hg = getattr(app, "hourglass", None) if app is not None else None
@@ -564,26 +540,29 @@ class BenchmarkHoldArea(Widget):
         self._touch = touch
         self._origin = touch.pos
         touch.grab(self)
-        self._hold_event = Clock.schedule_once(self._held, 3)
+        self._hold_event = Clock.schedule_once(self._held, self.HOLD_SECONDS)
         return True
+
+    def _within_hold(self, touch):
+        dx, dy = touch.x - self._origin[0], touch.y - self._origin[1]
+        return dx * dx + dy * dy <= dp(12) ** 2 and self.collide_point(*touch.pos)
 
     def on_touch_move(self, touch):
         if touch.grab_current is self:
-            dx, dy = touch.x - self._origin[0], touch.y - self._origin[1]
-            if not self.collide_point(*touch.pos) or dx * dx + dy * dy > dp(12) ** 2:
+            if not self._within_hold(touch):
                 self._cancel_hold()
             return True
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
         if touch.grab_current is self:
-            fired, pos = self._fired, touch.pos
+            # 只有计时器仍在等待时才是短按。已触发和已取消都不能再切换沙漏。
+            forward = (self._hold_event is not None and self._within_hold(touch)
+                       and not self._in_visible(self._origin) and not self._in_visible(touch.pos))
             self._cancel_hold()
             touch.ungrab(self)
             self._touch = None
-            self._fired = False
-            # 短按(没到 3 秒)且落点在**可见矩形之外** ⇒ 这一下不是给我们的, 还给画布。
-            if not fired and not self._in_visible(pos):
+            if forward:
                 self._forward_tap(touch)
             return True
         return super().on_touch_up(touch)
@@ -595,7 +574,6 @@ class BenchmarkHoldArea(Widget):
 
     def _held(self, _dt):
         self._hold_event = None
-        self._fired = True
         # LandLayer 在事件返回后会把 touch.pos 还原为屏幕坐标。
         if self._touch is not None:
             self._activate()
