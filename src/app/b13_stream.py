@@ -827,6 +827,193 @@ class HybridStream(StreamArea):
                 mesh.indices = []
 
 
+def grid_geometry(slots, ribbon):
+    if slots <= 0 or slots > 4096 or (ribbon and slots % 2):
+        raise ValueError('invalid fixed grid capacity')
+    corners = 1 if ribbon else 4
+    vertices = np.zeros((slots, corners, 4), np.float32)
+    vertices[:, :, 2] = np.arange(slots)[:, None]
+    if ribbon:
+        offsets, step = (0, 1, 3, 0, 3, 2), 2
+    else:
+        vertices[:, :, 3] = [0, 1, 2, 3]
+        offsets, step = (0, 1, 2, 0, 2, 3), 4
+    indices = (np.arange(0, slots*corners - (2 if ribbon else 0), step,
+                         dtype=np.uint16)[:, None] + np.array(offsets, np.uint16))
+    return vertices.ravel(), indices.ravel()
+
+
+_GRID_COMMON = """
+$HEADER$
+uniform sampler2D packet;
+uniform float row_step;
+uniform float live_count;
+varying float v_py;
+
+float read_word(vec2 uv, float offset) {
+    vec4 b = floor(texture2D(packet, uv + vec2(offset / 1024.0, 0.0)) * 255.0 + 0.5);
+    float exponent = mod(b.a, 128.0) * 2.0 + floor(b.b / 128.0);
+    if (exponent == 0.0) return 0.0;
+    float fraction = b.r + b.g * 256.0 + mod(b.b, 128.0) * 65536.0;
+    float direction = b.a >= 128.0 ? -1.0 : 1.0;
+    return direction * (1.0 + fraction / 8388608.0) * exp2(exponent - 127.0);
+}
+"""
+_GRID_BEGIN = """
+void main(void) {
+    frag_color = vec4(1.0);
+    tex_coord0 = vec2(0.0);
+    float slot = vTexCoords0.x;
+    if (slot >= live_count) {
+        gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+        return;
+    }
+    vec2 uv = vec2((mod(slot,128.0) * 8.0 + 0.5) / 1024.0,
+                   (floor(slot/128.0) + 0.5) * row_step);
+"""
+_GRID_END = """
+    v_py = xy.y;
+    gl_Position = projection_mat * modelview_mat * vec4(xy + vPosition, 0.0, 1.0);
+}
+"""
+_GRID_GRAIN = _GRID_COMMON + """
+varying vec2 v_local;
+varying vec3 v_grain;
+""" + _GRID_BEGIN + """
+    float sel = vTexCoords0.y;
+    float right = (sel == 1.0 || sel == 2.0) ? 2.0 : 0.0;
+    float top = sel >= 2.0 ? 2.0 : 0.0;
+    vec2 xy = vec2(read_word(uv, right), read_word(uv, top + 1.0));
+    v_local = vec2(right - 1.0, top - 1.0);
+    v_grain = vec3(read_word(uv,4.0), read_word(uv,5.0), read_word(uv,6.0));
+""" + _GRID_END
+_GRID_RIBBON = _GRID_COMMON + """
+varying vec2 v_uv;
+varying vec3 v_meta;
+""" + _GRID_BEGIN + """
+    vec2 xy = vec2(read_word(uv,0.0), read_word(uv,1.0));
+    v_uv = vec2(read_word(uv,2.0), read_word(uv,3.0));
+    v_meta = vec3(read_word(uv,4.0), read_word(uv,5.0), read_word(uv,6.0));
+""" + _GRID_END
+
+
+class _FixedBatch:
+    def __init__(self, slots, ribbon=False):
+        from kivy.graphics import BindTexture, Mesh, RenderContext
+        from kivy.graphics.texture import Texture
+
+        self.count = 0
+        height = (slots + 127) // 128
+        self.data = np.zeros((height * 128, 8), dtype='<f4')
+        self.raw = self.data.view(np.uint8).ravel()
+        self.texture = Texture.create(size=(1024, height), colorfmt='rgba')
+        self.texture.mag_filter = self.texture.min_filter = 'nearest'
+        self.texture.add_reload_observer(self.reload)
+        self.reload(self.texture)
+        self.ctx = ctx = RenderContext(use_parent_projection=True, use_parent_modelview=True)
+        ctx.shader.vs = _GRID_RIBBON if ribbon else _GRID_GRAIN
+        ctx.shader.fs = (RIBBON_FRAGMENT_SHADER if ribbon else GRAIN_FRAGMENT_SHADER)
+        if not ctx.shader.success:
+            raise RuntimeError('Fixed grid shader unavailable')
+        ctx['packet'] = 1
+        ctx['row_step'] = 1.0 / height
+        ctx['live_count'] = 0.
+        ctx['pigment'] = (0., 0., 0.)
+        if ribbon:
+            ctx['seed_offset'] = 0.
+            ctx['half_cells'] = 3.
+        self.vertices, self.indices = grid_geometry(slots, ribbon)
+        with ctx:
+            BindTexture(texture=self.texture, index=1)
+            self.mesh = Mesh(vertices=self.vertices, indices=self.indices, mode='triangles')
+
+    def reload(self, texture):
+        texture.blit_buffer(self.raw, colorfmt='rgba', bufferfmt='ubyte')
+
+    def publish(self, n, pigment):
+        if n:
+            rows = (n + 127) // 128
+            self.texture.blit_buffer(self.raw[:rows * 4096], size=(1024,rows),
+                                     colorfmt='rgba', bufferfmt='ubyte')
+            self.ctx['pigment'] = pigment
+        if self.count != n:
+            self.ctx['live_count'] = float(n)
+            self.count = n
+        if n:
+            self.ctx.flag_update()
+
+
+class FixedGpuStream(HybridStream):
+    """Static Kivy meshes with per-frame RGBA8 parameter textures."""
+
+    chunk = 4096
+
+    def __init__(self, widget):
+        from kivy.graphics import InstructionGroup
+        # Bypass HybridStream: no custom 4+3 vertex attributes on this path.
+        StreamArea.__init__(self, widget)
+        self.native_splashes = _native_splashes_available()
+        self.context = InstructionGroup()
+        self.ribbon = _FixedBatch(2 * RIBBON_ROWS, ribbon=True)
+        self.grain_ctx = InstructionGroup()
+        self.batches = []
+        self._add_batch()
+        self.context.add(self.ribbon.ctx)
+        self.context.add(self.grain_ctx)
+
+    def _add_batch(self):
+        batch = _FixedBatch(self.chunk)
+        self.batches.append(batch)
+        self.grain_ctx.add(batch.ctx)
+
+    def update(self, grains, surface_y, pigment, gap, ribbon_data=None,
+               seed_offset=0., grain_scale=1.):
+        cx, outlet, scale, mouth_half = self.jet
+        if ribbon_data is None:
+            self.ribbon.publish(0, pigment)
+        else:
+            z, centers, radii, fade, tex_v, lip = ribbon_data
+            self.ribbon.ctx['seed_offset'] = float(seed_offset)
+            self.ribbon.ctx['half_cells'] = float(max(3., mouth_half / (1.85 * max(.6, grain_scale))))
+            r = self.ribbon.data[:2*len(z)].reshape(-1,2,8)
+            r[:,:,1] = (outlet - scale*z)[:,None]
+            r[:,:,3] = tex_v[:,None]
+            r[:,:,4] = fade[:,None]
+            r[:,:,5] = lip[:,None]
+            for index, side in enumerate((-1.,1.)):
+                x = (cx + scale * (centers + side*radii)).astype(np.float32)
+                r[:,index,0] = x
+                r[:,index,2] = side
+                r[:,index,6] = np.interp(x, self.surface_x, surface_y)
+            self.ribbon.publish(2*len(z), pigment)
+
+        count = len(grains.x)
+        while count > len(self.batches)*self.chunk:
+            self._add_batch()
+        for i, batch in enumerate(self.batches):
+            first = i*self.chunk
+            n = max(0, min(self.chunk, count-first))
+            if n:
+                block = slice(first, first+n)
+                rx = np.maximum(1.05, scale*(grains.radius[block]+.45)).astype(np.float32)
+                st = 1. if grains.stretch is None else grains.stretch[block]
+                ry = (rx*st).astype(np.float32)
+                px = (cx + scale*grains.x[block]).astype(np.float32)
+                py = (outlet - scale*grains.depth[block]).astype(np.float32)
+                data = batch.data[:n]
+                data[:,0], data[:,1] = px-rx, py-ry
+                data[:,2], data[:,3] = px+rx, py+ry
+                data[:,4] = grains.tone[block]
+                data[:,5] = np.interp(px, self.surface_x, surface_y)
+                data[:,6] = grains.depth[block]
+            batch.publish(n, pigment)
+
+    def clear(self):
+        self.ribbon.publish(0, None)
+        for batch in self.batches:
+            batch.publish(0, None)
+
+
 class TextureStream(StreamArea):
     """Render the optical grain image via b13_raster for Adreno 840 safety."""
 
@@ -925,6 +1112,28 @@ def stream_for_renderer(renderer=None):
     return TextureStream if name == "adreno840" else HybridStream
 
 
+def _fixed_grid_supported():
+    from kivy.graphics.opengl import (
+        GL_MAX_TEXTURE_SIZE, GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, glGetIntegerv,
+    )
+    return (glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS)[0] >= 1
+            and glGetIntegerv(GL_MAX_TEXTURE_SIZE)[0] >= 1024)
+
+
+def _make_stream(widget, renderer):
+    if getattr(widget, "use_fixed_grid", False):
+        try:
+            if not _fixed_grid_supported():
+                raise RuntimeError("Fixed grid requires vertex texture sampling")
+            return FixedGpuStream(widget)
+        except Exception:
+            # A failed grid setup must not force the custom mesh on Adreno 840.
+            widget.use_fixed_grid = False
+            widget.grid_unavailable = True
+            logging.getLogger(__name__).warning("Fixed mesh unavailable; using auto", exc_info=True)
+    return stream_for_renderer(renderer)(widget)
+
+
 class LineStream(StreamArea):
     """Emergency Kivy Line fallback if custom GLSL compilation fails."""
 
@@ -991,6 +1200,9 @@ def install(widget_class):
             old_draw(w)
 
     def use_lines(w):
+        if getattr(w, "use_fixed_grid", False):
+            w.use_fixed_grid = False
+            w.grid_unavailable = True
         close_stream(w)
         if w._b13_mesh is not None:
             w.canvas.remove(w._b13_mesh.context)
@@ -1019,7 +1231,7 @@ def install(widget_class):
                 raise RuntimeError("forced B13 fallback")
             from kivy.graphics.opengl import GL_RENDERER, glGetString
 
-            stream = stream_for_renderer(glGetString(GL_RENDERER))(w)
+            stream = _make_stream(w, glGetString(GL_RENDERER))
             _birth_material()
             front = w._sand_flow_contexts[1] if w._sand_flow_contexts else w._splash_group
             w.canvas.insert(w.canvas.children.index(front), stream.context)

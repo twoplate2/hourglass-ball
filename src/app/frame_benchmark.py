@@ -226,7 +226,7 @@ def format_benchmark_report(results, cancelled=False):
             if diagnostic:
                 block += "\n" + diagnostic
             end_state = result.get("environment_end", {})
-            state_keys = ("refresh_hz", "thermal_status", "power_save")
+            state_keys = ("refresh_hz", "thermal_status", "power_save", "stream_renderer")
             if any(key in end_state for key in state_keys):
                 block += "\n结束状态: " + " ".join(
                     f"{key}={end_state.get(key, '--')}" for key in state_keys)

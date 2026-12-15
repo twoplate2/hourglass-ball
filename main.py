@@ -2877,6 +2877,8 @@ class HourglassWidget(Widget):
         self._sand_active = False
         self._opening_seed = None
         self._opening_worker = None
+        self.use_fixed_grid = False
+        self.grid_unavailable = False
         self._opening_job = None
         self._opening_draw_job = None
         self._opening_requested = False
@@ -4449,6 +4451,7 @@ class HourglassWidget(Widget):
             with open(config_path(), 'w', encoding='utf-8') as f:
                 json.dump({'duration': self.duration, 'color_name': color_name,
                            'sound_name': self.sound_name,
+                           'fixed_grid': self.use_fixed_grid,
                            # 沙体材质(隐藏菜单的浓度滑块)。存 mode+grain 而不是序号 ——
                            # 以后改名/换量程都不会让旧配置串到别的档。
                            'sand_mode': SAND_MATERIAL,
@@ -6268,6 +6271,18 @@ class HourglassWidget(Widget):
         if material is None:
             return False
         self.rebind_sand_material(material)     # ⚠️ 轻量绑定, 不重建画布
+        return True
+
+    def set_fixed_grid(self, enabled):
+        """Change the drawing backend without restarting or advancing the timer."""
+        if self.use_fixed_grid == enabled:
+            return False
+        self.use_fixed_grid = enabled
+        self.grid_unavailable = False
+        if self._geom_ready:
+            self._render_colors = None
+            self._build_dynamic_canvas()
+            self.redraw()
         return True
 
     def set_rough_level(self, label):
@@ -8632,6 +8647,7 @@ class HourglassApp(App):
 
         self.hourglass = HourglassWidget(size_hint=(1, 1))
         cfg = self.hourglass.load_config()
+        self.hourglass.use_fixed_grid = cfg.get("fixed_grid") is True
         if isinstance(cfg.get('duration'), (int, float)) and cfg['duration'] > 0:
             self.hourglass.duration = cfg['duration']
             # ⚠️ **尺寸还没出来就别建** —— `build()` 跑的时候布局还没跑, Widget 还是 Kivy 的
@@ -9273,7 +9289,19 @@ class HourglassApp(App):
             current_rough_level(), pick_rough,
             fmt=lambda lb: "约 %.1f 像素" % (_rough_level(lb) * 2 * 445.63))
         _mid(rough_box)
-        self._dev_level_btns = {"grain": grain_btns, "rough": rough_btns}
+        def grid_selection():
+            return "固定网格" if getattr(hg, "use_fixed_grid", False) else "自动"
+
+        def pick_stream(label):
+            if hg.set_fixed_grid(label == "固定网格"):
+                refresh_stream(grid_selection())
+                hg.save_config(self._selected_color_name())
+
+        stream_box, refresh_stream, stream_btns = make_levels(
+            "沙柱绘制", ("自动", "固定网格"), grid_selection(), pick_stream,
+            fmt=lambda _label: ("固定网格不可用" if getattr(hg, "grid_unavailable", False) else ""))
+        _mid(stream_box)
+        self._dev_level_btns = {"grain": grain_btns, "rough": rough_btns, "stream": stream_btns}
 
         _mid(Widget(size_hint=(1, None), height=dp(6)))
         bench = Button(text="性能测试", font_size=sp(16), bold=True, background_normal="",
@@ -9315,7 +9343,7 @@ class HourglassApp(App):
         popup.bind(on_dismiss=finish_preview)
         # 高度跟着内容长(同周期/音效弹窗那条已跑过真机的链路)
         # ================= F2: 两种结构, 按"装不装得下"选(同周期弹窗) =================
-        # 本菜单自然高 **422dp**; 窄盒(长边 < 422dp, 分屏/自由窗口)里「确定」会被推出屏外。
+        # 按控件计算菜单高度，避免分屏或小窗口中的「确定」按钮超出屏幕。
         #  ① 装得下 ⇒ **原结构一字不改**(逐像素 0 差异); ② 装不下 ⇒ 中段滚动 + footer 钉底。
         # 为什么必须分两种结构(不能一律套 ScrollView)见周期弹窗那段长注释。
         natural = (sum(w.height for w in mid_widgets) + content.spacing * len(mid_widgets)

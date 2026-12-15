@@ -641,5 +641,95 @@ class B13StreamTests(unittest.TestCase):
         self.assertLess(areas[1], areas[0] * .65)
 
 
+class GridTests(unittest.TestCase):
+    def test_15_first_then_grow_shrink_and_reload(self):
+        import numpy as np
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import b13_stream as stream
+        from b13_stream import FixedGpuStream
+        gfx = MagicMock()
+        tex = MagicMock()
+        tex.Texture.create.side_effect = lambda **kw: MagicMock()
+        meshes = []
+
+        def make(**kwargs):
+            self.assertNotIn('fmt', kwargs)
+            mesh = SimpleNamespace(**kwargs)
+            meshes.append((mesh, mesh.vertices.copy(), mesh.indices.copy()))
+            return mesh
+
+        gfx.Mesh.side_effect = make
+        w = SimpleNamespace(_R_inner=stream.REFERENCE_RADIUS, _cx=220.,
+            _lower_y_c=211., _lower_sand_bot=2., _neck_y=460.,
+            _taper={'y_bot': 485., 't_in': 24.})
+        with patch.dict(sys.modules, {'kivy.graphics': gfx, 'kivy.graphics.texture': tex}):
+            r = FixedGpuStream(w)
+            surface = np.linspace(2., 9., len(r.surface_x))
+            pigment = (.8, .65, .4)
+            for n in (15, 1, 4095, 4096, 4097, 8193, 12, 0, 15):
+                particles = stream.Grains(np.arange(n), np.linspace(-4., 5., n),
+                    np.linspace(2., 48., n), np.full(n, .8), np.linspace(-1., 1., n))
+                r.update(particles, surface, pigment, 400.)
+                self.assertEqual(sum(b.count for b in r.batches), n)
+                self.assertEqual(r.ribbon.count, 0)
+                if n:
+                    first = r.batches[0].data[0]
+                    np.testing.assert_array_equal(first[:4],
+                        np.array([214.75,431.75,217.25,434.25], dtype='f'))
+                    self.assertEqual(first[4], -1)
+                    self.assertAlmostEqual(first[5], np.interp(216., r.surface_x, surface), places=5)
+                    b = r.batches[0]
+                    b.reload(b.texture)
+                    self.assertEqual(b.texture.blit_buffer.call_args.args[0].nbytes, b.data.nbytes)
+            for mesh, vertices, indices in meshes:
+                self.assertEqual(len(vertices) % 4, 0)
+                self.assertLess(max(indices), len(vertices)//4)
+                self.assertEqual(indices.dtype, np.uint16)
+                self.assertEqual(vertices.dtype, np.float32)
+                np.testing.assert_array_equal(mesh.vertices, vertices)
+                np.testing.assert_array_equal(mesh.indices, indices)
+            r.clear()
+            self.assertEqual(sum(b.count for b in r.batches), 0)
+
+    def test_grain_mesh_layout_is_immutable_and_standard(self):
+        import numpy as np
+        import b13_stream as stream
+        from b13_stream import grid_geometry
+        v, inds = grid_geometry(4096, False)
+        np.testing.assert_array_equal(inds[:6], [0, 1, 2, 0, 2, 3])
+        np.testing.assert_array_equal(v.reshape(-1,4)[:4,3], [0,1,2,3])
+        self.assertEqual(max(inds), 16383)
+        v, inds = grid_geometry(2*stream.RIBBON_ROWS, True)
+        self.assertEqual(len(inds), (stream.RIBBON_ROWS-1)*6)
+        self.assertEqual(max(inds), 2*stream.RIBBON_ROWS-1)
+
+    def test_auto_and_opt_in_binding(self):
+        import b13_stream as stream
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        w = SimpleNamespace()
+        with patch.object(stream, '_fixed_grid_supported', return_value=True) as supported, \
+                patch.object(stream, 'TextureStream', return_value='texture'), \
+                patch.object(stream, 'HybridStream', return_value='legacy'), \
+                patch.object(stream, 'FixedGpuStream', return_value='grid') as fixed:
+            self.assertEqual(stream._make_stream(w, b'Adreno (TM) 840'), 'texture')
+            self.assertEqual(stream._make_stream(w, b'Adreno (TM) 740'), 'legacy')
+            self.assertFalse(fixed.called)
+            w.use_fixed_grid = True
+            self.assertEqual(stream._make_stream(w, b'Adreno (TM) 840'), 'grid')
+            fixed.side_effect = RuntimeError('shader not supported')
+            with self.assertLogs('b13_stream', level='WARNING'):
+                self.assertEqual(stream._make_stream(w, b'Adreno (TM) 840'), 'texture')
+            self.assertFalse(w.use_fixed_grid)
+            self.assertTrue(w.grid_unavailable)
+            w.use_fixed_grid = True
+            supported.return_value = False
+            fixed.reset_mock()
+            with self.assertLogs('b13_stream', level='WARNING'):
+                self.assertEqual(stream._make_stream(w, b'Adreno (TM) 840'), 'texture')
+            fixed.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

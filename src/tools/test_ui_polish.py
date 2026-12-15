@@ -348,6 +348,29 @@ class UIPolishTests(unittest.TestCase):
             app._open_dev_menu()
         return app, hg, clock
 
+    def test_grid_choice_rebuilds_only_on_change_and_preserves_run(self):
+        app, hg, _ = self.open_settings()
+        hg.use_fixed_grid = False
+        hg._geom_ready = True
+        hg._build_dynamic_canvas = Mock()
+        hg.redraw = Mock()
+        hg.set_fixed_grid = MethodType(method("HourglassWidget", "set_fixed_grid"), hg)
+        buttons = app._dev_level_btns["stream"]
+        before = hg.elapsed, hg.duration, hg.running, deepcopy(hg.particles), deepcopy(hg.splashes)
+        buttons["自动"].trigger("on_press")
+        hg.save_config.assert_not_called()
+        buttons["固定网格"].trigger("on_press")
+        self.assertTrue(hg.use_fixed_grid)
+        hg._build_dynamic_canvas.assert_called_once()
+        hg.redraw.assert_called_once()
+        hg.save_config.assert_called_once_with("金沙")
+        buttons["固定网格"].trigger("on_press")
+        hg._build_dynamic_canvas.assert_called_once()
+        buttons["自动"].trigger("on_press")
+        self.assertFalse(hg.use_fixed_grid)
+        self.assertEqual(hg._build_dynamic_canvas.call_count, 2)
+        self.assertEqual(before, (hg.elapsed, hg.duration, hg.running, hg.particles, hg.splashes))
+
     def test_settings_confirm_restores_pause_preview_and_reopens_cleanly(self):
         app, hg, _clock = self.open_settings()
         self.assertTrue(app._dev_popup.opened)
