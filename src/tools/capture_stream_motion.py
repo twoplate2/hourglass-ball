@@ -50,9 +50,11 @@ def capture(args):
             sys.path[:0]=[str(args.runtime/"src/app"),str(args.runtime/"src"),str(args.runtime)]
             if args.b13_path:
                 import b13_stream
-                renderer = (b13_stream.TextureStream if args.b13_path == "texture"
-                            else b13_stream.HybridStream)
-                b13_stream.stream_for_renderer = lambda _gpu: renderer
+                renderer = {"fixed": b13_stream.FixedGpuStream,
+                            "texture": b13_stream.TextureStream,
+                            "hybrid": b13_stream.HybridStream}[args.b13_path]
+                if args.b13_path != "fixed":
+                    b13_stream.stream_for_renderer = lambda _gpu: renderer
             game=load_module("motion_runtime",args.runtime/"main.py")
             now=[helper.EPOCH]
             class FakeTime:
@@ -70,6 +72,8 @@ def capture(args):
             pending=getattr(w,"_geom_pending",None)
             if pending:pending.cancel();w._geom_pending=None
             w.completion_enabled=False
+            if args.b13_path == "fixed":
+                w.set_fixed_grid(True)
             w._rebuild_height_table()
             w.set_grain_level(str(args.grain));w.set_duration(args.period);w.reset();w._rebuild_height_table()
             name,base,dark,light=game.SAND_PRESETS[args.color]
@@ -106,7 +110,7 @@ def capture(args):
                 raise RuntimeError("Opening seed did not take effect")
             if args.b13_path:
                 report["b13_path"] = type(w._b13_mesh).__name__
-                if not isinstance(w._b13_mesh, renderer):
+                if type(w._b13_mesh) is not renderer:
                     raise RuntimeError("Requested B13 path was not used")
             logical=0.0
             def advance(target_time):
@@ -151,6 +155,8 @@ def capture(args):
                 report["dimensions"]=[crop[2]-crop[0],crop[3]-crop[1]]
             for i in range(report["expected_frames"]):
                 t=args.start+i/args.fps;advance(t);w.redraw()
+                if args.b13_path and w._bore_color.a != float(w.get_remaining() <= .001):
+                    raise RuntimeError(f"Glass marks disagree with timer at {t:.6f}s")
                 if trace:assert_particle_meshes(w)
                 hidden=native_hidden_check(Window,Config)
                 fbo.add(w.canvas)
@@ -171,7 +177,7 @@ def capture(args):
                     draw_state=dict(getattr(w,"_short_flow_state",{}))))
                 if hasattr(w, "sand_transfer_state"):
                     report["frames"][-1]["transfer"] = w.sand_transfer_state()
-                if args.b13_path and not isinstance(w._b13_mesh, renderer):
+                if args.b13_path and type(w._b13_mesh) is not renderer:
                     raise RuntimeError("B13 path changed during capture")
                 if args.volume_audit:
                     frame = report["frames"][-1]
@@ -253,7 +259,7 @@ if __name__=="__main__":
     p.add_argument("--stream-mask",action="store_true",help="Also capture the actual short context alone at every same-state frame")
     p.add_argument("--benchmark",action="store_true")
     p.add_argument("--seed", type=int, help="Set both the opening seed and random streams")
-    p.add_argument("--b13-path", choices=("texture", "hybrid"), help="Select the PC B13 renderer")
+    p.add_argument("--b13-path", choices=("texture", "hybrid", "fixed"), help="Select the PC B13 renderer")
     p.add_argument("--volume-audit", action="store_true",
                    help="Save mass samples and same-clock post-deadline frames without the stream")
     args=p.parse_args();args.runtime=args.runtime.resolve();args.output=args.output.resolve()

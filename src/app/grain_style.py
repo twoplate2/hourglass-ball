@@ -40,6 +40,22 @@ def time_scale_for_duration(duration):
     return 1.0 + 1.72 * (u ** 2) + 3.35 * (u ** 8)
 
 
+def neck_texture_ratio(duration, radius):
+    """Match packed detail to the first exposed grain row, in canvas pixels.
+
+    The covered strip ends two pixels below the lip. Sample just beyond it.
+    Only slow the reservoir, never accelerate it for a short preset.
+    """
+    depth = 3. * B13_REFERENCE_RADIUS / radius
+    speed = time_scale_for_duration(duration) * math.sqrt(
+        STREAM_RELEASE_SPEED**2 + 2. * STREAM_GRAVITY * depth)
+    ratio = min(1., speed / B13_TEXTURE_SPEED)
+    # At small velocity differences the visible front and the discrete
+    # centre grain may trade places. Fade out the correction in that range.
+    close = _unit_interval((ratio - .72) / .18)
+    return ratio + (1. - ratio) * close * close * (3. - 2. * close)
+
+
 def stream_core_width_ratio(depth):
     """Gravity-accelerated vena-contracta width ratio w_core(z) in (0.64, 1.0]."""
     if _np is not None and getattr(depth, "ndim", 0):

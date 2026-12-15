@@ -39,7 +39,7 @@ class CapacityTests(unittest.TestCase):
             for seconds in (1, 5, 50, 600, 60000):
                 neck = glass(*size, seconds)
                 top = math.inf
-                for depth in np.linspace(.999, .001, 100):
+                for depth in np.r_[np.linspace(2.5, 1., 151), np.linspace(.999, .001, 100)]:
                     fraction = depth * neck.radii[0]**3 / neck.capacity
                     layer = neck.draining_layer(fraction)
                     self.assertLess(layer[0][1], top)
@@ -50,6 +50,15 @@ class CapacityTests(unittest.TestCase):
                     volume = math.fsum((u-v)*(a*a+a*b+b*b)/3.
                                        for (a,u), (b,v) in zip(layer, layer[1:]))
                     self.assertAlmostEqual(volume / neck.capacity, fraction, places=12)
+
+    def test_tail_is_already_rounding_before_the_last_layer_is_exposed(self):
+        for period in (5, 15, 50):
+            neck = glass(464, 860, period)
+            a = neck.radii[0]
+            for depth in (.85, .70, .55):
+                side = neck.draining_layer(depth * a**3 / neck.capacity)
+                # A flat top as wide as the exit reads as a horizontal bar.
+                self.assertLess(side[0][0], .72 * side[-1][0], (period, depth))
 
     def test_existing_room_and_short_oversupply(self):
         for w,h,t in [(464,860,1),(464,860,2),(360,820,4),(400,875,5),(320,800,7)]:

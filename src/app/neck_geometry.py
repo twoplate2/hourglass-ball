@@ -128,10 +128,13 @@ class SandNeck:
         a = self.radii[0]
         q = remaining * self.capacity
         fraction = q / (a**3)
-        if fraction >= 1. or q <= 0.:
+        if fraction >= 2.4 or q <= 0.:
             return layer
-        blend = .80 * (1. - fraction)
-        width = fraction**.27
+        # Round the upper rim before a full-width flat cap can form.
+        # Work relative to each wall sample, never expand the mouth. Solve
+        # height below from the unchanged volume, including the loose edge.
+        blend = (1. - fraction / 2.4)**1.30
+        width = min(1., fraction**.27)
         top = layer[0][1] - self.outlet
         rows = []
         j = 0
@@ -144,7 +147,7 @@ class SandNeck:
             x0, y0 = layer[j]
             x1, y1 = layer[j+1]
             wall = x0 + (x1-x0) * (y0-y) / max(1.e-12, y0-y1)
-            radius = a * width * math.sqrt(max(0., 1. - u*u))
+            radius = wall * width * math.sqrt(max(0., 1. - u*u))
             rows.append((wall + (radius-wall) * blend, u))
         integral = math.fsum((u-v) * (x*x + x*y + y*y) / 3.
                              for (x,u), (y,v) in zip(rows, rows[1:]))
@@ -157,15 +160,12 @@ class SandNeck:
         i = max(0, min(bisect_right(self.volumes, volume) - 1, len(self.radii) - 2))
         a, b = self.radii[i:i + 2]
         h = self.heights[i + 1] - self.heights[i]
-        lo, hi = 0.0, 1.0
-        for _ in range(16):
-            u = 0.5 * (lo + hi)
-            r = a + (b - a) * u
-            if self.volumes[i] + h * u * (a * a + a * r + r * r) / 3.0 < volume:
-                lo = u
-            else:
-                hi = u
-        u = 0.5 * (lo + hi)
+        # Invert the partial frustum exactly. Its radius cubed is linear in
+        # volume. Recover height via the area sum to avoid subtracting two
+        # almost equal radii in nearly vertical sections.
+        v = max(0., volume - self.volumes[i]) / h if h > 0. else 0.
+        r = (a**3 + 3. * (b - a) * v)**(1. / 3.)
+        u = min(1., 3. * v / (a*a + a*r + r*r))
         return [(a + (b - a) * u, self.heights[i] + h * u)] + [
             (self.radii[j], self.heights[j]) for j in range(i, -1, -1)
         ]

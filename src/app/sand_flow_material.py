@@ -327,6 +327,7 @@ float clump_field(vec2 p, float warp) {
 """
 
 FRAGMENT_SHADER = GRAIN_FRAGMENT_HEADER + """
+uniform float sand_lip_ratio;
 uniform vec4 sand_channel;   // throat / join radii, straight inlet / Bezier control heights (px)
 uniform vec4 sand_reservoir; // surface level, dip, half-width (in diameters), equatorial Q/A relative to lip
 uniform vec4 sand_transport; // bounded phase, lip travel per cycle, free-surface speed / lip, volume travel
@@ -365,6 +366,10 @@ vec2 reservoir_velocity(vec2 position) {
     // moving grains into the tube over the lower shoulder instead of its last pixel.
     float approach = 1.0 - smoothstep(0.0, .45, (y - sand_channel.z) / radius);
     mean = mix(mean, 1.0, approach*approach);
+    // Follow the visible jet just below the overlap. Preserve the direction
+    // and the relative lane speeds. Ease out before the upper free surface.
+    float join = 1.0 - smoothstep(.11, .58, (y - sand_channel.z) / radius);
+    mean /= 1.0 + join * mean * (1.0 / sand_lip_ratio - 1.0);
     float slip = mix(1.0 - .09*lane*lane, 1.0 + .22*(1.0-2.0*lane*lane),
                      smoothstep(0.0, .32, area));
     float vertical = mean * slip;
@@ -590,7 +595,11 @@ void main(void) {
                     nearest = min(nearest, length(p - site) + .25 * clump_hash(cell + 31.0));
                 }
             }
-            float last = clamp(.73 * nearest + .055 * detail + .12 * radial * radial, .14, .94);
+            float foot = 1.0 - smoothstep(0.0, .65 * sand_tail.z,
+                                           sand_position.y - sand_channel.z);
+            float edge = radial * radial;
+            float last = clamp(.73 * nearest + .055 * detail + .12 * edge
+                               + .34 * foot * (edge - .18), .14, .94);
             coverage *= smoothstep(last - .06, last + .06, sand_neck_fill);
         }
     }
@@ -882,6 +891,7 @@ class SandFlowContext(RenderContext):
         if not self.shader.success:
             raise RuntimeError("sand flow shader failed to compile")
         self["sand_geometry"] = tuple(map(float, geometry))
+        self["sand_lip_ratio"] = 1.0
         self["sand_channel"] = (0.0, 0.0, 0.0, 0.0)
         self["sand_reservoir"] = (1.0, 0.0, 0.0, 0.0)
         self["sand_transport"] = (0.0, 1.0, 0.0, 0.0)

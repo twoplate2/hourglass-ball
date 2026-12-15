@@ -6981,8 +6981,11 @@ class HourglassWidget(Widget):
                 if FLOW_RENDERER == "b13":
                     channel = (self._taper["t_in"], self._taper["in_pts"][0][0],
                                self._taper["y_bot"], self._taper["in_control_y"])
+                    from grain_style import neck_texture_ratio
+                    lip_ratio = neck_texture_ratio(self.duration, Ri)
                     for context in (upper_flow, neck_flow):
                         context["sand_channel"] = channel
+                        context["sand_lip_ratio"] = lip_ratio
                 # 下球沙体也走同一条 GPU 材质管线(标记 moundflowall, 默认关)。
                 # 实测: 上球那张 Rectangle 在 upper_flow 里(走着色器), 下球那张挂在
                 # self.canvas 上(普通贴图) —— 两者在**沙堆锥顶那一行**硬接, 一边 GPU
@@ -7456,8 +7459,17 @@ class HourglassWidget(Widget):
                 # As the last layer thins, expose individual moving sites.
                 half = self._taper["t_in"]
                 depth = (mean_top - outlet) / half
-                neck_fill *= min(1., .25 + .50 * depth)
+                # The domed free surface is taller than a flat layer of
+                # equal mass. Use the equivalent packed depth for exposure,
+                # so lifting the centre doesn't create a solid cap at the lip.
+                packed = self._sand_neck.capacity * self._sand_neck.charged_volume_ratio
+                unreleased = 1. - self._released_fraction_at(self._supply_elapsed)
+                packed_depth = unreleased * packed / half**3
+                neck_fill *= min(1., .25 + .50 * min(depth, packed_depth))
                 amplitude = min(1.6 * grain_px, .35 * (mean_top-outlet))
+                # A shrinking round cap needs its own top vertices. Reducing
+                # the cutout keeps the shader from slicing off the curved tip.
+                amplitude *= min(1., max(.08, depth - .75))
             if amplitude > 0.0:
                 # Enlarge only the draw bound; the shader cuts a zero-mean grain front.
                 tail_front = (mean_top, amplitude, self._taper["t_in"])

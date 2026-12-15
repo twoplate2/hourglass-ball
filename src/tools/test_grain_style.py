@@ -77,6 +77,75 @@ def real_update_flow():
     return namespace["update_flow"]
 
 
+class NeckMotionTests(unittest.TestCase):
+    def test_moving_marks_distinguish_a_velocity_step_from_a_texture_reset(self):
+        from check_neck_motion import displacement
+        import numpy as np
+        rng = np.random.default_rng(203)
+        noise = rng.standard_normal((512, 24))
+        t = np.arange(64)[:, None]
+        y = np.arange(80)[None, :]
+        for divisor in (1, 2):
+            field = noise[(y - 2*t) % 512]
+            field[:, 40:] = noise[(y[:, 40:] - (2//divisor)*t) % 512]
+            above = displacement(field, 20, 2)
+            below = displacement(field, 45, 2)
+            self.assertAlmostEqual(above[0], 4., delta=.04)
+            self.assertAlmostEqual(below[0], 4./divisor, delta=.04)
+            if divisor == 1:
+                self.assertGreater(displacement(field, 38, 2)[1], .99)
+                field[:, 40:] = rng.standard_normal((512, 24))[(y[:, 40:] - 2*t) % 512]
+                self.assertAlmostEqual(displacement(field, 45, 2)[0], 4., delta=.04)
+                self.assertLess(displacement(field, 38, 2)[1], .4)
+        with self.assertRaises(ValueError):
+            displacement(np.zeros((40, 60, 16)), 10, 2)
+
+    def test_gold_bar_between_grains_is_flagged_even_in_one_frame(self):
+        from check_neck_motion import gold_bars
+        import numpy as np
+        bg = [234, 243, 248]
+        gold = [212, 164, 93]
+        image = np.full((90, 120, 3), bg, dtype=np.uint8)
+        image[:, 57:63] = gold
+        image[20:22, 10:110:3] = gold
+        image[70:] = gold
+        self.assertEqual(gold_bars(image, 20), [])
+        image[41:44, 20:100] = gold
+        self.assertEqual(gold_bars(image, 20), [(41, 3)])
+        image[41:44, 20:100] = bg
+        self.assertEqual(gold_bars(image, 20), [])
+
+    def test_velocity_step_is_visible_when_shading_is_constant(self):
+        from check_neck_motion import sample_speeds
+        import numpy as np
+        noise = np.random.default_rng(26).normal(size=(256, 30))
+        y, t = np.arange(96)[None, :], np.arange(80)[:, None]
+        grain = noise[(y - 2*t) % len(noise)]
+        speeds = sample_speeds(grain, 48, 300., 120)
+        np.testing.assert_allclose(speeds, 240., rtol=.015)
+        grain[:, 48:] = noise[(y[:, 48:] - t) % len(noise)]
+        upper, lower = np.median(sample_speeds(grain, 48, 300., 120), axis=1)
+        self.assertGreater(upper / lower, 1.9)
+        with self.assertRaises(ValueError):
+            sample_speeds(grain * 0., 48, 300., 120)
+
+    def test_neck_texture_meets_the_first_visible_grains_without_speeding_up(self):
+        import grain_style as style
+        speed = style.neck_texture_ratio
+        for radius in (90., 195., 310., 469., 580.):
+            self.assertEqual(speed(1., radius), 1.)
+            for period in (1, 2, 3, 4, 5, 8, 9.99, 10, 15, 50, 600, 360000):
+                law = style.hourglass_transit(period, 25.)
+                depth = 3. * style.B13_REFERENCE_RADIUS / radius
+                target = min(style.B13_TEXTURE_SPEED, law.speed_at(law.age_at(depth)))
+                factor = speed(period, radius)
+                self.assertTrue(0. < factor <= 1.)
+                self.assertAlmostEqual(style.B13_TEXTURE_SPEED * factor, target, delta=target*.15)
+                self.assertAlmostEqual(factor, speed(period+.00001, radius), delta=.0001)
+        self.assertGreater(speed(5., 195.), speed(5., 469.))
+        self.assertGreater(speed(5., 469.), speed(50., 469.))
+
+
 class NeckLightTests(unittest.TestCase):
     def test_outlet_texture_can_break_even_at_equal_mean_brightness(self):
         import numpy as np
