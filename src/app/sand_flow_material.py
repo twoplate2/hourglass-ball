@@ -396,8 +396,13 @@ void main(void) {
     float skin = 0.0;
     float quiet = 0.0;
     float surface = 1.0;
-    bool reservoir_flow = sand_channel.x > 0.0 && sand_up_scroll < 0.0
-                       && (sand_free.x <= 0.0 || sand_position.y >= sand_free.x);
+    bool outlet_join = sand_outlet_join.x > 0.0 && sand_outlet_join.y > 0.0
+                      && sand_position.y < sand_outlet_join.x;
+    // The neck still covers the start of the particle stream here. Keep its
+    // moving texture through the existing overlap, including its last row.
+    bool carry_neck = outlet_join && sand_channel.x > 0.0 && sand_neck_fill >= 1.0;
+    bool free_flow = sand_free.x > 0.0 && sand_position.y < sand_free.x && !carry_neck;
+    bool reservoir_flow = sand_channel.x > 0.0 && sand_up_scroll < 0.0 && !free_flow;
     if (reservoir_flow) {
         vec2 bulk = reservoir_velocity(sand_position);
         float lane = (uv.x - .5) / max(.0001, sand_reservoir.z);
@@ -425,7 +430,7 @@ void main(void) {
     // 供下方的颜色、边缘与孔隙共同取样。
     float mat_y = uv.y;       // 出口以下会被换成材料坐标
     float free_here = 0.0;
-    if (sand_free.x > 0.0 && sand_position.y < sand_free.x) {
+    if (free_flow) {
         float depth_px = sand_free.x - sand_position.y;
         // 自由段滚动按下落方向积累位移。
         if (sand_free_vscroll > 0.0) {
@@ -464,7 +469,7 @@ void main(void) {
     }
     float jitter = 0.2 * sin(from_mouth.x * 3.1 + from_mouth.y * 5.2);
     // 上球的滚动模式由 sand_up_scroll 选择。
-    float free_s = (sand_free.x > 0.0 && sand_position.y < sand_free.x) ? 1.0 : 0.0;
+    float free_s = free_flow ? 1.0 : 0.0;
     float up_static = (sand_adv_cont > 0.0 && sand_up_scroll == 0.0
                        && free_s < 0.5) ? 1.0 : 0.0;
     float t = (up_static > 0.5 ? 0.0 : sand_clock) + jitter;
@@ -472,11 +477,9 @@ void main(void) {
     float a = fract(t);
     float b = fract(t + 0.5);
     // 平流的时间项保持连续。
-    float adv = (sand_adv_cont > 0.0
-                 && sand_free.x > 0.0 && sand_position.y < sand_free.x) ? sand_clock : a;
+    float adv = (sand_adv_cont > 0.0 && free_flow) ? sand_clock : a;
     // 连续相位使用全局时钟，避免空间抖动形成接缝。
-    float sec = (sand_adv_cont > 0.0
-                 && sand_free.x > 0.0 && sand_position.y < sand_free.x) ? 0.0 : 1.0;
+    float sec = (sand_adv_cont > 0.0 && free_flow) ? 0.0 : 1.0;
     float delta = luma(texture2D(texture0, fract(uv)).rgb) - luma(sand_base);
     float wa = 1.0 - abs(1.0 - 2.0 * a);
     float wb = 1.0 - wa;
@@ -544,9 +547,22 @@ void main(void) {
     //    加进去会被**裁掉**(实测 amp=0.18 只改 2 级、amp=2.0 也只 20 级且看不出形状)。
     //    ⇒ 它按物理该是**密度**变化: 改成去调制 `coverage`(见下面自由段那一处)。
     vec2 luv = (sand_wrap_light > 0.0) ? vec2(uv.x, fract(uv.y)) : uv;
+    // Sampling repeats at the pole, but lighting must not wrap from 0 to 1.
+    float neck_progress = 0.0;
+    if (sand_wrap_light > 0.0 && sand_channel.x > 0.0 && uv.y < 0.0) {
+        float neck_span = max(1.0, sand_geometry.z - sand_channel.z);
+        neck_progress = smoothstep(0.0, neck_span, sand_geometry.z - sand_position.y);
+        luv.y = 0.0;
+    }
     float tone = clamp(lighting(luv) + detail, -1.0, 1.0);
     vec3 target = tone >= 0.0 ? sand_light : sand_dark;
     vec3 flowing = grain_tone_color(detail, lighting(luv));
+    if (neck_progress > 0.0) {
+        // Match the jet's pigment, retaining the moving neck grain pattern.
+        vec3 pigment = max(vec3(0.0), sand_base - vec3(1.0, 1.0, 0.0) / 255.0);
+        vec3 contrast = 0.5 * (sand_light - sand_dark);
+        flowing = mix(flowing, pigment + contrast * clamp(detail, -1.0, 1.0), neck_progress);
+    }
     float coverage = 1.0;
     if (sand_tail.y > 0.0) {
         float u = 0.5 + (sand_position.x - sand_geometry.x) / (2.0 * sand_tail.z);
@@ -579,7 +595,7 @@ void main(void) {
         }
     }
     float tail_coverage = coverage;
-    if (sand_free.x > 0.0 && sand_position.y < sand_free.x) {
+    if (free_flow) {
         float u = 0.5 + (sand_position.x - sand_geometry.x) / (2.0 * sand_free.z);
         // 边缘噪声沿纵向平流。
         vec2 euv = vec2(0.5 + (sand_position.x - sand_geometry.x) / diameter,
@@ -658,8 +674,6 @@ void main(void) {
             coverage *= mix(1.0, solid, clamp(max(rim * fr, wide * fr), 0.0, 1.0));
         }
     }
-    bool outlet_join = sand_outlet_join.x > 0.0 && sand_outlet_join.y > 0.0
-                      && sand_position.y < sand_outlet_join.x;
     if (outlet_join) {
         // Retire just the existing overlap, with the upstream colour intact.
         // The particle alpha stays unchanged: two complementary fades would

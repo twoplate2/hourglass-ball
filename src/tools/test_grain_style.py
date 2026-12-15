@@ -77,6 +77,32 @@ def real_update_flow():
     return namespace["update_flow"]
 
 
+class NeckLightTests(unittest.TestCase):
+    def test_outlet_texture_can_break_even_at_equal_mean_brightness(self):
+        import numpy as np
+        from check_neck_lighting import outlet_continuity
+        signal = np.tile([-2., 2., -2., 2.], 15)
+        strip = np.full((60, 8, 4), 140.) + signal[:, None, None]
+        self.assertEqual(outlet_continuity(strip), (0., 1., 1.))
+        strip[:, 4:] = 140. + np.tile([-2., -2., 2., 2.], 15)[:, None, None]
+        self.assertEqual(outlet_continuity(strip), (0., 1., 0.))
+        with self.assertRaises(ValueError):
+            outlet_continuity(np.ones_like(strip))
+
+    def test_fixed_line_survives_averaging_but_moving_texture_does_not(self):
+        from check_neck_lighting import measure
+        moving = [[140 + (i + j) % 5 for j in range(8)] for i in range(60)]
+        self.assertAlmostEqual(measure(moving), 0.)
+        for boundary in (3, 4, 5):
+            stepped = [[v + 3.6 * (j >= boundary) for j, v in enumerate(row)]
+                       for row in moving]
+            self.assertAlmostEqual(measure(stepped), 3.6)
+        with self.assertRaises(ValueError):
+            measure(moving[:1])
+        with self.assertRaises(ValueError):
+            measure([moving[0]] * 60)
+
+
 class CoarseFlowTests(unittest.TestCase):
     def test_sand_accelerates_inside_the_neck_before_free_fall(self):
         release = style_function("neck_release_motion")
