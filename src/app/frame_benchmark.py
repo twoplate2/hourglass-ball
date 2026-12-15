@@ -22,7 +22,7 @@ from kivy.utils import platform as runtime_platform
 
 
 PERIODS = (1, 5, 15)
-REPORT_REVISION = 3
+REPORT_REVISION = 4
 TAIL_MIN_FRAMES = 5     # "1% low" 至少平均这么多帧 —— 见 frame_statistics 里的说明
 # 🔴 **两轮之间的静置**(2026-10-06 用户: 「性能测试的时候, **等沙子彻底流动完成后的 1 秒
 #    之后**再进行下一次测试」)。
@@ -158,6 +158,19 @@ def format_frame_diagnostics(result):
             ("物理", "physics_ms"), ("图元", "update_draw_ms"),
             ("Canvas", "canvas_ms"), ("前次Swap", "previous_swap_ms")))]
     if trace:
+        if "startup_sound_call_ms" in trace[0]:
+            first = trace[0]
+            line = (f"首帧 {first['frame_ms']:.2f} ms，准备 {first['startup_setup_ms']:.2f} ms，"
+                    f"声音调用 {first['startup_sound_call_ms']:.2f} ms")
+            if "startup_to_physics_ms" in first:
+                line += (f"，返回至物理 {first['startup_to_physics_ms']:.2f} ms，"
+                         f"物理开始至提交 {first['startup_physics_to_flip_ms']:.2f} ms")
+            lines.append(line)
+            if "startup_track_play_ms" in first:
+                lines.append("声音调用分项(ms) " + " / ".join(
+                    f"{label} {first['startup_track_' + key + '_ms']:.2f}"
+                    for label, key in (("重载", "reload"), ("定位", "seek"),
+                                       ("循环", "loop"), ("播放", "play"))))
         peak = max(frame.get("particles", 0) for frame in trace)
         average = sum(frame.get("particles", 0) for frame in trace) / len(trace)
         peak_splash = max(frame.get("splashes", 0) for frame in trace)
@@ -322,10 +335,15 @@ def benchmark_log_text(results, cancelled=False):
              f"VSync configuration: {Config.get('graphics', 'vsync')}",
              f"MaxFPS configuration: {Config.get('graphics', 'maxfps')}",
              "Timing units: milliseconds; samples: Window.on_flip intervals.",
-             "Host load note: Windows video compression may be running; cross-run FPS is not a controlled comparison."]
+             "First interval starts at timer start and includes the sound call."]
     for result in results:
         lines.append(f"\nPeriod: {result['period']}s")
         lines.append(f"Flow renderer: {result.get('flow_renderer', 'line_pool')}")
+        lines.append(f"Loop backend: {result.get('loop_backend')}")
+        trace = result.get("frame_trace", [])
+        if trace:
+            lines.append("First frame: " + ", ".join(
+                f"{k}={v:.3f}" for k, v in trace[0].items() if k.startswith("startup_") or k == "frame_ms"))
         means = result.get("stage_mean_ms", {})
         lines.append("Stage means: " + ", ".join(
             f"{name}={value:.3f}" for name, value in means.items()))
@@ -687,12 +705,11 @@ class BenchmarkRunner:
         self._frame_details = []
         self._slow_marks = []          # 逐段耗时的"最慢几帧"(见 `_install_probes`)
         self._visual_frames = []
+        self._gc_ms = 0
+        self._gc_generation = -1
         self._case_start = time.perf_counter()
         self.widget.toggle_from_button()
         self._last_flip = None
-        self._prev_swap_exit = None
-        self._gc_ms = 0
-        self._gc_generation = -1
         self._sampling = True
 
     def _on_flip(self, *_):
@@ -710,6 +727,8 @@ class BenchmarkRunner:
             # Include the entire first draw, even if it exceeds the timer duration.
             self._last_flip = self.widget._run_started_at
             self._start_wait_ms = 1000 * (self._last_flip - self._case_start)
+        self._flip_observed_at = now
+        first = not self._intervals
         interval = now - self._last_flip
         self._intervals.append(interval)
         detail = {
@@ -737,6 +756,24 @@ class BenchmarkRunner:
         }
         self._gc_ms = 0
         self._gc_generation = -1
+        if first:
+            start = self.widget._run_started_at
+            request = getattr(self.widget, "_sound_request_at", None)
+            returned = getattr(self.widget, "_sound_returned_at", None)
+            if request is not None and returned is not None and start <= request <= returned <= now:
+                detail["startup_setup_ms"] = (request - start) * 1000
+                detail["startup_sound_call_ms"] = (returned - request) * 1000
+                track = getattr(getattr(self.widget, "_sound", None), "last_track_start", None)
+                if track:
+                    detail.update({"startup_track_" + k: v for k, v in track.items()})
+                physics = self._stamps.get("physics_ms")
+                if physics and returned <= physics[0] <= now:
+                    detail["startup_to_physics_ms"] = (physics[0] - returned) * 1000
+                    detail["startup_physics_to_flip_ms"] = (now - physics[0]) * 1000
+                    tick = getattr(self.widget, "last_tick", None)
+                    if tick is not None and returned <= tick <= physics[0]:
+                        detail["startup_wait_tick_ms"] = (tick - returned) * 1000
+                        detail["startup_tick_setup_ms"] = (physics[0] - tick) * 1000
         self._frame_details.append(detail)
         if self.capture_slow_frames and (len(self._visual_frames) < 3 or
                 detail["frame_ms"] > self._visual_frames[-1]["frame_ms"]):
@@ -750,7 +787,9 @@ class BenchmarkRunner:
         self._last_flip = now
         if not self.widget.running and self.widget.elapsed >= self.widget.duration:
             self._sampling = False
+            sound = getattr(self.widget, "_sound", None)
             self.results.append({
+                "loop_backend": getattr(sound, "backend", None),
                 "period": self.periods[self._index],
                 "environment": self._environment,
                 "start_wait_ms": self._start_wait_ms,
@@ -788,12 +827,20 @@ class BenchmarkRunner:
         _, r1 = st["update_draw_ms"]
         c0, c1 = st["canvas_ms"]
         s0, s1 = st["previous_swap_ms"]
-        out = {"gap_tick_tail_ms": (c0 - r1) * 1000,
-               "gap_draw_to_flip_ms": (s0 - c1) * 1000}
-        prev = getattr(self, "_prev_swap_exit", None)
-        if prev is not None:
+        # A flip observer can run before or after Window.flip(). Only use
+        # timestamps inside this interval. Never subtract the previous
+        # swap's start from the current draw's end.
+        start, end = self._last_flip, self._flip_observed_at
+        out = {}
+        if start <= r1 <= c0 <= c1 <= end:
+            out["gap_tick_tail_ms"] = (c0 - r1) * 1000
+            boundary = s0 if c1 <= s0 <= s1 <= end else end
+            out["gap_draw_to_flip_ms"] = (boundary - c1) * 1000
+        if not start <= s0 <= s1 <= end:
+            out["previous_swap_ms"] = 0.
+        if len(self._intervals) > 1 and start <= p0 <= end:
+            prev = s1 if start <= s0 <= s1 <= p0 else start
             out["gap_between_frames_ms"] = (p0 - prev) * 1000
-        self._prev_swap_exit = s1
         return out
 
     def _install_probes(self):

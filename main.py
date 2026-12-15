@@ -2160,26 +2160,7 @@ class _SoundProxy:
 
     def play(self):
         if self._audio_track is not None:
-            if self._active:
-                return
-            try:
-                # 重播时才 reloadStaticData(三星兼容),首次播放直接 play
-                if self._needs_reload:
-                    try:
-                        self._audio_track.reloadStaticData()
-                        self._needs_reload = False
-                    except Exception:
-                        self._needs_reload = True   # 失败保留, 下次重试(避免PLAYING时误reload竞态)
-                self._audio_track.setPlaybackHeadPosition(0)
-                # native 层 reload()/setPosition() 会清掉 loop 状态(setLoop(...,0)),
-                # 每次播放前重新武装, 否则"停止再播"只响一遍就没了
-                if self._loop_frames:
-                    self._audio_track.setLoopPoints(
-                        0, self._loop_frames, -1 if self._loop else 0)
-                self._audio_track.play()
-                self._active = True  # 成功后置,防异常后半永久静音
-            except Exception:
-                pass
+            self._play_track()
             return
         if self._winsound is not None:
             if self._active:
@@ -2199,6 +2180,40 @@ class _SoundProxy:
                     self._kivy_sound.play()
             except Exception:
                 pass
+
+    def _play_track(self):
+        """Time the synchronous AudioTrack calls, including a replay if needed."""
+        self.last_track_start = None
+        if self._active:
+            return
+        try:
+            requested = time.perf_counter()
+            # 重播时才 reloadStaticData(三星兼容),首次播放直接 play
+            if self._needs_reload:
+                try:
+                    self._audio_track.reloadStaticData()
+                    self._needs_reload = False
+                except Exception:
+                    self._needs_reload = True   # 失败保留, 下次重试(避免PLAYING时误reload竞态)
+            reloaded = time.perf_counter()
+            self._audio_track.setPlaybackHeadPosition(0)
+            positioned = time.perf_counter()
+            # native 层 reload()/setPosition() 会清掉 loop 状态(setLoop(...,0)),
+            # 每次播放前重新武装, 否则"停止再播"只响一遍就没了
+            if self._loop_frames:
+                self._audio_track.setLoopPoints(
+                    0, self._loop_frames, -1 if self._loop else 0)
+            armed = time.perf_counter()
+            self._audio_track.play()
+            self._active = True  # 成功后置,防异常后半永久静音
+            self.last_track_start = {
+                "reload_ms": (reloaded - requested) * 1000,
+                "seek_ms": (positioned - reloaded) * 1000,
+                "loop_ms": (armed - positioned) * 1000,
+                "play_ms": (time.perf_counter() - armed) * 1000,
+            }
+        except Exception:
+            pass
 
     def stop(self):
         if self._audio_track is not None:
@@ -3892,7 +3907,9 @@ class HourglassWidget(Widget):
                 self._transfer_timing()
             self._run_started_at = pressed
             self.last_tick = self.last_frame = pressed
+            self._sound_request_at = time.perf_counter()
             self._play_sound()
+            self._sound_returned_at = time.perf_counter()
 
     def reset(self):
         self._opening_requested = False

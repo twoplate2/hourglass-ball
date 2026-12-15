@@ -196,6 +196,42 @@ class UIPolishTests(unittest.TestCase):
         hg._redraw_scene.assert_called_once_with(False)
         self.assertEqual(hg._finish_b13.call_count, 1)
 
+    def test_flip_probe_uses_swap_from_the_matching_interval(self):
+        path = ROOT / "src/app/frame_benchmark.py"
+        runner = next(n for n in ast.parse(path.read_text(encoding="utf8")).body
+                      if isinstance(n, ast.ClassDef) and n.name == "BenchmarkRunner")
+        node = next(n for n in runner.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "_probe_gaps")
+        env = {}
+        exec(compile(ast.Module([node], []), str(path), "exec"), env)
+        case = SimpleNamespace(_stamps={}, _prev_swap_exit=None, _last_flip=1.,
+                               _flip_observed_at=1.012, _intervals=[.1, .012])
+        case._stamps.update(physics_ms=(1.002, 1.003), update_draw_ms=(1.003, 1.007),
+                            canvas_ms=(1.008, 1.010), previous_swap_ms=(1., 1.001))
+        # The on_flip observer can precede the actual swap on Android.
+        gaps = env["_probe_gaps"](case)
+        self.assertAlmostEqual(gaps["gap_draw_to_flip_ms"], 2.)
+        self.assertAlmostEqual(gaps["gap_between_frames_ms"], 1.)
+        self.assertAlmostEqual(gaps["gap_tick_tail_ms"], 1.)
+        case._stamps["previous_swap_ms"] = (1.011, 1.0115)
+        case._prev_swap_exit = .999
+        gaps = env["_probe_gaps"](case)
+        self.assertAlmostEqual(gaps["gap_draw_to_flip_ms"], 1.)
+        self.assertAlmostEqual(gaps["gap_between_frames_ms"], 2.)
+        case._intervals = [.012]
+        case._stamps["previous_swap_ms"] = (.6, .8)
+        gaps = env["_probe_gaps"](case)
+        self.assertNotIn("gap_between_frames_ms", gaps)
+        self.assertAlmostEqual(gaps["gap_draw_to_flip_ms"], 2.)
+        self.assertEqual(gaps["previous_swap_ms"], 0.)
+        # A stationary swap after the timer has started and before the first
+        # tick still belongs to this interval. Keep its measured duration.
+        case._stamps["previous_swap_ms"] = (1.0002, 1.0009)
+        gaps = env["_probe_gaps"](case)
+        self.assertNotIn("previous_swap_ms", gaps)
+        self.assertNotIn("gap_between_frames_ms", gaps)
+        self.assertAlmostEqual(gaps["gap_draw_to_flip_ms"], 2.)
+
     def test_benchmark_waits_for_play_then_counts_the_entire_first_draw(self):
         # Execute the shipped callbacks without a GL window. Simulate a 2 s
         # preparation and a slow first submission 100 ms after motion starts.
@@ -223,9 +259,18 @@ class UIPolishTests(unittest.TestCase):
         env["_on_flip"](case)
         self.assertEqual(case._intervals, [])
         widget.elapsed = .1
+        widget._sound_request_at = 12.002
+        widget._sound_returned_at = 12.082
+        case._stamps = {"physics_ms": (12.09, 12.092)}
         env["_on_flip"](case)
         self.assertEqual(case._start_wait_ms, 2000.)
         self.assertAlmostEqual(case._intervals[0], .1)
+        first = case._frame_details[0]
+        self.assertAlmostEqual(first["frame_ms"], 100.)
+        self.assertAlmostEqual(first["startup_setup_ms"], 2.)
+        self.assertAlmostEqual(first["startup_sound_call_ms"], 80.)
+        self.assertAlmostEqual(first["startup_to_physics_ms"], 8.)
+        self.assertAlmostEqual(first["startup_physics_to_flip_ms"], 10.)
 
     def test_benchmark_button_still_cancels(self):
         self.assertEqual(self.state_label(20, running=True, benchmark=True), "取消")
@@ -428,6 +473,31 @@ class SoundOptionTests(unittest.TestCase):
         self.assertTrue(switch(hg, '无声音'))
         self.assertIsNone(hg._sound)
         rain.stop.assert_called_once(); rain.close.assert_called_once()
+
+    def test_audio_start_intervals_describe_this_call_only(self):
+        track = Mock()
+        snd = SimpleNamespace(_audio_track=track, _active=False, _needs_reload=True,
+                              _loop_frames=24000, _loop=True)
+        timer = SimpleNamespace(perf_counter=Mock(side_effect=[1., 1.08, 1.09, 1.091, 1.094]))
+        play = method("_SoundProxy", "_play_track", {"time": timer})
+        play(snd)
+        self.assertTrue(snd._active)
+        self.assertAlmostEqual(snd.last_track_start["reload_ms"], 80.)
+        self.assertAlmostEqual(snd.last_track_start["seek_ms"], 10.)
+        self.assertAlmostEqual(snd.last_track_start["loop_ms"], 1.)
+        self.assertAlmostEqual(snd.last_track_start["play_ms"], 3.)
+        track.setPlaybackHeadPosition.assert_called_once_with(0)
+        track.setLoopPoints.assert_called_once_with(0, 24000, -1)
+        track.play.assert_called_once_with()
+        play(snd)
+        self.assertIsNone(snd.last_track_start)
+        track.play.assert_called_once()
+        snd._active = False
+        timer.perf_counter.side_effect = [2., 2.001, 2.002, 2.003, 2.004]
+        track.play.side_effect = RuntimeError("play failed")
+        play(snd)
+        self.assertFalse(snd._active)
+        self.assertIsNone(snd.last_track_start)
 
     def test_paused_waves_selection_does_not_start_playback(self):
         env = self.sound_globals()
