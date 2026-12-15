@@ -368,6 +368,26 @@ class B13StreamTests(unittest.TestCase):
                 import _ctypes
                 _ctypes.FreeLibrary(library._handle)
 
+    def test_native_splashes_depend_on_kernels_not_gpu_name(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import b13_stream as b13
+        import splash_native
+
+        widget = SimpleNamespace(_cx=100., _neck_y=140., _R_inner=b13.REFERENCE_RADIUS,
+                                 _lower_y_c=220., _lower_sand_bot=10.,
+                                 _taper={'t_in': b13.REFERENCE_HALF, 'y_bot': 150.})
+        modules = {'kivy.graphics': MagicMock(), 'kivy.graphics.texture': MagicMock()}
+        with patch.dict(sys.modules, modules), patch.object(splash_native, 'functions') as probe:
+            for name, cls in ((b'Adreno (TM) 740', b13.HybridStream),
+                              (b'Mali', b13.HybridStream), (b'Adreno (TM) 840', b13.TextureStream)):
+                with self.subTest(renderer=name):
+                    self.assertIs(b13.stream_for_renderer(name), cls)
+                    probe.side_effect = [object(), None, OSError('missing library')]
+                    self.assertTrue(cls(widget).native_splashes)
+                    self.assertFalse(cls(widget).native_splashes)
+                    self.assertFalse(cls(widget).native_splashes)
+
     def test_y700_first_batch_uses_only_an_image_on_the_main_canvas(self):
         from unittest.mock import Mock, patch
         from types import SimpleNamespace

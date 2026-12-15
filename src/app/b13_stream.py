@@ -651,6 +651,15 @@ class StreamArea:
         self.jet = (widget._cx, outlet, scale, mouth / scale)
 
 
+def _native_splashes_available():
+    """Bind optional CPU kernels before first impact, independently of GL."""
+    try:
+        import splash_native
+        return splash_native.functions() is not None
+    except (ImportError, OSError, AttributeError, TypeError, ValueError):
+        return False
+
+
 class HybridStream(StreamArea):
     """Single-pass hybrid renderer: 1 seamless granular core ribbon + 1 persistent grain batch."""
 
@@ -660,6 +669,7 @@ class HybridStream(StreamArea):
         from kivy.graphics import Color, InstructionGroup, Mesh, RenderContext
 
         super().__init__(widget)
+        self.native_splashes = _native_splashes_available()
         self.context = InstructionGroup()
 
         self.ribbon_ctx = RenderContext(use_parent_projection=True, use_parent_modelview=True)
@@ -827,12 +837,7 @@ class TextureStream(StreamArea):
 
         super().__init__(widget)
         self.image = GrainImage(self.origin, self.size, self.jet)
-        # Bind before first impact. Other renderers and old libraries keep
-        # their existing NumPy paths without crossing the native boundary.
-        self.native_splashes = False
-        if getattr(self.image.accumulate, "splash_library", None) is not None:
-            import splash_native
-            self.native_splashes = splash_native.functions() is not None
+        self.native_splashes = _native_splashes_available()
         self.source_count = 0
         self.has_image = False
         self.texture = Texture.create(size=self.size, colorfmt="rgba")
