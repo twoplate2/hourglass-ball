@@ -90,6 +90,67 @@ def scan_bars(folder):
     return hits
 
 
+def flat_span(mask, tolerance):
+    """Report the widest near-level part of the top crossing the central band.
+
+    Use a three-column median to reject isolated grains and one-column holes.
+    A far-side grain at the highest row is not the height of the whole rim.
+    """
+    height, width = mask.shape
+    if width < 7 or tolerance < 0:
+        raise ValueError("Invalid rim window")
+    missing = height + tolerance + 1
+    top = np.where(mask.any(axis=0), mask.argmax(axis=0), missing)
+    rim = np.median([top[:-2], top[1:-1], top[2:]], axis=0)
+    left, right = round(.38 * len(rim)), round(.62 * len(rim))
+    level = np.median(rim[left:right])
+    if level >= height:
+        return None
+    widest = 0
+    for low in np.arange(level - tolerance, level + 1):
+        near = (rim >= low) & (rim <= low + tolerance)
+        edges = np.flatnonzero(np.diff(np.r_[False, near, False]))
+        for a, b in edges.reshape(-1, 2):
+            if a < right and b > left:
+                widest = max(widest, int(b - a))
+    return widest
+
+
+def measure_rim(folder):
+    """Compare full gold frames at matched remaining volumes, not clock bins."""
+    meta = json.loads((folder / "motion.json").read_text(encoding="utf8"))
+    if (not meta["completed"] or meta["color"] != 0 or meta.get("crop_box")
+            or len(meta["frames"]) != meta["expected_frames"]):
+        raise ValueError("Need an uncropped gold capture")
+    values = []
+    for i, frame in enumerate(meta["frames"]):
+        geo, state = frame["geometry"], frame["transfer"]
+        half = geo["half_width"]
+        # Equivalent packed depth in units of mouth radius.
+        depth = state["neck"] * (4./3.) * (geo["radius"] / half)**3
+        if state["upper"] > 1e-9 or not .50 <= depth <= 1.55:
+            continue
+        x, y = round(geo["cx"]), round(geo["outlet_y"])
+        reach = round(2 * half)
+        path = folder / frame["file"]
+        if hashlib.sha256(path.read_bytes()).hexdigest() != frame["sha256"]:
+            raise ValueError("Frame hash mismatch")
+        with Image.open(path) as im:
+            if x < reach or x + reach > im.width or not reach <= y <= im.height:
+                raise ValueError("Rim lies outside the image")
+            patch = np.asarray(im.crop((x-reach, y-reach, x+reach, y)).convert("RGB"),
+                               dtype=np.int16)
+        tolerance = max(1, round(geo["radius"] / 195.))
+        spans = [flat_span(patch[..., 0] - patch[..., 2] > c, tolerance)
+                 for c in (40, 65, 90)]
+        if None in spans:
+            raise ValueError(f"No central rim at frame {i}")
+        values.append(dict(frame=i, seconds=frame["time"], span_px=spans))
+    if not values:
+        raise ValueError("No samples in the rim transition")
+    return values
+
+
 def sample_speeds(strip, lip, radius, fps):
     """Use both sides of the original two-pixel overlap, never average over it."""
     if fps < 60:
@@ -124,10 +185,15 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("--start", type=float)
     parser.add_argument("--end", type=float)
-    parser.add_argument("--bars", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rim", action="store_true",
+                      help="Measure central top spans at red-minus-blue thresholds 40/65/90")
+    mode.add_argument("--bars", action="store_true",
                         help="Report horizontal gold rectangles for manual review separately")
     args = parser.parse_args()
-    if args.bars:
+    if args.rim:
+        print(json.dumps(measure_rim(args.folder)))
+    elif args.bars:
         print(json.dumps(scan_bars(args.folder), ensure_ascii=False))
     else:
         check_capture(args.folder, args.start, args.end)

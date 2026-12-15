@@ -137,6 +137,7 @@ class SandNeck:
         width = min(1., fraction**.27)
         top = layer[0][1] - self.outlet
         rows = []
+        room = []
         j = 0
         levels = {math.cos(i * math.pi / 24.) for i in range(12)}
         levels.update((y - self.outlet) / top for _, y in layer)
@@ -148,11 +149,44 @@ class SandNeck:
             x1, y1 = layer[j+1]
             wall = x0 + (x1-x0) * (y0-y) / max(1.e-12, y0-y1)
             radius = wall * width * math.sqrt(max(0., 1. - u*u))
-            rows.append((wall + (radius-wall) * blend, u))
+            inset = (wall - radius) * blend
+            rows.append((wall - inset, u))
+            # Bound the return by the original wall, even before stretching
+            # the height. The middle can expand but both ends stay fixed.
+            room.append(inset * (4. * u * (1. - u))**2)
         integral = math.fsum((u-v) * (x*x + x*y + y*y) / 3.
                              for (x,u), (y,v) in zip(rows, rows[1:]))
         height = q / integral
+        # Release the upper corners only after a pocket has opened beside the
+        # draining layer. The rim itself tends to zero, so it needs no timed
+        # fade (fading the correction can widen the last few grains again).
+        if fraction < 1.9:
+            phase = min(1., (1.9 - fraction) / .90)
+            cut = .60 * rows[0][0] * phase**2 * (3. - 2. * phase)
+            rows = self._round_rim(rows, room, cut, integral)
         return [(x, self.outlet + height*u) for x,u in rows]
+
+    @staticmethod
+    def _round_rim(rows, room, cut, integral):
+        """Round the top without changing the outlet, height or frustum sum."""
+        # u**14 confines most of the change to the top fifth. Both the
+        # cut and the compensating side profile vanish at the outlet.
+        trimmed = [(x - cut * u**14, u) for x, u in rows]
+        # Adding t * room to the new radii gives volume A*t*t + B*t + C.
+        # Use the positive root in its cancellation-free form. No air gap
+        # means no safe way to round this contour at the same height.
+        a = b = c = 0.
+        for i, ((x, u), (y, v)) in enumerate(zip(trimmed, trimmed[1:])):
+            p, q = room[i], room[i+1]
+            h = (u - v) / 3.
+            a += h * (p*p + p*q + q*q)
+            b += h * ((2*x + y)*p + (x + 2*y)*q)
+            c += h * (x*x + x*y + y*y)
+        loss = integral - c
+        if loss <= 0. or loss > a + b:
+            return rows
+        t = 2. * loss / (b + math.sqrt(b*b + 4. * a * loss))
+        return [(x + t*p, u) for (x, u), p in zip(trimmed, room)]
 
     def upper_layer(self, remaining):
         """Drain the last packed sand across the actual width at each height."""
