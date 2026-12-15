@@ -340,6 +340,11 @@ def benchmark_log_text(results, cancelled=False):
         lines.append(f"\nPeriod: {result['period']}s")
         lines.append(f"Flow renderer: {result.get('flow_renderer', 'line_pool')}")
         lines.append(f"Loop backend: {result.get('loop_backend')}")
+        # This work overlaps drawing and is not part of the caller's sound time.
+        audio = result.get("loop_start_info")
+        if audio:
+            lines.append("Loop audio (async): " + ", ".join(
+                f"{key}={value:.3f}" for key, value in audio.items()))
         trace = result.get("frame_trace", [])
         if trace:
             lines.append("First frame: " + ", ".join(
@@ -790,6 +795,7 @@ class BenchmarkRunner:
             sound = getattr(self.widget, "_sound", None)
             self.results.append({
                 "loop_backend": getattr(sound, "backend", None),
+                "loop_start_info": getattr(sound, "loop_start_info", None),
                 "period": self.periods[self._index],
                 "environment": self._environment,
                 "start_wait_ms": self._start_wait_ms,

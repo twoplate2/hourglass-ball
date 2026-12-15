@@ -9,6 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 import time
+import threading
 import unittest
 import wave
 from unittest.mock import Mock, patch
@@ -401,6 +402,143 @@ class UIPolishTests(unittest.TestCase):
                 clock.flush()
                 self.assertAlmostEqual(hg.set_sand_grain.call_args.args[0], expected)
                 self.assertEqual(hg.set_sand_grain.call_args.kwargs, {})
+
+
+class LoopPlaybackTests(unittest.TestCase):
+    """Run the production AudioTrack adapter without creating a Kivy window."""
+
+    def setUp(self):
+        env = {"platform": "android", "time": time}
+        node = deepcopy(CLASSES["_SoundProxy"])
+        exec(compile(ast.Module([node], []), "main.py", "exec"), env)
+        self.proxy = env["_SoundProxy"]
+        self.proxy._init_audio_track = lambda owner, track: setattr(owner, "_audio_track", track)
+        self.gate = threading.Event()
+        self.entered = threading.Event()
+        self.blocked = threading.Event()
+        self.primary = threading.get_ident()
+        self.created = []
+
+    def make(self, loop=True):
+        track = Mock()
+        sound = self.proxy(track, loop=loop)
+        sound._loop_frames = 24000
+        self.created.append(sound)
+        return sound, track
+
+    def tearDown(self):
+        self.gate.set()
+        for sound in self.created:
+            sound.close()
+        if hasattr(self.proxy, "shutdown_loops"):
+            self.proxy.shutdown_loops()
+
+    def slow_play(self, *_):
+        self.entered.set()
+        if not self.gate.wait(1.5):
+            self.blocked.set()
+
+    def test_late_play_cannot_block_pause_or_outlive_close(self):
+        sound, track = self.make()
+        released = threading.Event()
+        track.play.side_effect = self.slow_play
+        track.release.side_effect = released.set
+        sound.play()
+        self.assertTrue(self.entered.wait(1))
+        sound.play()
+        sound.stop()
+        sound.close()
+        sound.close()
+        sound.play()
+        self.assertFalse(self.blocked.is_set(), "UI waited for AudioTrack.play")
+        track.release.assert_not_called()
+        self.gate.set()
+        self.assertTrue(released.wait(1))
+        self.assertIsNone(sound.last_track_start)
+        self.assertIn("play_ms", sound.loop_start_info)
+        self.assertEqual([m[0] for m in track.method_calls],
+                         ["setPlaybackHeadPosition", "setLoopPoints", "play",
+                          "pause", "flush", "stop", "release"])
+
+    def test_cancel_before_play_skips_start_and_preserves_latest_command(self):
+        sound, track = self.make()
+        started = threading.Event()
+        track.setPlaybackHeadPosition.side_effect = self.slow_play
+        track.play.side_effect = started.set
+        sound.play()
+        self.assertTrue(self.entered.wait(1))
+        sound.stop()
+        sound.play()
+        sound.stop()
+        sound.play()
+        self.assertFalse(self.blocked.is_set())
+        self.gate.set()
+        self.assertTrue(started.wait(1))
+        sound.close()
+        self.drain()
+        track.play.assert_called_once()
+        track.release.assert_called_once()
+        self.assertFalse(sound._active)
+
+    def drain(self):
+        done = threading.Event()
+        self.proxy._loop_queue.put(done.set)
+        self.assertTrue(done.wait(1))
+
+    def test_switch_serializes_old_release_before_new_start(self):
+        old, first = self.make()
+        new, second = self.make()
+        events = []
+        first.play.side_effect = self.slow_play
+        first.release.side_effect = lambda: events.append("released")
+        second.play.side_effect = lambda: events.append("new")
+        old.play()
+        self.assertTrue(self.entered.wait(1))
+        old.stop()
+        old.close()
+        new.play()
+        self.assertEqual(events, [])
+        self.gate.set()
+        self.drain()
+        self.assertEqual(events, ["released", "new"])
+        self.assertTrue(new._active)
+        new.stop()
+        new.play()
+        self.drain()
+        self.assertEqual(second.play.call_count, 2)
+        second.reloadStaticData.assert_called_once()
+        second.setLoopPoints.assert_called_with(0, 24000, -1)
+
+    def test_start_failure_and_pause_failure_do_not_kill_worker(self):
+        sound, track = self.make()
+        track.play.side_effect = [RuntimeError("start"), None, None]
+        sound.play()
+        self.drain()
+        self.assertFalse(sound._active)
+        sound.play()
+        self.drain()
+        self.assertTrue(sound._active)
+        track.pause.side_effect = RuntimeError("pause")
+        sound.stop()
+        sound.play()
+        self.drain()
+        track.stop.assert_called_once()
+        self.assertEqual(track.play.call_count, 3)
+        self.assertTrue(sound._active)
+
+    def test_one_shot_and_failed_thread_start_keep_original_path(self):
+        one, first = self.make(loop=False)
+        seen = []
+        first.play.side_effect = lambda: seen.append(threading.get_ident())
+        one.play()
+        first.setLoopPoints.assert_called_once_with(0, 24000, 0)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("unavailable")):
+            sound, track = self.make()
+            track.play.side_effect = lambda: seen.append(threading.get_ident())
+            sound.play()
+            sound.stop()
+            track.stop.assert_called_once()
+        self.assertEqual(seen, [self.primary, self.primary])
 
 
 class SoundOptionTests(unittest.TestCase):

@@ -1984,6 +1984,40 @@ class _SoundProxy:
     """Android: AudioTrack MODE_STATIC($Builder) + getState校验 + reloadStaticData
     三星设备兼容; Windows: winsound SND_LOOP; 其他桌面/Android失败: Kivy SoundLoader。"""
 
+    # Kivy is the sole producer. Serialize loop commands across sound changes
+    # without holding a UI lock around a potentially blocking Java call.
+    _loop_queue = None
+
+    @staticmethod
+    def _run_loops(commands):
+        while True:
+            command = commands.get()
+            if command is None:
+                return
+            try:
+                command()
+            except Exception as exc:
+                print("Loop audio command failed:", exc)
+            finally:
+                del command  # an idle worker must not retain the previous track
+
+    @classmethod
+    def _open_loops(cls):
+        if cls._loop_queue is None:
+            from queue import SimpleQueue
+            from threading import Thread
+            commands = SimpleQueue()
+            Thread(target=cls._run_loops, args=(commands,), name="hourglass-loop",
+                   daemon=True).start()
+            cls._loop_queue = commands
+        return cls._loop_queue
+
+    @classmethod
+    def shutdown_loops(cls):
+        if cls._loop_queue is not None:
+            cls._loop_queue.put(None)  # already queued stops and releases run first
+            cls._loop_queue = None
+
     def __init__(self, wav_path, loop=True):
         self._is_android = (platform == "android")
         self._is_windows = (platform == "win")
@@ -1991,6 +2025,10 @@ class _SoundProxy:
         self._kivy_sound = None
         self._winsound = None
         self._wav_path = wav_path
+        self._commands = None
+        self._closed = False
+        self._wanted = None
+        self._last_loop = None
         self._loop = loop
         self._active = False
         self._needs_reload = False
@@ -2002,6 +2040,11 @@ class _SoundProxy:
             try:
                 self._init_audio_track(wav_path)
                 if self._audio_track is not None:
+                    if loop:
+                        try:
+                            self._commands = self._open_loops()
+                        except (ImportError, RuntimeError, OSError, MemoryError) as exc:
+                            print("Audio worker unavailable, using synchronous playback:", exc)
                     self.backend = "audiotrack"
                     print("backend=audiotrack")
                     return
@@ -2159,6 +2202,13 @@ class _SoundProxy:
         self._audio_track = track
 
     def play(self):
+        if self._commands is not None:
+            if self._closed or (self._wanted is not None and not self._wanted.get("failed")):
+                return
+            request = {"requested": time.perf_counter()}
+            self._wanted = self._last_loop = request
+            self._commands.put(lambda: self._start_loop(request))
+            return
         if self._audio_track is not None:
             self._play_track()
             return
@@ -2181,8 +2231,27 @@ class _SoundProxy:
             except Exception:
                 pass
 
-    def _play_track(self):
-        """Time the synchronous AudioTrack calls, including a replay if needed."""
+    def _start_loop(self, request):
+        if request is not self._wanted:
+            return
+        started = time.perf_counter()
+        timings = self._play_track(request)
+        if not self._active:
+            request["failed"] = True
+        if timings is not None:
+            # Only publish to this request. A replay may already own the next one.
+            request["timings"] = dict(timings, queue_ms=(started - request["requested"]) * 1000,
+                                      worker_ms=(time.perf_counter() - started) * 1000)
+
+    @property
+    def loop_start_info(self):
+        request = self._last_loop
+        if request is None:
+            return None
+        return request.get("timings")
+
+    def _play_track(self, request=None):
+        """Keep background timings separate from the caller's startup interval."""
         self.last_track_start = None
         if self._active:
             return
@@ -2203,30 +2272,42 @@ class _SoundProxy:
             if self._loop_frames:
                 self._audio_track.setLoopPoints(
                     0, self._loop_frames, -1 if self._loop else 0)
+            if request is not None and request is not self._wanted:
+                return  # cancelled during reload or seek
             armed = time.perf_counter()
             self._audio_track.play()
             self._active = True  # 成功后置,防异常后半永久静音
-            self.last_track_start = {
+            timings = {
                 "reload_ms": (reloaded - requested) * 1000,
                 "seek_ms": (positioned - reloaded) * 1000,
                 "loop_ms": (armed - positioned) * 1000,
                 "play_ms": (time.perf_counter() - armed) * 1000,
             }
+            if request is None:
+                self.last_track_start = timings
+            return timings
         except Exception:
-            pass
+            return None
 
-    def stop(self):
-        if self._audio_track is not None:
-            if not self._active:
-                return
-            self._active = False
-            self._needs_reload = True
+    def _stop_track(self):
+        if not self._active:
+            return
+        self._active = False
+        self._needs_reload = True
+        for method in ("pause", "flush", "stop"):
             try:
-                self._audio_track.pause()
-                self._audio_track.flush()
-                self._audio_track.stop()
+                getattr(self._audio_track, method)()
             except Exception:
                 pass
+
+    def stop(self):
+        if self._commands is not None:
+            if self._wanted is not None:
+                self._wanted = None
+                self._commands.put(self._stop_track)
+            return
+        if self._audio_track is not None:
+            self._stop_track()
             return
         if self._winsound is not None:
             if not self._active:
@@ -2243,14 +2324,23 @@ class _SoundProxy:
             except Exception:
                 pass
 
+    def _release_track(self):
+        try:
+            self._audio_track.release()
+        except Exception:
+            pass
+        self._audio_track = None
+
     def close(self):
-        """释放底层后端资源。切换音效时在 stop() 后调用,防 AudioTrack 句柄泄漏。"""
+        """Release a loop only after its in-flight start and stop have returned."""
+        if self._commands is not None:
+            if not self._closed:
+                self._closed = True
+                self.stop()
+                self._commands.put(self._release_track)
+            return
         if self._audio_track is not None:
-            try:
-                self._audio_track.release()
-            except Exception:
-                pass
-            self._audio_track = None
+            self._release_track()
             return
         if self._kivy_sound is not None:
             try:
@@ -9697,6 +9787,10 @@ class HourglassApp(App):
         if self.hourglass._completion_sound is not None:
             self.hourglass._completion_sound.close()
         self.hourglass._stop_sound()
+        if platform == "android":
+            if self.hourglass._sound is not None:
+                self.hourglass._sound.close()
+            _SoundProxy.shutdown_loops()
 
     def on_resume(self):
         self._set_keep_awake(True)
