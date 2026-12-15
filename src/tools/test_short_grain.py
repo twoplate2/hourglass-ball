@@ -528,6 +528,17 @@ class B13StreamTests(unittest.TestCase):
         self.assertEqual(len(second.indices), 0)
         stream.update(more, ys, (.84, .64, .38), 400.)
         self.assertEqual(len(second.indices), 6 * (len(more.x) - stream.chunk))
+        # Both growth and shrinkage must use the exact active vertex span.
+        for count in (4097, 4096, 121, 1, 0, 5600, 37, 37):
+            subset = Grains(*(col[:count] if col is not None else None for col in more))
+            stream.update(subset, ys, (.84, .64, .38), 400.)
+            for i, (target, buf, _) in enumerate(stream.batches):
+                live = max(0, min(stream.chunk, count - i * stream.chunk))
+                self.assertEqual(len(target.indices), 6 * live)
+                if live:
+                    self.assertEqual(len(target.vertices), 4 * 7 * live)
+                    self.assertLess(max(target.indices), len(target.vertices) // 7)
+                    np.testing.assert_array_equal(np.asarray(target.vertices), buf[:live].ravel())
 
     def test_draw_failure_keeps_the_timer_and_detaches_the_b13_pass(self):
         from types import SimpleNamespace

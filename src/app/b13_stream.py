@@ -814,7 +814,7 @@ class HybridStream(StreamArea):
             v[:, :, 5] = surf[:, None]
             v[:, :, 6] = grains.depth[block, None]
 
-            mesh.vertices = mv
+            mesh.vertices = mv[:n * 4 * 7]
             if len(mesh.indices) != n * 6:
                 mesh.indices = self.indices[: n * 6]
 
@@ -1077,7 +1077,7 @@ def install(widget_class):
             opening_seed=seed,
             first_exit=0.0,
             floor_depth=floor_depth,
-            cached=getattr(stream, "parallel", False),
+            cached=isinstance(stream, HybridStream) or getattr(stream, "parallel", False),
         )
         from volume_transport import volume_flow
         flow = w._outlet_flow() if hasattr(w, "_outlet_flow") else volume_flow(end, half)
