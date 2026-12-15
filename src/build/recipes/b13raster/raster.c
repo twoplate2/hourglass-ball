@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
@@ -21,13 +22,21 @@ EXPORT void b13_accumulate(int count, const float *x, const float *y,
         if (right > width) right = width;
         if (bottom < low) bottom = low;
         if (top > high) top = high;
+        /* A disc uses the same horizontal distances on every scanline. */
+        float x_squared[32];
+        if (right - left <= 32) {
+            for (int col = left; col < right; ++col) {
+                float dx = ((float)col + .5f - x[i]) / scale;
+                x_squared[col-left] = dx * dx;
+            }
+        }
         for (int row = bottom; row < top; ++row) {
             float dy = ((float)row + .5f - y[i]) / scale;
             float dy2 = dy * dy;
             size_t offset = (size_t)(row - low) * width;
             for (int col = left; col < right; ++col) {
                 float dx = ((float)col + .5f - x[i]) / scale;
-                float squared = dx * dx + dy2;
+                float squared = (right - left <= 32 ? x_squared[col-left] : dx*dx) + dy2;
                 if (squared < radius * radius) {
                     float coverage = radius - sqrtf(squared);
                     if (coverage > .86f) coverage = .86f;
@@ -39,20 +48,6 @@ EXPORT void b13_accumulate(int count, const float *x, const float *y,
     }
 }
 
-static uint8_t channel(float value)
-{
-    if (value <= 0.f) return 0;
-    if (value >= 255.f) return 255;
-    return (uint8_t)nearbyintf(value);
-}
-
-static float smooth_unit(float t)
-{
-    if (t <= 0.f) return 0.f;
-    if (t >= 1.f) return 1.f;
-    return t * t * (3.f - 2.f * t);
-}
-
 /* The blend of two byte-range colours is already in [0,255]. Round ties to
  * even, as in NumPy rint, without a general-purpose libm rounding call. */
 static inline uint8_t blend_byte(float value)
@@ -60,6 +55,20 @@ static inline uint8_t blend_byte(float value)
     /* At 2^23 the float spacing is one, including for the largest channel. */
     float rounded = 8388608.f + value;
     return (uint8_t)(rounded - 8388608.f);
+}
+
+static inline uint8_t channel(float value)
+{
+    if (value <= 0.f) return 0;
+    if (value >= 255.f) return 255;
+    return blend_byte(value);
+}
+
+static float smooth_unit(float t)
+{
+    if (t <= 0.f) return 0.f;
+    if (t >= 1.f) return 1.f;
+    return t * t * (3.f - 2.f * t);
 }
 
 /* Composite the core behind the existing straight-alpha grain pixels. The
@@ -82,15 +91,27 @@ EXPORT void b13_core(int width, int low, int high, int left, int right,
             if (pixel[3] == 255 || y[row] < surface[col - left]) continue;
             float u = (x[col] - center) / radius;
             if (fabsf(u) >= 1.f) continue;
-            float cell_x = u * half_cells + seed, ix = floorf(cell_x);
+            /* The cell index is bounded by half_cells and the seed. */
+            float cell_x = u * half_cells + seed;
+            int index = (int)cell_x;
+            float ix = (float)(index - (index > cell_x));
             const float *hash = line + 2 * ((int)ix - x0);
-            float edge = fabsf(u) + (hash[0] - .5f) * .18f * lip;
-            float opacity = 1.f - smooth_unit((edge - inner) / (outer - inner));
+            /* The earliest possible start of the rim is .46 - .09.
+             * Inside the fully covered core its smoothstep is exactly zero. */
+            float opacity = 1.f;
+            if (fabsf(u) >= .36f) {
+                float edge = fabsf(u) + (hash[0] - .5f) * .18f * lip;
+                opacity = 1.f - smooth_unit((edge - inner) / (outer - inner));
+            }
             if (fade < .995f)
                 opacity *= smooth_unit((fade * 1.24f - .36f * hash[0]) / .82f);
             if (opacity <= .004f) continue;
-            float fg = pixel[3] / 255.f, behind = opacity * (1.f - fg);
-            float alpha = fg + behind, weight = behind / alpha;
+            float alpha = opacity, weight = 1.f;
+            if (pixel[3]) {
+                float fg = pixel[3] / 255.f, behind = opacity * (1.f - fg);
+                alpha = fg + behind;
+                weight = behind / alpha;
+            }
             float relief = -.5f * (cell_x - ix - .5f) + .7f * (v - iy - .5f);
             float tone = .95f * (hash[0] + hash[1] - 1.f)
                        + .10f * (relief < -.6f ? -.6f : relief > .6f ? .6f : relief);
@@ -110,17 +131,14 @@ EXPORT void b13_composite(int width, int height, const float *total, const float
                           const double *surface, float red, float green, float blue,
                           uint8_t *rgba)
 {
-    uint8_t base[3] = {channel(red), channel(green), channel(blue)};
+    uint8_t base[4] = {channel(red), channel(green), channel(blue), 0};
     for (int row = 0; row < height; ++row) {
         for (int col = 0; col < width; ++col) {
             size_t index = (size_t)row * width + col;
             uint8_t *pixel = rgba + 4 * index;
             float ink = total[index];
             if (ink <= 0.f) {
-                pixel[0] = base[0];
-                pixel[1] = base[1];
-                pixel[2] = base[2];
-                pixel[3] = 0;
+                memcpy(pixel, base, sizeof(base));
                 continue;
             }
             float tone = dye[index] / ink;

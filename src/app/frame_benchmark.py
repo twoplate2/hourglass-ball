@@ -88,6 +88,7 @@ def benchmark_environment(widget):
     if image is not None:
         environment["b13_raster"] = "native" if image.accumulate is not None else "numpy"
         environment["b13_parallel"] = int(getattr(image, "queue", None) is not None)
+        environment["splash_native"] = int(getattr(widget._b13_mesh, "native_splashes", False))
     # 纹理上传的量具旋钮也必须记进日志 —— 与上面 `splash_renderer` 同一条教训:
     # **不记的话, "标记文件到底有没有被读到"就只能靠猜**。设备单变量对照全靠它。
     try:

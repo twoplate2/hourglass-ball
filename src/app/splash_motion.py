@@ -14,6 +14,10 @@ def follow_rising_impact(w, rise, dt, heights, inv):
     if rise <= .20 * radius * dt or np is None:
         return
     n = w._sn
+    if n >= 128 and getattr(getattr(w, "_b13_mesh", None), "native_splashes", False):
+        from splash_native import carry
+        if carry(w, rise, dt, heights, inv):
+            return
     x, y = w.sx[:n], w.sy[:n]
     local = (x - w._cx + radius) * inv
     bed = w._lower_sand_bot + np.interp(local, np.arange(len(heights)), heights)
@@ -50,6 +54,11 @@ def step(w, table, radius, inv, bottom, center, gravity, scale, pixel, jet,
          scalar=False):
     if scalar or np is None:
         return _scalar(w, table, radius, inv, bottom, center, gravity, jet)
+    if w._sn and getattr(getattr(w, "_b13_mesh", None), "native_splashes", False):
+        from splash_native import advance
+        keep = advance(w, table, radius, inv, bottom, center, gravity, jet)
+        if keep is not None:
+            return keep
     return _vector(w, table, radius, inv, bottom, center, gravity, jet)
 
 

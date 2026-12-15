@@ -49,6 +49,8 @@ def _configure_accumulator(library):
         library.b13_submit.argtypes = [ptr, *accumulate.argtypes, *compose.argtypes[4:]]
         library.b13_submit.restype = ctypes.c_int
         accumulate.pool_library = library
+    if hasattr(library, "splash_advance"):
+        accumulate.splash_library = library
     return accumulate, compose, ribbon
 
 

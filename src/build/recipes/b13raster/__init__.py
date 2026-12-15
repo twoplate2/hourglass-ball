@@ -15,7 +15,8 @@ class B13RasterRecipe(Recipe):
         subprocess.run([arch.clang_exe, "--target=" + arch.target, "-std=c99", "-O3",
                         "-fPIC", "-fno-math-errno", "-ffp-contract=off", "-shared",
                         "-Wl,-soname,libb13raster.so", "-Wl,-z,max-page-size=16384",
-                        str(Path(__file__).with_name("raster.c")), "-o",
+                        str(Path(__file__).with_name("raster.c")),
+                        str(Path(__file__).with_name("splash.c")), "-o",
                         str(out / "libb13raster.so"), "-lm"], check=True)
 
 

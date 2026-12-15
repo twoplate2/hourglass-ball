@@ -827,6 +827,12 @@ class TextureStream(StreamArea):
 
         super().__init__(widget)
         self.image = GrainImage(self.origin, self.size, self.jet)
+        # Bind before first impact. Other renderers and old libraries keep
+        # their existing NumPy paths without crossing the native boundary.
+        self.native_splashes = False
+        if getattr(self.image.accumulate, "splash_library", None) is not None:
+            import splash_native
+            self.native_splashes = splash_native.functions() is not None
         self.source_count = 0
         self.has_image = False
         self.texture = Texture.create(size=self.size, colorfmt="rgba")

@@ -7601,18 +7601,30 @@ class HourglassWidget(Widget):
                 draw_scale = max(0.58, min(1.0, 1.04 * raw_px / snapped))
             else:
                 draw_scale = 1.0
-            hws, hhs, surface = visible_splash_sizes(
-                self._sn, self.sx, self.sy, self.srw, self.srh,
-                self._mound_carve._v, self._lower_sand_bot,
-                draw_scale=draw_scale, return_surface=True)
         contact = None
         if self._sn and self._mound_carve is not None and getattr(self, '_taper', None):
             outlet = 2*self._neck_y-self._taper['y_bot']
             contact = (self._cx,self._taper['t_in'],outlet-self.get_mound_top_y())
-        colours=splash_colours(self._sn,self.sx,self.sy,self.svy,self.srest,self.sstill,
-            self.sgd,self.shh,self._mound_carve._v if self._mound_carve is not None else [],
-            self._lower_sand_bot,self.sand_base,self.sand_light,SAND_MATERIAL_GRAIN,
-            contact=contact,svxs=getattr(self,'svx',None),surface=surface)
+
+        # Keep the original painter order and upload contract, including hidden slots.
+        prepared = None
+        if (self._sn >= 128 and self._mound_carve is not None
+                and getattr(self, "_splash_batch", None) is not None
+                and getattr(getattr(self, "_b13_mesh", None), "native_splashes", False)):
+            from splash_native import appearance
+            prepared = appearance(self, self._mound_carve._v, draw_scale, SAND_MATERIAL_GRAIN, contact)
+        if prepared is not None:
+            hws, hhs, colours = prepared
+        else:
+            if self._sn and self._mound_carve is not None:
+                hws, hhs, surface = visible_splash_sizes(
+                    self._sn, self.sx, self.sy, self.srw, self.srh,
+                    self._mound_carve._v, self._lower_sand_bot,
+                    draw_scale=draw_scale, return_surface=True)
+            colours = splash_colours(self._sn,self.sx,self.sy,self.svy,self.srest,self.sstill,
+                self.sgd,self.shh,self._mound_carve._v if self._mound_carve is not None else [],
+                self._lower_sand_bot,self.sand_base,self.sand_light,SAND_MATERIAL_GRAIN,
+                contact=contact,svxs=getattr(self,'svx',None),surface=surface)
         self._splash_color.rgba=(1.0,1.0,1.0,1.0)
         _batch = getattr(self, "_splash_batch", None)
         if _batch is None:
