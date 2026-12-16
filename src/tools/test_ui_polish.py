@@ -97,6 +97,55 @@ def hourglass(running=False, elapsed=20.0):
     return hg
 
 
+class StartupScreenTests(unittest.TestCase):
+    def test_hide_waits_for_a_complete_previous_swap_at_same_size(self):
+        win = SimpleNamespace(size=(390, 844), unbind=Mock(), canvas=Mock())
+        callback = method('HourglassApp', '_hide_startup_screen', dict(Window=win, dp=float))
+        rect = SimpleNamespace(size=(300, 0))
+        glass = SimpleNamespace(_geom_ready=False, _geom_pending=None, _geom_generation=1,
+                                height=700, _sand_chords=[(None, rect)])
+        app = SimpleNamespace(hourglass=glass, _startup_pending=True, _startup_frame=None)
+        app._hide_startup_screen = MethodType(callback, app)
+        hide = Mock()
+        import sys
+        with patch.dict(sys.modules, {"android": SimpleNamespace(),
+                                       "android.loadingscreen": SimpleNamespace(hide_loading_screen=hide)}):
+            callback(app)
+            glass._geom_ready = True
+            callback(app)
+            hide.assert_not_called()
+            rect.size = (300, 300)
+            callback(app)
+            hide.assert_not_called()
+            win.size = (844, 390)
+            callback(app)
+            glass._geom_pending = object()
+            callback(app)
+            glass._geom_pending = None
+            glass._geom_generation += 1
+            callback(app)
+            hide.assert_not_called()
+            callback(app)
+            win.unbind.assert_called_once_with(on_flip=app._hide_startup_screen)
+            callback(app)
+            hide.assert_called_once_with()
+
+    def test_capture_without_android_startup_has_no_overlay(self):
+        win = SimpleNamespace(unbind=Mock())
+        callback = method("HourglassApp", "_hide_startup_screen", dict(Window=win))
+        app = SimpleNamespace()
+        app._hide_startup_screen = MethodType(callback, app)
+        callback(app)
+        win.unbind.assert_called_once_with(on_flip=app._hide_startup_screen)
+
+    def test_new_settings_prefer_grid_and_saved_auto_stays_auto(self):
+        pick = method('HourglassApp', '_initial_grid')
+        self.assertTrue(pick({}))
+        self.assertTrue(pick({"duration": 60}))
+        self.assertTrue(pick({"fixed_grid": True}))
+        self.assertFalse(pick({"fixed_grid": False}))
+
+
 class SettingsHoldTests(unittest.TestCase):
     """Run the real hold handler without creating a Kivy window."""
 

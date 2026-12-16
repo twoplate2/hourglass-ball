@@ -728,8 +728,11 @@ def main():
                                                "android.loadingscreen": loading}):
                     with patch.object(app_module, "platform", "android"):
                         app_module.HourglassApp.on_start(self)
+                        widget.redraw()
                         self._hide_startup_screen()
-                check(removed == [True], "first usable frame removes native startup overlay")
+                        check(not removed, "keep the overlay through the first usable swap")
+                        self._hide_startup_screen()
+                check(removed == [True], "release once after a complete frame")
                 widget.set_duration(60)
                 widget.reset()
 

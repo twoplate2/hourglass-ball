@@ -19,6 +19,33 @@ from app.app_version import APP_VERSION
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_android_startup_theme_uses_the_sand_background(self):
+        import tempfile
+        from xml.etree import ElementTree as ET
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = Path(folder) / "AndroidManifest.xml"
+            manifest.write_text(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+                '<application android:theme="@android:style/Theme.NoTitleBar">'
+                '<activity android:name="org.kivy.android.PythonActivity" />'
+                '</application></manifest>', encoding="utf8")
+            with patch.object(android_hook, "_find_manifest", return_value=str(manifest)):
+                self.assertEqual(android_hook._inject_manifest(None), 1)
+                self.assertEqual(android_hook._inject_manifest(None), 0)
+            activity = ET.parse(manifest).find("application/activity")
+            ns = "{http://schemas.android.com/apk/res/android}"
+            self.assertEqual(activity.get(ns + "theme"), "@style/HourglassStartup")
+            self.assertEqual(activity.get(ns + "screenOrientation"), "fullSensor")
+            self.assertEqual(activity.get(ns + "resizeableActivity"), "true")
+            spec = ConfigParser()
+            spec.read(ROOT / "buildozer.spec", encoding="utf8")
+            color = spec.get("app", "android.presplash_color")
+            theme = ET.parse(Path(folder) / "res/values/hourglass_startup.xml").find("style")
+            self.assertEqual(theme.get("parent"), "@android:style/Theme.NoTitleBar")
+            items = {item.get("name"): item.text for item in theme}
+            self.assertEqual(items["android:windowBackground"], color)
+            self.assertEqual(items["android:windowSplashScreenBackground"], color)
+
     def test_shared_apk_version(self):
         spec = ConfigParser()
         spec.read(ROOT / "buildozer.spec", encoding="utf-8")

@@ -3028,6 +3028,10 @@ class HourglassWidget(Widget):
             self._geom_pending = Clock.schedule_once(self._do_geom, -1)
             return
         self._rebuild_height_table()
+        # Layout can finish after tick(), just before the first draw. New
+        # sand rectangles start at zero height. Fill them in this same frame.
+        if not self.running and self.elapsed == 0:
+            self.redraw()
 
     @property
     def neck_w(self):
@@ -8501,6 +8505,9 @@ class HourglassApp(App):
         except Exception as _exc:
             print('TAILCHECK hook failed: %r' % (_exc,))
         if platform == "android":
+            self._startup_pending = True
+            self._startup_frame = None
+            Clock.schedule_once(self._claim_startup_screen, 0)
             Window.bind(on_flip=self._hide_startup_screen)
             self._apply_max_refresh_rate()
             # SDL 把窗口挂稳之后可能再刷一次窗口属性, 补一发(幂等)
@@ -8623,15 +8630,45 @@ class HourglassApp(App):
             REFRESH_INFO = "error=%s" % (exc,)
             print(f"Refresh rate request failed: {exc}")
 
+    def _claim_startup_screen(self, _dt):
+        # Kivy schedules remove_android_splash after App.on_start, for the
+        # first Clock.tick (before layout and draw). Cancel just that callback.
+        from kivy.base import EventLoop
+        remove = getattr(EventLoop, "remove_android_splash", None)
+        if remove is not None:
+            Clock.unschedule(remove)
+
     def _hide_startup_screen(self, *_):
-        if not self.hourglass._geom_ready or self.hourglass.height <= dp(100):
+        if not getattr(self, "_startup_pending", False):
+            Window.unbind(on_flip=self._hide_startup_screen)
             return
+        hg = self.hourglass
+        if (not hg._geom_ready or hg.height <= dp(100) or hg._geom_pending is not None
+                or not any(rect.size[1] > 0 for _, rect in hg._sand_chords)):
+            self._startup_frame = None
+            return
+        # A bound on_flip handler runs BEFORE Window.flip. Let one complete
+        # frame actually swap before removing the native overlay. A resize
+        # invalidates that frame, even if the old surface had the same size.
+        key = (tuple(Window.size), hg._geom_generation)
+        if self._startup_frame != key:
+            self._startup_frame = key
+            Window.canvas.ask_update()
+            return
+        self._startup_pending = False
         Window.unbind(on_flip=self._hide_startup_screen)
         try:
             from android.loadingscreen import hide_loading_screen
             hide_loading_screen()
         except Exception as exc:
             print(f"Startup overlay removal failed: {exc}")
+            # Let Kivy try its original bridge. p4a also has a native timeout.
+            from kivy.base import EventLoop
+            EventLoop.remove_android_splash()
+
+    @staticmethod
+    def _initial_grid(cfg):
+        return cfg.get("fixed_grid") is not False
 
     def build(self):
         self._sound_popup = None
@@ -8681,7 +8718,7 @@ class HourglassApp(App):
 
         self.hourglass = HourglassWidget(size_hint=(1, 1), defer_loop=True)
         cfg = self.hourglass.load_config()
-        self.hourglass.use_fixed_grid = cfg.get("fixed_grid") is True
+        self.hourglass.use_fixed_grid = self._initial_grid(cfg)
         if isinstance(cfg.get('duration'), (int, float)) and cfg['duration'] > 0:
             self.hourglass.duration = cfg['duration']
             # ⚠️ **尺寸还没出来就别建** —— `build()` 跑的时候布局还没跑, Widget 还是 Kivy 的
@@ -9807,6 +9844,9 @@ class HourglassApp(App):
 
     def on_stop(self):
         self._set_keep_awake(False)
+        if getattr(self, "_startup_pending", False):
+            Window.unbind(on_flip=self._hide_startup_screen)
+            self._startup_pending = False
         self._benchmark_closing = True
         if self._benchmark_active():
             self._benchmark_runner.cancel()

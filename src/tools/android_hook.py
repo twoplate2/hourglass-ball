@@ -53,6 +53,28 @@ def _insert_attr(tag, attr):
     return tag[:i_close] + ' ' + attr + tag[i_close:]
 
 
+def _startup_theme(manifest, text, tag):
+    """Match the system window to the native loading image and Kivy clear color."""
+    theme = '@style/HourglassStartup'
+    app = re.search(r'<application\b[^>]*>', text)
+    parent = re.search(r'android:theme="([^"]+)"', app.group() if app else '')
+    parent = parent.group(1) if parent else '@android:style/Theme.NoTitleBar'
+    values = os.path.join(os.path.dirname(manifest), 'res', 'values')
+    os.makedirs(values, exist_ok=True)
+    resource = os.path.join(values, 'hourglass_startup.xml')
+    with open(resource, 'w', encoding='utf-8') as handle:
+        handle.write(
+            '<resources>\n'
+            f'  <style name="HourglassStartup" parent="{parent}">\n'
+            '    <item name="android:windowBackground">#fdf6e3</item>\n'
+            '    <item name="android:windowSplashScreenBackground">#fdf6e3</item>\n'
+            '  </style>\n'
+            '</resources>\n')
+    if 'android:theme=' in tag:
+        return re.sub(r'android:theme="[^"]*"', f'android:theme="{theme}"', tag)
+    return _insert_attr(tag, f'android:theme="{theme}"')
+
+
 def _inject_manifest(ctx):
     """找到 ==PythonActivity== 主 activity, 强置 screenOrientation=fullSensor +
     resizeableActivity=true; 有改动才回写。返回改动行数(0=无改动/失败, 不阻断构建)。"""
@@ -82,6 +104,7 @@ def _inject_manifest(ctx):
     else:
         new_tag = _insert_attr(new_tag, 'android:resizeableActivity="true"')
 
+    new_tag = _startup_theme(path, text, new_tag)
     if new_tag == tag:
         return 0
     text = text[:m.start()] + new_tag + text[m.end():]
