@@ -396,9 +396,21 @@ def save_benchmark_log(directory, results, cancelled=False):
 
 
 class BenchmarkFrameChart(Widget):
-    def __init__(self, result, **kwargs):
+    @staticmethod
+    def shared_axis(results):
+        # Compute the robust bound separately per duration so the long
+        # run cannot outvote the short one. Reuse the scale on all redraws.
+        peak = 0.
+        for result in results:
+            rates = [1000.0 / f["frame_ms"] for f in result.get("frame_trace", [])
+                     if (f.get("frame_ms") or 0) > 0]
+            peak = max(peak, tukey_upper_adjacent(rates), result.get("average_fps") or 0.)
+        return nice_axis_ceiling(peak) if peak else (60., 15.)
+
+    def __init__(self, result, axis=None, **kwargs):
         super().__init__(**kwargs)
         self.result = result
+        self.axis = axis or self.shared_axis([result])
         self.selected = None
         self.bind(pos=self._draw, size=self._draw)
         self._draw()
@@ -429,17 +441,7 @@ class BenchmarkFrameChart(Widget):
         width, height = max(1, self.width - dp(44)), max(1, self.height - dp(34))
         period = self.result["period"]
         trace = self.result.get("frame_trace", [])
-        # ⚠️ Y 轴原先是写死的 0/30/60/90, 而且把 FPS **夹在 90**(`min(90, 1000/frame_ms)`)
-        # ⇒ 120fps+ 的机器上整条绿线平贴顶部, 零信息(2026-10-03 发现)。
-        # ⚠️ 改用 `max` 也不行: **量到的最高帧远高于常态**(实测平均 122fps 而尖峰 260)
-        # ⇒ 上限被拉到 320, 曲线挤在下方 1/3, 上半张图全空。
-        # 现在按标准做法两步: ① 上界取 **Tukey 上栅栏内的最大值**(相邻值, 剔掉尖峰);
-        # ② 再用 **Heckbert nice numbers** 把上界与步长吸附到好读的数。
-        # 代价: 极少数尖峰帧会被夹在顶线上(曲线本来就带 `min(fps_top, …)`)。
-        rates = [1000.0 / frame["frame_ms"] for frame in trace
-                 if (frame.get("frame_ms") or 0) > 0]
-        fps_top, fps_step = (nice_axis_ceiling(tukey_upper_adjacent(rates))
-                             if rates else (60.0, 15.0))
+        fps_top, fps_step = self.axis
         fps_ticks = max(1, int(round(fps_top / fps_step)))
         with self.canvas:
             for i in range(fps_ticks + 1):
@@ -457,14 +459,13 @@ class BenchmarkFrameChart(Widget):
                     left + width * min(1, frame["elapsed_s"] / period),
                     bottom + height * min(fps_top, 1000 / frame["frame_ms"]) / fps_top))
             if len(points) >= 4:
-                Color(0.18, 0.45, 0.36, 1)
-                Line(points=points, width=1)
+                Color(0.07, 0.42, 0.34, 1)
+                Line(points=points, width=max(1., dp(.65)), joint="none", cap="none")
             # (2026-10-03 用户要求) 这里原本还有第二条橙色曲线 = 在途粒子数, 连同"粒子峰值 N"
             # 的标签一起删掉 —— 图上只留 FPS 一条。
             # ⚠️ **逐帧 trace 日志里仍然记 `particles` 那一列**: A/B 分析、以及
             # "慢帧是不是跟着负载走"的诊断都还要用它, 只是不再画到图上。
             Color(1, 1, 1, 1)
-            readout = "虚线为平均帧率"
             if self.selected:
                 t = self.selected["elapsed_s"]
                 fps = 1000 / self.selected["frame_ms"]
@@ -473,7 +474,7 @@ class BenchmarkFrameChart(Widget):
                 Color(.08, .46, .36, .7)
                 Line(points=[x, bottom, x, bottom + height], width=1)
                 Color(1, 1, 1, 1)
-            self._label(readout, left + width, self.top - dp(13), right=True)
+                self._label(readout, left + width, self.top - dp(13), right=True)
             average = self.result.get("average_fps")
             if average:
                 y = bottom + height * min(fps_top, average) / fps_top
