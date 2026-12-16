@@ -90,8 +90,7 @@ class AndroidPowerTest(unittest.TestCase):
         app = Mock()
         app.registerReceiver.return_value = state
         app.getSystemService.return_value.getIntProperty.return_value = -1350000
-        activity = Mock()
-        activity.getApplicationContext.return_value = app
+        activity = app  # Match the Activity-based battery calls used by DanZhu.
         classes = {
             "org.kivy.android.PythonActivity": SimpleNamespace(mActivity=activity),
             "android.os.BatteryManager": SimpleNamespace(BATTERY_PROPERTY_CURRENT_NOW=2),
@@ -105,6 +104,129 @@ class AndroidPowerTest(unittest.TestCase):
             app.registerReceiver.assert_called_once_with(None, "android.intent.action.BATTERY_CHANGED")
             extra["plugged"] = 2
             self.assertEqual(read(), "外接电源")
+
+
+class PhonePowerRegression(unittest.TestCase):
+    """Different Android battery implementations, without hardware or live files."""
+    def setUp(self):
+        self.extra = {"plugged": 0, "status": 3, "voltage": 4000}
+        self.state = Mock()
+        self.state.getIntExtra.side_effect = self.extra.get
+        self.context = Mock()
+        self.context.registerReceiver.return_value = self.state
+        self.manager = self.context.getSystemService.return_value
+        self.activity = self.context
+        classes = {
+            "org.kivy.android.PythonActivity": SimpleNamespace(mActivity=self.activity),
+            "android.os.BatteryManager": SimpleNamespace(BATTERY_PROPERTY_CURRENT_NOW=2,
+                                                         BATTERY_PROPERTY_CURRENT_AVERAGE=3),
+            "android.content.Context": SimpleNamespace(BATTERY_SERVICE="batterymanager"),
+            "android.content.IntentFilter": str,
+        }
+        bridge = SimpleNamespace(autoclass=classes.__getitem__, cast=lambda name, obj: obj)
+        mocking = patch.dict(sys.modules, {"jnius": bridge})
+        mocking.start()
+        self.addCleanup(mocking.stop)
+
+    def test_vendor_units_and_polarity_when_unplugged(self):
+        from app.benchmark_power import android_reader
+        for raw in (1350000, -1350000, 1350, -1350):
+            with self.subTest(raw=raw):
+                self.manager.getIntProperty.return_value = raw
+                self.assertEqual(android_reader()(), 5.4)
+
+    def test_external_input_wins_even_when_current_fails(self):
+        from app.benchmark_power import android_reader
+        self.manager.getIntProperty.side_effect = OSError("unreadable")
+        self.extra["plugged"] = 2
+        self.assertEqual(android_reader()(), "外接电源")
+        self.manager.getIntProperty.assert_not_called()
+
+    def test_disconnected_with_missing_optional_status(self):
+        from app.benchmark_power import android_reader
+        del self.extra["status"]
+        self.manager.getIntProperty.return_value = -1200000
+        self.assertEqual(android_reader()(), 4.8)
+        del self.extra["plugged"]
+        self.assertEqual(android_reader()(), "状态未知")
+
+    def test_fallback_and_transient_errors(self):
+        from app.benchmark_power import android_reader
+        def get(prop):
+            if prop == 2:
+                raise OSError("not supported")
+            return -1250000
+        self.manager.getIntProperty.side_effect = get
+        read = android_reader()
+        self.assertEqual(read(), 5.0)
+        self.assertIn("CURRENT_AVERAGE", read.source)
+        self.manager.getIntProperty.side_effect = lambda prop: -(2**31) if prop == 3 else 1500000
+        self.assertEqual(read(), 6.0)
+        self.assertIn("CURRENT_NOW", read.source)
+
+    def test_sensor_fallback_is_battery_only(self):
+        from app.benchmark_power import android_reader
+        self.manager.getIntProperty.return_value = -(2**31)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("usb", "battery"):
+                (root/name).mkdir()
+            (root/"usb/current_now").write_text("1500000")
+            with patch("app.benchmark_power.SUPPLIES", root):
+                read = android_reader()
+                self.assertEqual(read(), "无电流")
+                (root/"battery/current_now").write_text("1350000")
+                self.assertEqual(read(), 5.4)
+                self.extra["voltage"] = -1
+                self.assertEqual(read(), "无电压")
+                (root/"battery/voltage_now").write_text("4000000")
+                self.assertEqual(read(), 5.4)
+
+    def test_unknown_battery_cannot_turn_into_watts(self):
+        from app.benchmark_power import android_reader
+        self.manager.getIntProperty.return_value = 1500
+        self.extra["status"] = 2
+        self.assertEqual(android_reader()(), "外接电源")
+        self.context.registerReceiver.return_value = None
+        self.assertEqual(android_reader()(), "状态未知")
+
+    def test_retry_after_service_error_and_no_cross_period_failure(self):
+        from app.benchmark_power import PowerSampler
+        sampler = PowerSampler()
+        # A Binder error in preparation must not poison the timed interval.
+        reader = Mock(side_effect=[5.0, 5.1, 5.2])
+        reader.source = "CURRENT_NOW"
+        clock = [0.]
+
+        def step(_delay):
+            clock[0] += .2
+            if clock[0] >= .8:
+                sampler.close()
+
+        with patch("app.benchmark_power.android_reader", side_effect=[OSError(), reader]), \
+                patch("app.benchmark_power.time.perf_counter", side_effect=lambda: clock[0]), \
+                patch.object(sampler.stop, "wait", side_effect=step):
+            sampler._collect()
+        self.assertEqual(sampler.result(0, .1)["power_error"], "OSError")
+        self.assertEqual(power_text(sampler.result(.1, .7)), "5.10")
+        self.assertNotIn("power_error", sampler.result(.1, .7))
+
+    def test_do_not_mix_sensor_averages_or_assumed_units(self):
+        from app.benchmark_power import PowerSampler
+        sampler = PowerSampler()
+        for i in range(5):
+            source = "CURRENT_NOW" if i < 3 else "CURRENT_AVERAGE"
+            sampler.samples.append((.1 + i*.2, 1. + i, source, ""))
+        self.assertEqual(power_text(sampler.result(0, 1)), "采样不足")
+
+    def test_intermittent_read_error_and_distinct_failure_labels(self):
+        self.assertEqual(power_text(estimate(readings(["无电压"]*5), 0, 1)), "无电压")
+        values = [4. + i%2 for i in range(25)]
+        values[9] = "无电流"
+        self.assertAlmostEqual(estimate(readings(values), 0, 5)["power_w"], 4.44)
+        for fail in ("外接电源", "状态未知"):
+            values[9] = fail
+            self.assertEqual(power_text(estimate(readings(values), 0, 5)), fail)
 
 
 class HistoryTest(unittest.TestCase):

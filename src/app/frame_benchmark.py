@@ -226,6 +226,10 @@ def format_benchmark_report(results, cancelled=False):
             unit = " W" if result.get("power_w") is not None else ""
             block += (f"\n整机平均功耗估算 {power_text(result)}{unit}"
                       f"  ·  采样 {result.get('power_samples', 0)} 次")
+            if result.get("power_source"):
+                block += f"  ·  来源 {result['power_source']}"
+            if result.get("power_error"):
+                block += f"  ·  读取异常 {result['power_error']}"
             diagnostic = format_frame_diagnostics(result)
             if diagnostic:
                 block += "\n" + diagnostic
@@ -460,7 +464,7 @@ class BenchmarkFrameChart(Widget):
                     bottom + height * min(fps_top, 1000 / frame["frame_ms"]) / fps_top))
             if len(points) >= 4:
                 Color(0.07, 0.42, 0.34, 1)
-                Line(points=points, width=max(1., dp(.65)), joint="none", cap="none")
+                Line(points=points, width=1)
             # (2026-10-03 用户要求) 这里原本还有第二条橙色曲线 = 在途粒子数, 连同"粒子峰值 N"
             # 的标签一起删掉 —— 图上只留 FPS 一条。
             # ⚠️ **逐帧 trace 日志里仍然记 `particles` 那一列**: A/B 分析、以及

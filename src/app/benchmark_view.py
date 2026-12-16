@@ -26,7 +26,7 @@ AMBER = rgb("#985806")
 JADE = rgb("#127565")
 RED = rgb("#9e3e26")
 PAPER = rgb("#fffcf5")
-COLS = (.16, .30, .285, .255)
+COLS = (.17, .26, .25, .32)
 
 
 def device_info():
@@ -63,10 +63,22 @@ def surface(widget, color):
     return paint
 
 
-def label(text, size, color=INK, align="center", **kwargs):
+def label(text, size, color=INK, align="center", *, fit=False, **kwargs):
     item = Label(text=text, font_size=sp(size), color=color, halign=align,
                  valign="middle", **kwargs)
     item.bind(size=lambda w, s: setattr(w, "text_size", s))
+    if fit:
+        def resize(*_):
+            if not item.text or item.width <= dp(5):
+                return
+            # Measure at the candidate font size. Integer glyph rounding makes
+            # a proportional estimate miss a few pixels on narrow screens.
+            px = sp(size)
+            while px > dp(10) and CoreLabel(font_size=px).get_extents(item.text)[0] > item.width - dp(1):
+                px -= dp(.5)
+            item.font_size = px
+        item.bind(width=resize, text=resize)
+        resize()
     return item
 
 
@@ -84,27 +96,10 @@ def strip(height, pad=10, **kwargs):
 def columns():
     row = strip(34)
     surface(row, rgb("#f0ebdf"))
-    titles = ("档位", "平均帧率 FPS", "1% Low FPS", "平均功耗 W")
-    cells = []
-    for width, align in zip(COLS, ("left", "center", "center", "right")):
-        cell = label("", 12, MUTED, align, size_hint_x=width)
-        cells.append(cell)
+    titles = ("档位", "平均帧率", "1% Low", "平均功耗/W")
+    for title, width, align in zip(titles, COLS, ("left", "center", "center", "right")):
+        cell = label(title, 12, MUTED, align, size_hint_x=width, fit=True)
         row.add_widget(cell)
-
-    # Use the actual font and label widths. Switch all units together, never
-    # let an isolated unit wrap or shrink the text to fit a narrow window.
-    font = CoreLabel(font_size=sp(12))
-    widths = [font.get_extents(title)[0] for title in titles]
-
-    def fit(*_):
-        inline = all(cell.width >= w + dp(1) for cell, w in zip(cells, widths))
-        row.height = max(dp(34), sp(23)) if inline else max(dp(44), sp(38))
-        for cell, title in zip(cells, titles):
-            cell.text = title if inline else "\n".join(title.rsplit(" ", 1))
-
-    for cell in cells:
-        cell.bind(width=fit)
-    fit()
     return row
 
 
@@ -144,7 +139,7 @@ class RunRow(RecycleDataViewBehavior, ButtonBehavior, BoxLayout):
         self.bg = surface(self, PAPER)
         top = strip(40)
         self.date = label("", 14, INK, "left", size_hint_x=None, bold=True)
-        self.mode = label("", 13, MUTED, "right")
+        self.mode = label("", 13, MUTED, "right", fit=True)
         self.date_font = CoreLabel(font_size=sp(14), bold=True)
         top.add_widget(self.date)
         top.add_widget(self.mode)
@@ -208,12 +203,12 @@ class BenchmarkView(BoxLayout):
             cap = limit_text(Config.get("graphics", "maxfps"))
             info = strip(37)
             surface(info, rgb("#f1eddf"))
-            info.add_widget(label(f"刷新率：{display}", 15, INK, "left", size_hint_x=.46))
-            info.add_widget(label(f"帧率上限：{cap}", 15, INK, "right", size_hint_x=.54))
+            info.add_widget(label(f"刷新率：{display}", 15, INK, "left", size_hint_x=.46, fit=True))
+            info.add_widget(label(f"帧率上限：{cap}", 15, INK, "right", size_hint_x=.54, fit=True))
             self.add_widget(info)
         bar = strip(38)
-        bar.add_widget(label(left, 14, INK, "left", size_hint_x=.65))
-        bar.add_widget(label(right, 13, AMBER, "right", size_hint_x=.35))
+        bar.add_widget(label(left, 14, INK, "left", size_hint_x=.65, fit=True))
+        bar.add_widget(label(right, 13, AMBER, "right", size_hint_x=.35, fit=True))
         self.add_widget(bar)
 
     def _buttons(self, *actions):
