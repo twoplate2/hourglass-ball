@@ -1,17 +1,30 @@
 """One atomic, self-contained archive per completed run in private app storage."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import math
 import os
 from pathlib import Path
 import re
 import tempfile
+from threading import Lock
 import zipfile
 
 
 PERIODS = (10, 40, 90)
 _KEY = re.compile(r"[0-9]{8}_[0-9]{6}_[0-9]{6}")
 _FIELDS = ("period", "average_fps", "one_percent_low_fps", "power_w", "power_status")
+_id_lock = Lock()
+_last_id_time = None
+
+
+def _record_id(now):
+    """Keep archive keys ordered even when the wall clock repeats a tick."""
+    global _last_id_time
+    with _id_lock:
+        if _last_id_time is not None and now <= _last_id_time:
+            now = _last_id_time + timedelta(microseconds=1)
+        _last_id_time = now
+    return now.strftime("%Y%m%d_%H%M%S_%f")
 
 
 def validate(rows):
@@ -35,7 +48,7 @@ def make_record(results, report):
         row["frame_trace"] = [{"elapsed_s": float(f["elapsed_s"]), "frame_ms": float(f["frame_ms"])}
                               for f in item["frame_trace"] if f["frame_ms"] > 0]
         rows.append(row)
-    return {"id": now.strftime("%Y%m%d_%H%M%S_%f"), "time": now.strftime("%m/%d %H:%M:%S"),
+    return {"id": _record_id(now), "time": now.strftime("%m/%d %H:%M:%S"),
             "mode": "固定网格" if env.get("stream_renderer") == "FixedGpuStream" else "自动",
             "refresh": env.get("refresh_hz"), "rows": rows,
             "report": report.rstrip() + "\n\n测试完成时间 " + now.isoformat(timespec="seconds") + "\n"}

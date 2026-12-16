@@ -255,6 +255,20 @@ class HistoryTest(unittest.TestCase):
         self.store.append(rec)
         return rec
 
+    def test_two_records_in_one_clock_tick_keep_both_reports(self):
+        from datetime import datetime
+        stamp = datetime(2026, 12, 16, 12, 0, 1, 999999)
+        with patch("app.benchmark_history.datetime") as clock:
+            clock.now.return_value = stamp
+            a = self.add("first")
+            b = self.add("second")
+        self.assertGreater(b["id"], a["id"])
+        self.assertEqual(b["time"], a["time"])
+        self.assertEqual(self.store.read(a)["report"], a["report"])
+        self.assertEqual(self.store.read(b)["report"], b["report"])
+        with self.assertRaises(FileExistsError):
+            self.store.append(a)
+
     def test_roundtrip_and_selected_only(self):
         a = self.add("第一轮")
         b = self.add("第二轮")
