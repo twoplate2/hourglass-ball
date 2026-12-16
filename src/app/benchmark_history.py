@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 
 
-PERIODS = (5, 20, 60)
+PERIODS = (10, 40, 90)
 _KEY = re.compile(r"[0-9]{8}_[0-9]{6}_[0-9]{6}")
 _FIELDS = ("period", "average_fps", "one_percent_low_fps", "power_w", "power_status")
 

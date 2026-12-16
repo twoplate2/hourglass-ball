@@ -2851,7 +2851,7 @@ class LandLayer(FloatLayout):
 
 class HourglassWidget(Widget):
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, defer_loop=False, **kwargs):
         super().__init__(**kwargs)
         self.duration = 50.0
         self.elapsed = 0.0
@@ -2953,8 +2953,10 @@ class HourglassWidget(Widget):
         # 非 None 时它**优先于** _sand_material, 松手/换色即清空。
         self._preview_material = None
 
-        self.sound_name = "沙沙声"
-        self._sound = self._make_sound_proxy(self.sound_name)
+        self.sound_name = SILENT_NAME
+        self._sound = None
+        if not defer_loop:
+            self._prepare_initial_loop(None)
         self.completion_enabled = True
         self._completion_sound = self._make_completion_sound()
         # ★ **语音词库 + 钟声预热挪到第一帧之后**(2026-10-07 启动优化):
@@ -4223,6 +4225,18 @@ class HourglassWidget(Widget):
         idx = _np.searchsorted(_np.asarray(self._flow_lum), tgt)
         idx = _np.clip(idx, 0, len(self._flow_lum) - 1)
         return idx - (FLOW_TONE_CENTER - 4)
+
+    def _prepare_initial_loop(self, saved):
+        """Prepare just the saved loop, without first opening a throwaway track."""
+        default = SOUND_EFFECTS[0][0]
+        if saved == SILENT_NAME:
+            self.sound_name, self._sound = SILENT_NAME, None
+            return
+        name = saved if any(saved == n for n, _ in SOUND_EFFECTS) else default
+        proxy = self._make_sound_proxy(name)
+        if proxy is None and name != default:
+            name, proxy = default, self._make_sound_proxy(default)
+        self.sound_name, self._sound = name, proxy
 
     def _make_sound_proxy(self, name):
         """按音效名新建 _SoundProxy(构造失败返回 None,不抛)。"""
@@ -8665,7 +8679,7 @@ class HourglassApp(App):
                 pass
         Window.clearcolor = (*hex_rgb(BG_COLOR), 1)
 
-        self.hourglass = HourglassWidget(size_hint=(1, 1))
+        self.hourglass = HourglassWidget(size_hint=(1, 1), defer_loop=True)
         cfg = self.hourglass.load_config()
         self.hourglass.use_fixed_grid = cfg.get("fixed_grid") is True
         if isinstance(cfg.get('duration'), (int, float)) and cfg['duration'] > 0:
@@ -8676,9 +8690,7 @@ class HourglassApp(App):
             #    真实尺寸一到, `_on_size` 那条路会建。
             if self.hourglass.width >= 150.0 and self.hourglass.height >= 150.0:
                 self.hourglass._rebuild_height_table()
-        sound_name = cfg.get('sound_name')
-        if sound_name in [n for n, _ in SOUND_OPTIONS]:
-            self.hourglass._set_sound(sound_name)
+        self.hourglass._prepare_initial_loop(cfg.get("sound_name"))
         color_name = cfg.get('color_name', '金沙')
         for name, base, dark, light in SAND_PRESETS:
             if name == color_name:
@@ -8729,7 +8741,7 @@ class HourglassApp(App):
 
         # 倒计时行高跟随文字纹理高度，给数字留出字形空间，同时尽量留高给沙漏。
         self.time_label = Label(
-            text=f"{self.hourglass.duration:.0f}/{self.hourglass.duration:.0f}秒",
+            text=_fmt_countdown_pair(self.hourglass.duration, self.hourglass.duration),
             font_size=sp(24), bold=True, size_hint=(1, None), height=dp(24),
             color=(0.2, 0.2, 0.2, 1))
         self.time_label.bind(

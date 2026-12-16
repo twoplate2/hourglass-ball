@@ -881,13 +881,37 @@ def clump_level_labels():
     return tuple(lb for lb, _ in CLUMP_LEVELS)
 
 
+# Only the upper bulb always receives these neutral values. Defining them
+# locally before main lets the GLSL compiler drop the outlet and tail branches.
+# Keep a separate program for the moving neck and the original program for
+# contexts that supply custom shaders or cannot link the specialized variant.
+_UPPER_FRAGMENT = FRAGMENT_SHADER.replace("void main(void) {", """
+#define sand_free vec4(0.0,0.0,1.0,0.0)
+#define sand_tail vec3(0.0,0.0,1.0)
+#define sand_outlet_join vec2(0.0)
+#define sand_neck_fill 1.0
+#define sand_neck_feed 1.0
+void main(void) {""", 1)
+
+
+def _set_fragment(shader, fragment, tag):
+    if tag == 1.0 and fragment is FRAGMENT_SHADER:
+        try:
+            shader.fs = _UPPER_FRAGMENT
+            if shader.success:
+                return
+        except Exception as exc:
+            print("Upper shader unavailable, using common material:", exc)
+    shader.fs = fragment
+
+
 class SandFlowContext(RenderContext):
     def __init__(self, geometry, vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER,
                  tag=0.0):
         super().__init__(use_parent_projection=True, use_parent_modelview=True)
         self["sand_ctx_tag"] = float(tag)
         self.shader.vs = vertex_shader
-        self.shader.fs = fragment_shader
+        _set_fragment(self.shader, fragment_shader, tag)
         if not self.shader.success:
             raise RuntimeError("sand flow shader failed to compile")
         self["sand_geometry"] = tuple(map(float, geometry))

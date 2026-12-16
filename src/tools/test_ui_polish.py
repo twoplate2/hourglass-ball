@@ -643,6 +643,32 @@ class LoopPlaybackTests(unittest.TestCase):
 
 
 class SoundOptionTests(unittest.TestCase):
+    def test_saved_loop_is_the_only_sound_prepared_on_launch(self):
+        env = dict(SILENT_NAME="无声音", SOUND_EFFECTS=[("沙沙声", "sand"), ("雨声", "rain")])
+        initial = method("HourglassWidget", "_prepare_initial_loop", env)
+        for saved, expected in [(None, "沙沙声"), ("旧音效", "沙沙声"),
+                                ("雨声", "雨声"), ("无声音", "无声音")]:
+            with self.subTest(saved=saved):
+                hg = SimpleNamespace(_make_sound_proxy=Mock(return_value=object()))
+                initial(hg, saved)
+                self.assertEqual(hg.sound_name, expected)
+                if expected == "无声音":
+                    hg._make_sound_proxy.assert_not_called()
+                    self.assertIsNone(hg._sound)
+                else:
+                    hg._make_sound_proxy.assert_called_once_with(expected)
+                    self.assertIsNotNone(hg._sound)
+
+    def test_missing_saved_loop_falls_back_to_sand(self):
+        env = dict(SILENT_NAME="无声音", SOUND_EFFECTS=[("沙沙声", "sand"), ("雨声", "rain")])
+        initial = method("HourglassWidget", "_prepare_initial_loop", env)
+        sand = object()
+        hg = SimpleNamespace(_make_sound_proxy=Mock(side_effect=[None, sand]))
+        initial(hg, "雨声")
+        self.assertIs(hg._sound, sand)
+        self.assertEqual(hg.sound_name, "沙沙声")
+        self.assertEqual([v.args[0] for v in hg._make_sound_proxy.call_args_list], ["雨声", "沙沙声"])
+
     def sound_globals(self):
         names = {'WAV_FILENAME', 'SOUND_EFFECTS', 'SILENT_NAME', 'SOUND_OPTIONS'}
         nodes = [deepcopy(node) for node in TREE.body if isinstance(node, ast.Assign)

@@ -47,12 +47,23 @@ class PowerTest(unittest.TestCase):
         self.assertEqual(power_text(estimate(readings([1., 2., "外接电源", 3., 4.]), 0, 1)), "外接电源")
         self.assertNotIn("power_w", estimate([(0., 1.), (.2, 2.), (.95, 3.)], 0, 1))
 
+    def test_longest_case_keeps_first_and_last_power_samples(self):
+        from app.benchmark_power import PowerSampler
+        sampler = PowerSampler()
+        for i in range(720):
+            # 54 s of preparation and prior cases, then 90 s at 5 Hz.
+            value = 50 if i < 270 else (4 if i < 495 else 6)
+            sampler.samples.append((.1 + i / 5, value, "CURRENT_NOW", ""))
+        report = sampler.result(54., 144.)
+        self.assertEqual(report["power_samples"], 450)
+        self.assertAlmostEqual(report["power_w"], 5.)
+
     def test_three_periods_independent(self):
         samples = []
-        for start, duration in [(0, 5), (7, 20), (29, 60)]:
+        for start, duration in [(0, 10), (12, 40), (54, 90)]:
             samples.extend((start + .1 + i / 5, duration + i % 2) for i in range(duration * 5))
             samples.append((start + duration + .05, "外接电源"))
-        for start, duration in [(0, 5), (7, 20), (29, 60)]:
+        for start, duration in [(0, 10), (12, 40), (54, 90)]:
             r = estimate(samples, start, start + duration)
             self.assertAlmostEqual(r["power_w"], duration + (duration * 5 // 2) / (5 * duration))
 
@@ -237,7 +248,7 @@ class HistoryTest(unittest.TestCase):
         self.store = History(self.folder)
         self.rows = [dict(period=p, average_fps=150., one_percent_low_fps=105.,
                           power_w=p/10, frame_trace=[dict(elapsed_s=.01, frame_ms=10.)])
-                     for p in (5, 20, 60)]
+                     for p in (10, 40, 90)]
 
     def add(self, title):
         rec = make_record(self.rows, title)
@@ -254,10 +265,10 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(restored["report"], a["report"])
         self.assertNotIn("第二轮", restored["report"])
         self.assertEqual(restored["rows"][2]["frame_trace"], self.rows[2]["frame_trace"])
-        self.assertEqual(power_text(restored["rows"][0]), "0.50")
+        self.assertEqual(power_text(restored["rows"][0]), "1.00")
 
     def test_reject_wrong_period_set(self):
-        for periods in [(1, 5, 15), (5, 20, 20), (5, 60, 20)]:
+        for periods in [(5, 20, 60), (10, 40, 40), (10, 90, 40)]:
             with self.subTest(periods=periods), self.assertRaises(ValueError):
                 make_record([dict(r, period=p) for r, p in zip(self.rows, periods)], "")
 
