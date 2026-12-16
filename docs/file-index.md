@@ -307,3 +307,37 @@ rg --files src
 连续性20项包含材质缺失与Mesh失败分别回退的反例。历史飞溅黄金指纹用于存储等价，本次显式接触变化另用新反例和实际画面验收，不重存旧指纹。
 5秒首次涨堆偏快仍为既有P2，不能据本轮结果声称全应用无问题。
 本轮保留100%容量；范围为隐藏PC外观与相邻状态、用户已要求的PC单帧工作量，不包含Android、音频、真实屏幕FPS或完整应用验收。最终以当前审核决定及records/v3.11正式证据为准。
+
+## 沙流、绘制与性能测试补充索引
+
+| 文件 | 用途 |
+|---|---|
+| [b13_raster.py](../src/app/b13_raster.py) | 按实际像素计算沙粒覆盖，写入 RGBA 纹理 |
+| [b13_stream.py](../src/app/b13_stream.py) | 沙柱供沙、开场到达时间和粒子绘制 |
+| [benchmark_history.py](../src/app/benchmark_history.py) | 每次完整测试独立保存，按时间列出、读取单次原始报告及曲线、按确认清单清空 |
+| [benchmark_power.py](../src/app/benchmark_power.py) | Android 后台定时读取电池状态，按档位估算整机平均功耗 |
+| [benchmark_view.py](../src/app/benchmark_view.py) | 性能测试历史、详情、清空确认和单次导出 |
+| [granular_material.py](../src/app/granular_material.py) | 缓存沙粒纹理和稳定绘制顺序 |
+| [mound_blend.py](../src/app/mound_blend.py) | 沙堆轮廓过渡与环带体积计算 |
+| [opening_transit.py](../src/app/opening_transit.py) | 开场沙头的位移、时间及速度 |
+| [render_options.py](../src/app/render_options.py) | 读取渲染环境变量和标记目录 |
+| [splash_emitter.py](../src/app/splash_emitter.py) | 成批发射碰撞飞溅，保持粒数和随机序列 |
+| [splash_native.py](../src/app/splash_native.py) | 验证飞溅数组并调用[串行原生计算](../src/build/recipes/b13raster/splash.c)，保留 NumPy 速度公式 |
+| [b13raster 编译配方](../src/build/recipes/b13raster/__init__.py) | 编译 [raster.c](../src/build/recipes/b13raster/raster.c) 和 [splash.c](../src/build/recipes/b13raster/splash.c)，供 Android 串行处理沙柱和飞溅 |
+| [check_b13_motion.py](../src/tools/check_b13_motion.py) | PC 金沙参考画面的运动与落点 |
+| [check_neck_lighting.py](../src/tools/check_neck_lighting.py) | 从金沙原帧检查瓶口明暗阶跃与相邻纹理变化 |
+| [check_neck_motion.py](../src/tools/check_neck_motion.py) | 核对瓶口上下的可见运动和帧间变化 |
+| [check_recorded_flow.py](../src/tools/check_recorded_flow.py) | 依据同局原始帧检查开场、杯颈、首落和收尾 |
+| [check_tail_inventory.py](../src/tools/check_tail_inventory.py) | 核对停供后的余粒、碰撞、颈内薄层和落点变化 |
+| [check_visible_sand_volume.py](../src/tools/check_visible_sand_volume.py) | 从原始图像独立估算沙量，与出沙和在途账本对照 |
+| [tail_audit.py](../src/tools/tail_audit.py) | 为原图采集记录同一时刻的坡面、碰撞与沙柱样本 |
+| [test_benchmark_history.py](../src/tools/test_benchmark_history.py) | 功耗、历史损坏隔离、单次导出、返回和清空保护 |
+| [test_granular_material.py](../src/tools/test_granular_material.py) | 材质缓存、重复性与颗粒顺序 |
+| [test_lower_shoulder.py](../src/tools/test_lower_shoulder.py) | 校验下杯过渡段容量与相切轮廓 |
+| [test_mound_blend.py](../src/tools/test_mound_blend.py) | 沙堆体积、持续来沙时的坡面和落程 |
+| [test_near_full.py](../src/tools/test_near_full.py) | 检查沙堆接近装满时的余隙与体积 |
+| [test_opening_transit.py](../src/tools/test_opening_transit.py) | 首落运动、连续性与尾沙排空 |
+| [test_outlet_flow.py](../src/tools/test_outlet_flow.py) | 按有效计时核对出口流量 |
+| [test_recorded_flow.py](../src/tools/test_recorded_flow.py) | 沙柱起步、首落及轮廓的逻辑回归 |
+| [test_tail_inventory.py](../src/tools/test_tail_inventory.py) | 验证薄层横缝、缺失尾沙和容量冲突的反例 |
+| [verify_jet_profile.py](../src/tools/verify_jet_profile.py) | 隐藏 PC 窗口下不同孔径的轮廓与壁面间距 |
