@@ -103,10 +103,89 @@ def check(samples):
     return worst
 
 
+def _gentle_head_time(period):
+    return min(period * .16, 1.6 * (period / 10.)**.25, 2.28)
+
+
+def gentle_release(times, duration, reference_half):
+    """Integrate the swept head and all subsequent rates by quadrature.
+    Recover the polynomial coefficients from the contact and timing constraints.
+    """
+    times = np.asarray(times, dtype=float)
+    original = _gentle_head_time(duration)
+    a, length = original, original
+    if duration <= 2.:
+        a = float(np.interp(duration,[1.,2.],[0.135,0.28]))
+        length = duration * 0.15
+    start_flat = a + length
+    r = 208.845
+    charge = 4.*r**3 / (3.*reference_half**2)
+    def rate(t):
+        v = 34.2/a
+        g = 2.*(2.15*r - 34.2)/a**2
+        z = v*t + .5*g*t*t
+        return (v+g*t)*(.64+.36*(1.+760.*z/7744.)**(-.29))**2
+    nodes, weights = np.polynomial.legendre.leggauss(32)
+    def integ(fun, span):
+        return sum(w*fun(span*(n+1.)*.5) for w,n in zip(weights,nodes))*.5*span
+    stretch = max(1., integ(rate, a) * duration / (.38*charge*a))
+    q = integ(rate, a)/stretch
+    v = rate(a)/stretch
+    h = a*1.e-5
+    g = (rate(a+h)-rate(a-h))/(2.*h*stretch)
+    taper = min(20., .65*reference_half,.025*q)
+    def shoulder(u, p):
+        return v*(1.+2.*u)*(1.-u)**2 + g*length*u*(1.-u)**2 + p*u*u*(3.-2.*u)
+    p = (.5*charge-q-length*integ(lambda x: shoulder(x,0.),1.))/(.5*duration-a-.5*length)
+    x = np.minimum(times,duration*.5)
+    start = integ(rate, np.clip(x,0.,a))/stretch
+    start += length*integ(lambda u: shoulder(u,p), np.clip((x-a)/length,0.,1.))
+    start += p*np.maximum(x-start_flat,0.)
+
+    # Independent quadrature over the three intervals after half time.
+    # Solve for the plateau by probing two trial rates.
+    stop = duration - original*.08
+    half = duration * .5
+    finish = .58*a
+    last = .16*a
+    wait = stop-half-a-finish-last
+    scale = np.clip((duration-1200.)/2400., 0., 1.)
+    reserve = .004*charge*scale**2*(3.-2.*scale)
+
+    def delta(s, low, high, span):
+        z = np.clip(s/span, 0., 1.)
+        return span*integ(lambda u: low+(high-low)*u*u*(3.-2.*u), z)
+
+    def carried(s, b):
+        return (delta(s-half, p, b, a) + b*np.clip(s-half-a, 0., wait)
+                + delta(s-stop+finish+last, b, .105*v, finish)
+                + .105*v*np.clip(s-stop+last, 0., last))
+
+    zero = carried(stop, 0.)
+    plateau = (.5*(charge+taper)-reserve-zero)/(carried(stop, 1.)-zero)
+    z = .5*(charge+taper)-carried(times, plateau)
+    if reserve:
+        z -= reserve*integ(lambda u: 30.*(u*(1.-u))**2,
+                           np.clip((times-stop+last+finish+15.)/15., 0., 1.))
+    b = np.clip(z/taper, 0., 1.)
+    extra = taper*integ(lambda u: (3.-2.*u)*u**2, b)+np.maximum(z-taper, 0.)
+    return np.where(times>half, 1.-extra/charge, start/charge)
+
+
 def release_stop(meta):
-    """Predict the cutoff independently from the empty glass and timer."""
+    """Predict the cutoff independently of the sampled ledger."""
     period = meta["period"]
-    if meta.get("outlet_profile") != "swept-volume-v2":
+    if meta.get("outlet_profile") == "gentle-tail-v1":
+        end = period-.08*_gentle_head_time(period)
+        if not math.isclose(meta.get("release_end", math.nan), end, rel_tol=0., abs_tol=1.e-7):
+            raise ValueError("渐变出沙的实际停供时刻与周期不符")
+        return end
+    if meta.get("outlet_profile") == "uniform-tail-c":
+        stop = period - min(.006 * period, .06)
+        if not math.isclose(meta.get("release_end", math.nan), stop, rel_tol=0., abs_tol=1e-7):
+            raise ValueError("方案 C 停供时刻与周期不符")
+        return stop
+    if meta.get("outlet_profile") not in ("swept-volume-v2", "swept-volume-v3"):
         return period
     geo = meta["frames"][0]["geometry"]
     gap = (geo["surface_y"] - 2.*geo["lower_radius"] - geo["outlet_y"]) * 208.845 / geo["radius"]
@@ -123,7 +202,7 @@ def release_stop(meta):
     return stop
 
 
-def swept_release(times, duration, reference_half, release_end=None):
+def swept_release(times, duration, reference_half, release_end=None, *, adaptive=False):
     """Independent volume-law reference, in the 208.845 px reference glass.
 
     Integrate the analytic contracted section instead of the renderer's
@@ -162,6 +241,13 @@ def swept_release(times, duration, reference_half, release_end=None):
     capacity = 4. * radius**3 / (3. * reference_half**2)
     taper = min(.65 * reference_half, 20.)
     end = capacity + .5 * taper
+    if adaptive:
+        # Predict the change of flux from the analytic head volume and
+        # remaining charge, independently of the runtime motion table.
+        remaining = duration - start
+        ratio = (end - column_volume(head)) / (initial * remaining)
+        transition_time = start * (1. - min(ratio, 1. / ratio))
+        rise = min(.24 * remaining, max(rise, transition_time))
     plateau = ((end - column_volume(head) - .5 * (initial * rise + v0 * fall))
                / (duration - start - .5 * (rise + fall)))
     before = np.minimum(t, start)
@@ -178,7 +264,33 @@ def swept_release(times, duration, reference_half, release_end=None):
     return np.where(t >= duration, 1., cumulative)
 
 
-def check_outlet_flow(samples, duration, *, pixels=False, reference_half=None, release_end=None):
+def uniform_release(times, duration, reference_half):
+    """Independent C reference, normalized to one final window of discharge."""
+    if not math.isfinite(reference_half) or reference_half <= 0.:
+        raise ValueError("缺少有效的出口半径")
+    span = min(1., duration / 10.)
+    start = duration - span
+    t = np.asarray(times, dtype=float)
+    u = np.clip((t - start) / span, 0., .94)
+    length = 4. * 208.845**3 * span / (3. * reference_half**2 * duration)
+    taper = min(.65 * reference_half / length, 20. / length, .016)
+
+    # Integrate the two cubic velocity transitions by Simpson's rule.
+    def segment(a, b, v0, v1):
+        z = np.clip((u - a) / (b - a), 0., 1.)
+        def speed(x):
+            return v0 + (v1 - v0) * (3. - 2.*x) * x**2
+        return (b-a) * z * (v0 + 4.*speed(.5*z) + speed(z)) / 6.
+
+    peak = (1. + .5*taper - .10 - .045*.12) / (.10 + .65 + .045)
+    swept = (segment(0., .20, 1., peak) + peak * np.clip(u-.20, 0., .65)
+             + segment(.85, .94, peak, .12))
+    emitted = swept - .5 * np.maximum(0., swept - (1. - .5*taper))**2 / taper
+    return np.where(t < start, t / duration, (start + span * emitted) / duration)
+
+
+def check_outlet_flow(samples, duration, *, pixels=False, reference_half=None, release_end=None,
+                      adaptive=False, uniform_tail=False, gentle=False):
     """Check both sides of the outlet against one full bulb per selected period.
 
     Time starts at the start button. Samples must include the deadline and tail.
@@ -207,11 +319,24 @@ def check_outlet_flow(samples, duration, *, pixels=False, reference_half=None, r
     starts = np.flatnonzero(times < duration)
     ends = np.searchsorted(times, np.minimum(times[starts] + window, duration) - 1e-9)
     # Legacy captures and uniform-flow controls retain their original law.
-    expected = (np.minimum(times / duration, 1.) if reference_half is None
-                else swept_release(times, duration, reference_half, release_end))
+    if gentle:
+        expected = gentle_release(times, duration, reference_half)
+    elif uniform_tail:
+        expected = uniform_release(times, duration, reference_half)
+    elif reference_half is None:
+        expected = np.minimum(times / duration, 1.)
+    else:
+        expected = swept_release(times, duration, reference_half, release_end, adaptive=adaptive)
     target = expected[ends] - expected[starts]
     errors = []
     for name, discharged in (("出口以上减少", 1. - above), ("出口以下增加", below)):
+        if uniform_tail and not pixels:
+            seconds = np.arange(0., duration + 1.)
+            by_second = np.interp(seconds, times, discharged)
+            if np.any(abs(np.diff(by_second) - 1./duration) > 1.e-8):
+                errors.append(f"{name}，每个完整计时秒的通过量不相等")
+            if np.any(np.diff(discharged) > 1.15 * np.diff(times) / duration + 1.e-9):
+                errors.append(f"{name}，瞬时流量超过正常流量的 115%")
         delta = discharged[ends] - discharged[starts]
         i = np.argmax(np.abs(discharged - expected))
         j = np.argmax(np.abs(delta - target))
@@ -338,12 +463,15 @@ def check_capture(capture):
     errors = []
     geo = meta["frames"][0]["geometry"]
     profile = meta.get("outlet_profile", "linear")
-    if profile not in ("linear", "swept-volume-v1", "swept-volume-v2"):
+    if profile not in ("linear", "swept-volume-v1", "swept-volume-v2", "swept-volume-v3", "uniform-tail-c", "gentle-tail-v1"):
         raise ValueError("未知出沙曲线，不能判定")
     reference_half = (208.845 * geo["half_width"] / geo["radius"]
                       if profile != "linear" else None)
     stop = release_stop(meta)
-    end = stop if profile == "swept-volume-v2" else None
+    end = stop if profile in ("swept-volume-v2", "swept-volume-v3", "uniform-tail-c", "gentle-tail-v1") else None
+    flow_options = dict(reference_half=reference_half, release_end=end,
+                        adaptive=profile == "swept-volume-v3", uniform_tail=profile == "uniform-tail-c",
+                        gentle=profile == "gentle-tail-v1")
     try:
         check_opening_inventory(opening, geo["radius"], geo["half_width"])
     except ValueError as error:
@@ -353,7 +481,7 @@ def check_capture(capture):
     except ValueError as error:
         errors.append(f"可见总量：{error}")
     try:
-        check_outlet_flow(samples, meta["period"], pixels=True, reference_half=reference_half, release_end=end)
+        check_outlet_flow(samples, meta["period"], pixels=True, **flow_options)
     except ValueError as error:
         errors.append(f"可见流量：{error}")
     frames = meta["frames"]
@@ -392,7 +520,7 @@ def check_capture(capture):
                            state["flight"] + state["landed"]))
         else:
             try:
-                check_outlet_flow(ledger, meta["period"], reference_half=reference_half, release_end=end)
+                check_outlet_flow(ledger, meta["period"], **flow_options)
             except ValueError as error:
                 errors.append(f"逐秒出沙量：{error}")
             if frames[-1]["transfer"]["landed"] < 1. - 1e-8:

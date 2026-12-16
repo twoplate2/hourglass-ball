@@ -3330,9 +3330,10 @@ class HourglassWidget(Widget):
         return 2. * distance / (speed + math.sqrt(speed**2 + 900. * distance))
 
     def _b13_transit_at(self, clock):
-        from grain_style import B13_REFERENCE_RADIUS, hourglass_transit
+        from grain_style import B13_REFERENCE_RADIUS
+        from volume_transport import gentle_transit
         half = self._taper["t_in"] * B13_REFERENCE_RADIUS / self._R_inner
-        return hourglass_transit(self.duration, half, clock)
+        return gentle_transit(self.duration, half)
 
     @property
     def _b13_transit(self):
@@ -3444,11 +3445,9 @@ class HourglassWidget(Widget):
         if self._sand_timing is None:
             start = self._neck_fill_time
             if FLOW_RENDERER == "b13":
-                from volume_transport import arrival_end
                 neck = self._sand_neck
                 reserve = neck.full_fraction / neck.charged_volume_ratio
-                clearance = (neck.outlet - self._lower_sand_top) / neck.scale
-                end = arrival_end(self.duration, self._taper["t_in"] / neck.scale, clearance)
+                end = self._outlet_flow().end
             else:
                 sphere_volume = 4.0 * self._R_inner ** 3 / 3.0
                 reserve = min(0.45, max(1e-9, self._neck_volume / sphere_volume))
@@ -3461,9 +3460,10 @@ class HourglassWidget(Widget):
         return self._sand_timing
 
     def _outlet_flow(self):
-        from volume_transport import volume_flow
-        half = self._taper["t_in"] / self._sand_neck.scale
-        return volume_flow(self.duration, half, self._transfer_timing()[1])
+        from volume_transport import gentle_flow
+        neck = self._sand_neck
+        clearance = (neck.outlet - self._lower_sand_top) / neck.scale
+        return gentle_flow(self.duration, self._taper["t_in"] / neck.scale, clearance)
 
     def _released_fraction_at(self, elapsed):
         if FLOW_RENDERER == "b13":
@@ -3481,9 +3481,16 @@ class HourglassWidget(Widget):
         if self.duration <= 0 or not self._geom_ready:
             return 1.0 if self.duration > 0 else 0.0
         start, _end, reserve = self._transfer_timing()
-        if elapsed is None:
+        current = elapsed is None
+        if current:
             elapsed = self._supply_elapsed
-        remaining = 1.0 - self._released_fraction_at(elapsed)
+        # A resize can round the aperture differently. Keep the exact debit
+        # already posted for this clock; requests for other times are forecasts.
+        if (current and FLOW_RENDERER == "b13" and getattr(self, "_sand_active", False)
+                and self._last_release_time == min(elapsed, _end)):
+            remaining = 1.0 - self._sand_released
+        else:
+            remaining = 1.0 - self._released_fraction_at(elapsed)
         filled = min(1.0, max(0.0, elapsed / start)) if start > 0. else 1.
         neck = min(remaining, reserve * filled)
         return max(0.0, remaining - neck)
@@ -5422,9 +5429,9 @@ class HourglassWidget(Widget):
         half = self._taper["t_in"]
         stream = getattr(self, "_b13_mesh", None) or getattr(self, "_b13_lines", None)
         depth = (outlet - self._lower_sand_bot) / scale
-        args = (self.duration, half / scale, depth, (SAND_MATERIAL_COARSE / 1.8) ** .5,
-                self._opening_seed, getattr(stream, "stride", 1))
         transit = self._b13_transit
+        args = (self.duration, half / scale, depth, (SAND_MATERIAL_COARSE / 1.8) ** .5,
+                self._opening_seed, getattr(stream, "stride", 1), transit)
         factor = transit.lane_factor(self.pxo[i] / half, self.pwp[i] / math.pi - 1., birth=birth)
         if birth + transit.age_at(depth) / factor > first_visible_floor_contact(*args) + .12 / time_scale_for_duration(self.duration):
             return
@@ -5759,7 +5766,8 @@ class HourglassWidget(Widget):
             stream = getattr(self, "_b13_mesh", None) or getattr(self, "_b13_lines", None)
             visible_contact = first_visible_floor_contact(
                 self.duration, self._taper["t_in"] / glass_scale, (outlet - lower_bot) / glass_scale,
-                (SAND_MATERIAL_COARSE / 1.8) ** .5, self._opening_seed, getattr(stream, "stride", 1))
+                (SAND_MATERIAL_COARSE / 1.8) ** .5, self._opening_seed, getattr(stream, "stride", 1),
+                transit.base)
             if flow_clock < visible_contact:
                 contact_ceiling = -math.inf
         _use_curve = len(_cx_arr) > 1

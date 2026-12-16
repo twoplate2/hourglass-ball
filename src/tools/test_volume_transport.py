@@ -1,5 +1,6 @@
 """Independent checks of nonuniform discharge and bulk transport."""
 
+import ast
 import math
 import sys
 from pathlib import Path
@@ -8,7 +9,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/app"))
-from volume_transport import volume_flow
+from volume_transport import uniform_flow, volume_flow
 from grain_style import B13_REFERENCE_RADIUS as R
 from neck_geometry import inner_width
 
@@ -44,6 +45,165 @@ class TransportChecks(unittest.TestCase):
             if sy > 0.0:
                 in_air += edge
         self.assertLessEqual(in_air, 42.0 * half**2 / (4 * R**3 / 3) + 1.0e-5)
+
+    @staticmethod
+    def selectable_periods():
+        # Read the actual slider limits without starting Kivy in CI.
+        settings = {}
+        for node in ast.parse((ROOT / "main.py").read_text(encoding="utf8")).body:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in ("BASE_PERIODS", "MULT_SLIDER_MAX", "MAX_DURATION"):
+                    settings[name] = ast.literal_eval(node.value)
+        periods = {base * k for _, base in settings["BASE_PERIODS"]
+                   for k in range(1, settings["MULT_SLIDER_MAX"] + 1)}
+        return sorted(periods), settings["MAX_DURATION"]
+
+
+    def test_gentle_timer_has_no_speed_switch_at_contact_or_cruise(self):
+        from volume_transport import gentle_flow
+        periods, _ = self.selectable_periods()
+        for duration in periods:
+            half = inner_width(duration, 2.*R) / 2.
+            f = gentle_flow(duration, half, 32.)
+            self.assertTrue(0. < f.start < f.flat_start < duration/2.)
+            self.assertLess(f.flat_end+f.recovery, f.tip_start)
+            self.assertAlmostEqual(f.mass(duration/2.), .5, places=10)
+            self.assertEqual(f.mass(0.), 0.)
+            self.assertEqual(f.mass(f.end), 1.)
+            self.assertEqual(f.mass(duration), 1.)
+            self.assertLess(f.end, duration)
+            self.assertGreater(f.cruise, 0.)
+            self.assertGreater(f.peak, f.v_start)
+            edges = [f.start, f.flat_start, f.flat_end, f.flat_end+f.recovery,
+                     f.tip_start, f.ease_end]
+            if f.reserve_length:
+                edges.append(f.tip_start-f.drain_span)
+            for t in edges:
+                dt = f.start * 1.e-5
+                left, mid, right = (f.rate(t+a)/f.peak for a in (-dt, 0., dt))
+                self.assertLess(abs(right - left), .0001, (duration,t))
+                self.assertLess(abs(left-2*mid+right), 1.e-8, (duration,t))
+            clock = np.unique(np.r_[np.linspace(0., f.flat_start, 13),
+                                     np.linspace(f.flat_end, f.flat_end+f.recovery, 9),
+                                     np.linspace(max(0., f.end-15.), duration, 35), edges, f.end])
+            x = f.coordinate(clock)
+            self.assertGreaterEqual(np.diff(x).min(), -1.e-8)
+            np.testing.assert_allclose(x, [f.coordinate(t) for t in clock], atol=1.e-7, rtol=0.)
+            self.assertGreaterEqual(min(np.diff([f.mass(t) for t in clock])), -1.e-11)
+            for gap in (25.,43.):
+                flow = gentle_flow(duration, half, gap)
+                self.assertGreater(flow.free_depth(duration-flow.end)*.79, gap)
+
+    def test_gentle_opening_timing_and_thin_tail(self):
+        from volume_transport import gentle_flow
+        for duration, first, peak in ((1.,.135,.285),(2.,.28,.58),(5.,.8,1.6),
+                                      (10.,1.6,3.2),(50.,2.28,4.56)):
+            f = gentle_flow(duration, inner_width(duration, 2*R)/2, 32.)
+            self.assertAlmostEqual(f.base.age_at(2.15*R), first)
+            self.assertAlmostEqual(f.flat_start, peak)
+            speeds = [f.rate(t) for t in np.linspace(0.,peak,121)]
+            self.assertTrue(np.all(np.diff(speeds) > 0.))
+            self.assertLess(f.rate(first), f.peak)
+            self.assertLess(f.rate(.5*duration + .8*first), f.peak)
+            self.assertLess(f.mass(.9*duration), .99)
+            self.assertLess(f.mass(f.end-.005), 1.)
+            self.assertGreater(f.mass(f.end-.005), .99)
+        ten = gentle_flow(10., inner_width(10., 2*R)/2, 32.)
+        self.assertAlmostEqual(ten.mass(1.6), .02331111853, places=8)
+        self.assertAlmostEqual(ten.mass(9.), .9790611, places=6)
+        self.assertAlmostEqual(ten.end, 9.872)
+
+    def test_hour_timers_keep_sand_over_the_neck_until_the_final_seconds(self):
+        from volume_transport import gentle_flow
+        from check_visible_sand_volume import gentle_release
+        for period in (1200.,1800.,3600.,36000.,360000.):
+            h = inner_width(period, 2*R)/2.
+            f = gentle_flow(period,h,32.)
+            # 0.217% covers the full throat of the 516 by 816 reference
+            # at the smallest aperture. The previous design emptied the
+            # upper body more than ten minutes early at 100 hours.
+            if period >= 3600:
+                self.assertGreater(1.-f.mass(period-10.), .00217)
+            times = np.unique(np.r_[0.,period/2.,period*.75,
+                                    np.linspace(period-25.,period,501)])
+            expected = gentle_release(times,period,h)
+            values = [f.mass(t) for t in times]
+            np.testing.assert_allclose(values, expected, atol=2.e-9, rtol=0.)
+            self.assertLess(max(abs(np.array(values)-times/period)), .005)
+            self.assertTrue(np.all(np.diff(values)>=0.))
+
+    def test_uniform_discharge_and_tail_for_all_timers(self):
+        periods, maximum = self.selectable_periods()
+        self.assertEqual(periods[-1], maximum)
+        for period in periods:
+            half = .5 * inner_width(period, 2.*R)
+            span = min(1., .10 * period)
+            with self.subTest(period=period):
+                flow = uniform_flow(period, half, 32.)
+                self.assertAlmostEqual(flow.end, period - .06 * span)
+                self.assertLessEqual(flow.peak, 1.15 * flow.charge / period)
+                ticks = np.linspace(0., period-span, 11)
+                np.testing.assert_allclose([flow.mass(t) for t in ticks], ticks / period,
+                                           atol=1.e-12, rtol=0.)
+                self.assertAlmostEqual(flow.mass(period)-flow.mass(period-1.), 1./period)
+                tail = np.linspace(period-span, period, 101)
+                mass = np.array([flow.mass(t) for t in tail])
+                self.assertEqual(mass[-1], 1.)
+                self.assertTrue(np.all(np.diff(mass) >= 0.))
+                self.assertTrue(np.all(np.diff(mass) <= 1.15 * np.diff(tail)/period + 1.e-12))
+                np.testing.assert_allclose(flow.coordinate(tail),
+                                           [flow.coordinate(t) for t in tail], rtol=0., atol=1.e-8)
+
+    def test_uniform_last_grains_have_time_to_land(self):
+        for period in (1., 2., 5., 10., 15., 50., 600., 3600., 360000.):
+            for gap in (25., 32., 43.):
+                with self.subTest(period=period, gap=gap):
+                    half = .5 * inner_width(period, 2.*R)
+                    flow = uniform_flow(period, half, gap)
+                    births = np.linspace(flow.start, flow.end, 41)
+                    for bulk in (True, False):
+                        y, _ = flow.motion(period-births, .8, -.9, gap, 1., birth=births, bulk=bulk)
+                        self.assertLessEqual(y.max(), .01)
+                    # The last slice still has a visible flight after separation.
+                    y, _ = flow.motion(.5*(period-flow.end), 0., 0., gap, 1., birth=flow.end)
+                    self.assertGreater(y, 0.)
+
+    def test_upper_surface_speed_through_first_landing(self):
+        """Retain the v3 reference controls for historical captures."""
+        from volume_transport import arrival_end
+        periods, maximum = self.selectable_periods()
+        self.assertEqual(periods[-1], maximum)
+        for period in periods:
+            half, opening = self.flow(period)
+            for gap in (25., 43.):
+                with self.subTest(period=period, gap=gap):
+                    stop = arrival_end(period, half, gap)
+                    flow = volume_flow(period, half, stop)
+                    self.assertLess(flow.flat_start, flow.flat_end)
+                    self.assertEqual(flow.mass(stop), 1.)
+                    self.assertLess(stop, period)
+                    # Equal time intervals must discharge equal volumes during
+                    # steady flow, even when the entire plateau is under 1 s.
+                    steady = np.linspace(flow.flat_start, flow.flat_end, 11)
+                    volumes = np.diff([flow.mass(t) for t in steady])
+                    self.assertGreater(volumes.min(), 0.)
+                    self.assertLess(np.ptp(volumes), 1.e-12)
+                    # Same flight until the head has traversed the lower bulb.
+                    launch = np.linspace(0., opening.start, 21)
+                    np.testing.assert_array_equal(flow.coordinate(launch), opening.coordinate(launch))
+                    # Compare adjacent intervals (100 ms for the recorded 10 s timer).
+                    dt = min(.01 * period, .1)
+                    span = min(flow.start, .3 * (stop - flow.start))
+                    times = np.arange(flow.start - 2*dt, flow.start + span + 2*dt, dt)
+                    lost = np.array([flow.mass(t) for t in times])
+                    drop = .5 - np.sin(np.arcsin(1. - 2.*lost) / 3.)
+                    speeds = np.diff(drop) / dt
+                    self.assertTrue(np.all(speeds > 0.))
+                    # A single step must not consume a fifth of the peak speed.
+                    self.assertLess(np.max(abs(np.diff(speeds))) / speeds.max(), .2)
+                    np.testing.assert_allclose(flow.coordinate(times),
+                                               [flow.coordinate(t) for t in times], atol=1.e-8, rtol=0.)
 
     def test_coordinate_scalar_and_vector_agree_across_stop(self):
         for duration in (1.0, 5.0, 50.0, 300.0):

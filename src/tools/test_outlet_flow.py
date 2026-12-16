@@ -90,10 +90,10 @@ class OutletFlowControls(unittest.TestCase):
         from check_visible_sand_volume import swept_release, release_stop
         from volume_transport import volume_flow, arrival_end
         from neck_geometry import inner_width
-        for period in (1., 5., 15., 50.):
+        for period in (1., 5., 10., 15., 50.):
             half = .5 * inner_width(period, 2.*208.845)
             stop = arrival_end(period, half, 32.)
-            meta = dict(period=period, outlet_profile="swept-volume-v2", release_end=stop,
+            meta = dict(period=period, outlet_profile="swept-volume-v3", release_end=stop,
                         frames=[dict(geometry=dict(surface_y=450., radius=208.845,
                                                    lower_radius=209., outlet_y=0.))])
             self.assertAlmostEqual(release_stop(meta), stop)
@@ -103,12 +103,50 @@ class OutletFlowControls(unittest.TestCase):
             flow = volume_flow(period, half, stop)
             times = np.arange(0., period+1., 1./60.)
             actual = [flow.mass(t) for t in times]
-            np.testing.assert_allclose(actual, swept_release(times, period, half, stop),
+            np.testing.assert_allclose(actual, swept_release(times, period, half, stop, adaptive=True),
                                        atol=1.e-6, rtol=0.)
             samples = from_curve(times, np.array(actual))
-            check_outlet_flow(samples, period, reference_half=half, release_end=stop)
+            check_outlet_flow(samples, period, reference_half=half, release_end=stop, adaptive=True)
+            # Historical v2 captures still require the original ramp, and
+            # a v2 speed jump must not pass as a v3 capture.
+            previous = from_curve(times, swept_release(times, period, half, stop))
+            check_outlet_flow(previous, period, reference_half=half, release_end=stop)
+            with self.assertRaises(ValueError):
+                check_outlet_flow(previous, period, reference_half=half, release_end=stop, adaptive=True)
+            with self.assertRaises(ValueError):
+                check_outlet_flow(samples, period, reference_half=half, release_end=stop)
             with self.assertRaises(ValueError):
                 check_outlet_flow(samples, period, reference_half=half)
+
+    def test_uniform_tail_c_cannot_borrow_from_another_second_or_burst(self):
+        from check_visible_sand_volume import release_stop, uniform_release
+        times = np.arange(661) / 60.
+        target = uniform_release(times, 10., 31.)
+        options = dict(reference_half=31., release_end=9.94, uniform_tail=True)
+        check_outlet_flow(from_curve(times, target), 10., **options)
+        wrong_second = target.copy()
+        wrong_second[120] += .0001
+        with self.assertRaisesRegex(ValueError, "完整计时秒"):
+            check_outlet_flow(from_curve(times, wrong_second), 10., **options)
+        burst = target.copy()
+        burst[571] += .0004
+        with self.assertRaisesRegex(ValueError, "115%"):
+            check_outlet_flow(from_curve(times, burst), 10., **options)
+        with self.assertRaisesRegex(ValueError, "停供"):
+            release_stop(dict(period=10., outlet_profile="uniform-tail-c", release_end=9.91))
+
+    def test_gentle_curve_rejects_an_equal_volume_clock_or_early_empty_cup(self):
+        from check_visible_sand_volume import gentle_release, uniform_release, release_stop
+        times = np.arange(661)/60.
+        target = gentle_release(times, 10., 31.)
+        opts = dict(reference_half=31., release_end=9.872, gentle=True)
+        check_outlet_flow(from_curve(times, target), 10., **opts)
+        for other in (uniform_release(times, 10., 31.),
+                      np.where(times>=9., 1., target)):
+            with self.assertRaises(ValueError):
+                check_outlet_flow(from_curve(times, other), 10., **opts)
+        with self.assertRaisesRegex(ValueError, "停供"):
+            release_stop(dict(period=10., outlet_profile="gentle-tail-v1", release_end=9.94))
 
     def test_each_side_of_the_outlet_must_match(self):
         times = np.arange(0., 6., 1. / 30.)
@@ -257,7 +295,7 @@ class ApplicationOutletFlowTests(unittest.TestCase):
         model = type("Glass", (), {name: namespace[name] for name in names})()
         model._R_inner = radius = B13_REFERENCE_RADIUS
         model._geom_ready = True
-        for duration, half in ((1., 31.), (5., 31.), (20., 22.), (50., 17.), (6000., 5.)):
+        for duration, half in ((1., 31.), (5., 31.), (10., 31.), (20., 22.), (50., 17.), (6000., 5.)):
             with self.subTest(duration=duration):
                 model.duration, model._sand_timing = duration, None
                 model._sand_neck = SandNeck(radius, 99., [(half+15., 109.), (half, 80.)],
@@ -266,6 +304,12 @@ class ApplicationOutletFlowTests(unittest.TestCase):
                 model._lower_sand_top = 51.
                 start, cutoff, reserve = model._transfer_timing()
                 self.assertEqual(start, 0.)
+                reference = min(duration*.16, 1.6*(duration/10.)**.25, 2.28)
+                self.assertAlmostEqual(cutoff, duration - .08*reference)
+                seconds = np.arange(int(duration)+1)
+                discharge = np.array([model._released_fraction_at(t) for t in seconds])
+                self.assertTrue(np.all(np.diff(discharge)>0.))
+                self.assertAlmostEqual(model._released_fraction_at(duration*.5), .5)
                 self.assertLess(cutoff, duration)
                 self.assertEqual(model._released_fraction_at(cutoff), 1.)
                 self.assertLess(model._released_fraction_at(cutoff-.01), 1.)
@@ -282,13 +326,27 @@ class ApplicationOutletFlowTests(unittest.TestCase):
                 self.assertEqual(model._upper_sand_fraction(), 0.)
                 self.assertEqual(model._supply_elapsed, duration)
                 try:
-                    from check_visible_sand_volume import swept_release
-                    np.testing.assert_allclose(values, swept_release(times, duration, half, cutoff),
-                                               rtol=0., atol=1.e-6)
+                    from check_visible_sand_volume import gentle_release
+                    self.assertEqual(model._outlet_flow().release_profile, "gentle-tail-v1")
+                    np.testing.assert_allclose(values, gentle_release(times, duration, half),
+                                               rtol=0., atol=1.e-9)
                     check_outlet_flow(from_curve(times, np.array(values)), duration,
-                                      reference_half=half, release_end=cutoff)
+                                      reference_half=half, release_end=cutoff, gentle=True)
                 except ValueError as error:
                     raise self.failureException(str(error)) from None
+
+        # Rebuilding the glass at a different scale can change the recovered
+        # aperture by one ULP. A paused frame must use the exact posted debit.
+        model.duration, model.elapsed = 5., 4.600000000001046
+        model._sand_timing = (0., 4.97, .012645134671904203)
+        model._sand_active = True
+        model._last_release_time = model.elapsed
+        model._taper["t_in"] = 35.50365000000001
+        model._sand_released = model._released_fraction_at(model.elapsed)
+        before = model._upper_sand_fraction()
+        model._taper["t_in"] = 35.50365
+        self.assertEqual(model._upper_sand_fraction(), before)
+        self.assertGreater(model._upper_sand_fraction(model.elapsed - .1), before)
 
 
 if __name__ == "__main__":

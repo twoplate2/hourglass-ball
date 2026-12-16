@@ -108,10 +108,15 @@ def _last_packet_width(remaining, minimum=.18):
     return minimum + (1. - minimum) * remaining * remaining * (3. - 2. * remaining)
 
 
-def _target_grain_rate(end, half, floor_depth, grain_scale):
+def _arch_span(end, transit):
+    # The optical nose and the first collision must use the same birth delay.
+    return min(.12 * transit.age_at(2.15 * REFERENCE_RADIUS), .125 / time_scale_for_duration(end))
+
+
+def _target_grain_rate(end, half, floor_depth, grain_scale, transit=None):
     """Choose a steady grain rate utilizing the single 4096-quad batch richly."""
-    transit = hourglass_transit(end, half)
-    full_flight = max(0.06, transit.age_at(floor_depth))
+    transit = transit or hourglass_transit(end, half)
+    full_flight = max(.025, transit.age_at(floor_depth))
     width_factor = max(0.22, half / REFERENCE_HALF) ** 0.70
     target_live = 3300.0 * width_factor / (max(0.55, grain_scale) ** 1.25)
     target_live = min(3920.0, max(1600.0, target_live))
@@ -128,13 +133,13 @@ def _birth_samples(serial, rate, seed_shift, arch_span):
 
 
 @lru_cache(maxsize=32)
-def _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride):
+def _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride, transit):
     """Sample the leading optical trajectories once for the empty cup."""
-    transit = hourglass_transit(end, half)
-    rate = _target_grain_rate(end, half, max(20., floor_depth), grain_scale)
+    transit = transit or hourglass_transit(end, half)
+    rate = _target_grain_rate(end, half, max(20., floor_depth), grain_scale, transit)
     flight = transit.age_at(floor_depth)
     fastest = flight / transit.lane_factor(0., 1.)
-    arch_span = min(.20 * end, .125 / time_scale_for_duration(end))
+    arch_span = _arch_span(end, transit)
     seed_shift = int(opening_seed or 0) * 6364136223846793005 & (BLOCK - 1)
     lanes, jitter = _birth_material()[1:3]
     ranks = (2, 3, 5, 8, 17, 35)
@@ -152,14 +157,14 @@ def _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride)
         count *= 2
 
 
-def first_visible_floor_contact(end, half, floor_depth, grain_scale, opening_seed, stride=1):
-    return _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride)[0][0]
+def first_visible_floor_contact(end, half, floor_depth, grain_scale, opening_seed, stride=1, transit=None):
+    return _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride, transit)[0][0]
 
 
 @lru_cache(maxsize=32)
-def opening_contact_shares(end, half, floor_depth, grain_scale, opening_seed, stride):
+def opening_contact_shares(end, half, floor_depth, grain_scale, opening_seed, stride, transit=None):
     """Split one carrier across the pioneer grains and the denser following flow."""
-    arrivals = _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride)
+    arrivals = _opening_arrivals(end, half, floor_depth, grain_scale, opening_seed, stride, transit)
     return tuple((birth, lane, jitter, weight) for (_, birth, lane, jitter), weight in
                  zip(arrivals, (.002, .012, .026, .08, .22, .66)))
 
@@ -170,12 +175,12 @@ class _BirthWindow:
     CAPACITY = 8192
     CHUNK = 512
 
-    def __init__(self, end, half, rate, seed_shift, first_exit):
+    def __init__(self, end, transit, rate, seed_shift, first_exit):
         self.end, self.rate = end, rate
         self.seed_shift, self.first_exit = seed_shift, first_exit
-        self.transit = hourglass_transit(end, half)
+        self.transit = transit
         self.scale = time_scale_for_duration(end)
-        self.arch = min(.20 * end, .125 / self.scale)
+        self.arch = _arch_span(end, transit)
         self.pinch = min(.14 * end, .34 / self.scale)
         self.start = self.stop = 0
         self.fields = None
@@ -216,8 +221,8 @@ class _BirthWindow:
 
 
 @lru_cache(maxsize=2)
-def _birth_window(end, half, rate, seed_shift, first_exit):
-    return _BirthWindow(end, half, rate, seed_shift, first_exit)
+def _birth_window(end, transit, rate, seed_shift, first_exit):
+    return _BirthWindow(end, transit, rate, seed_shift, first_exit)
 
 
 def sample_grains(
@@ -237,6 +242,7 @@ def sample_grains(
     neck=None,
     landed=None,
     cached=False,
+    transit=None,
 ):
     """Sample persistent airborne grains in <0.45 ms with exact first-contact sync."""
     (
@@ -259,11 +265,11 @@ def sample_grains(
         empty = np.empty(0, dtype=np.float64)
         return Grains(np.empty(0, dtype=np.int64), empty, empty, empty, empty, empty)
 
-    transit = hourglass_transit(end, half)
+    transit = transit or hourglass_transit(end, half)
     t_scale = time_scale_for_duration(end)
-    rate = _target_grain_rate(end, half, floor_depth, grain_scale)
+    rate = _target_grain_rate(end, half, floor_depth, grain_scale, transit)
 
-    arch_span = min(0.20 * end, 0.125 / t_scale)
+    arch_span = _arch_span(end, transit)
     tail_pinch = min(0.14 * end, 0.34 / t_scale)
     min_factor = transit.lane_factor(1.0, -1.0)
     max_flight = transit.age_at(limit + 8.0 * grain_scale) / max(0.25, min_factor) + arch_span + 0.03
@@ -285,7 +291,7 @@ def sample_grains(
     seed_shift = int(opening_seed or 0) * 6364136223846793005 & (BLOCK - 1)
     cached = cached and stride == 1 and last - first <= _BirthWindow.CAPACITY
     if cached:
-        window = _birth_window(end, half, rate, seed_shift, first_exit)
+        window = _birth_window(end, transit, rate, seed_shift, first_exit)
         serial, ids, birth, lane, factor, packed, allowed, narrow, waves = window.read(first, last)
         live_birth = (birth <= time) & allowed
     else:
@@ -432,9 +438,9 @@ def _ribbon_profile(time, end, half, gap, grain_scale, deepest, first_exit, open
     """Compute the seamless lip-joined granular core backing ribbon."""
     if time <= first_exit or half <= 2.2 * grain_scale:
         return None
-    transit = hourglass_transit(end, half)
+    transit = flow.base if flow is not None else hourglass_transit(end, half)
     t_scale = time_scale_for_duration(end)
-    arch_span = min(0.20 * end, 0.125 / t_scale)
+    arch_span = _arch_span(end, transit)
 
     dt_open = max(0.0, time - first_exit)
     # Center median grain depth (fastest +jitter pioneer grains run naturally ahead
@@ -1040,10 +1046,12 @@ class TextureStream(StreamArea):
 
     def prepare(self, seed, duration, floor, grain_scale):
         if self.parallel:
+            from volume_transport import gentle_transit
             _, outlet, scale, half = self.jet
-            rate = _target_grain_rate(duration, half, max(20., (outlet-floor)/scale), grain_scale)
+            transit = gentle_transit(duration, half)
+            rate = _target_grain_rate(duration, half, max(20., (outlet-floor)/scale), grain_scale, transit)
             shift = int(seed) * 6364136223846793005 & (BLOCK - 1)
-            _birth_window(duration, half, rate, shift, 0.).read(0, 1)
+            _birth_window(duration, transit, rate, shift, 0.).read(0, 1)
 
     def close(self):
         self.image.close()
@@ -1277,6 +1285,8 @@ def install(widget_class):
 
         # Launch right from t=0 at the filled lip so visible first impact and
         # _fall_delay / mass-carrier impact are synchronized to the millisecond.
+        from volume_transport import volume_flow
+        flow = w._outlet_flow() if hasattr(w, "_outlet_flow") else volume_flow(end, half)
         grains = sample_grains(
             time,
             end,
@@ -1289,10 +1299,9 @@ def install(widget_class):
             opening_seed=seed,
             first_exit=0.0,
             floor_depth=floor_depth,
+            transit=flow.base,
             cached=isinstance(stream, HybridStream) or getattr(stream, "parallel", False),
         )
-        from volume_transport import volume_flow
-        flow = w._outlet_flow() if hasattr(w, "_outlet_flow") else volume_flow(end, half)
         if (time >= flow.tip_start
                 and getattr(getattr(w, "pmass", None), "ndim", 0)):
             grains = _tail_packet_grains(w, grains, time, flow, scale, grain_scale, seed)

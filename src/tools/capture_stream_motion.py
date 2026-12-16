@@ -50,9 +50,10 @@ def capture(args):
             sys.path[:0]=[str(args.runtime/"src/app"),str(args.runtime/"src"),str(args.runtime)]
             if args.b13_path:
                 import b13_stream
-                renderer = {"fixed": b13_stream.FixedGpuStream,
-                            "texture": b13_stream.TextureStream,
-                            "hybrid": b13_stream.HybridStream}[args.b13_path]
+                # The 3.64 visual reference predates the fixed-grid path.
+                renderer = getattr(b13_stream, {"fixed": "FixedGpuStream",
+                                                "texture": "TextureStream",
+                                                "hybrid": "HybridStream"}[args.b13_path])
                 if args.b13_path != "fixed":
                     b13_stream.stream_for_renderer = lambda _gpu: renderer
             game=load_module("motion_runtime",args.runtime/"main.py")
@@ -139,7 +140,7 @@ def capture(args):
             if getattr(game, "FLOW_RENDERER", None) == "b13" and hasattr(w, "_last_release_time"):
                 report["outlet_profile"] = "swept-volume-v1"
                 if hasattr(w, "_outlet_flow"):
-                    report["outlet_profile"] = "swept-volume-v2"
+                    report["outlet_profile"] = getattr(w._outlet_flow(), "release_profile", "swept-volume-v2")
                     report["release_end"] = w._transfer_timing()[1]
             report.update(version=game.APP_VERSION,renderer=w.flow_renderer,grain=args.grain,period=args.period,
                           color=args.color,
@@ -153,8 +154,14 @@ def capture(args):
                 report["canvas_dimensions"]=[args.width,args.height]
                 report["crop_box"]=list(crop)
                 report["dimensions"]=[crop[2]-crop[0],crop[3]-crop[1]]
+            tail_trace = None
+            tail_start = max(.60*args.period, min(args.period-1.5, .82*args.period))
             for i in range(report["expected_frames"]):
-                t=args.start+i/args.fps;advance(t);w.redraw()
+                t=args.start+i/args.fps
+                if getattr(args, "tail_audit", False) and tail_trace is None and t >= tail_start:
+                    from tail_audit import TailTrace
+                    tail_trace = TailTrace(w,args.output)
+                advance(t);w.redraw()
                 if args.b13_path and w._bore_color.a != float(w.get_remaining() <= .001):
                     raise RuntimeError(f"Glass marks disagree with timer at {t:.6f}s")
                 if trace:assert_particle_meshes(w)
@@ -182,7 +189,9 @@ def capture(args):
                 if args.volume_audit:
                     frame = report["frames"][-1]
                     frame["carrier_mass"] = math.fsum(w.pmass[:w.pn]) + w._sand_pending
-                    if t >= report.get("release_end", args.period):
+                    if tail_trace is not None:
+                        tail_trace.frame(i,t)
+                    if t >= report.get("release_end", args.period) or tail_trace is not None:
                         # Render a paired view without the free jet. Do not tick,
                         # redraw the widget or advance any random state in between.
                         stream = w._short_flow_context
@@ -215,6 +224,8 @@ def capture(args):
                 if i % (300 if args.volume_audit else 30) == 0:
                     save()
                     print("MOTION_FRAME", i, flush=True)
+            if tail_trace is not None:
+                report["tail_trace"]=tail_trace.finish()
             report["final_physics"]=helper.physical_state(w,game)
             if trace:report["continuity"]=dict(passed=True,births=trace.births,
                 contacts=trace.contacts,survivor_steps=trace.survivor_steps,mesh_frames=len(report["frames"]))
@@ -260,9 +271,13 @@ if __name__=="__main__":
     p.add_argument("--benchmark",action="store_true")
     p.add_argument("--seed", type=int, help="Set both the opening seed and random streams")
     p.add_argument("--b13-path", choices=("texture", "hybrid", "fixed"), help="Select the PC B13 renderer")
+    p.add_argument("--tail-audit", action="store_true",
+                   help="Include pre-bell pairs and a trace of impacts, geometry and optical samples")
     p.add_argument("--volume-audit", action="store_true",
                    help="Save mass samples and same-clock post-deadline frames without the stream")
     args=p.parse_args();args.runtime=args.runtime.resolve();args.output=args.output.resolve()
+    if args.tail_audit:
+        args.volume_audit = True
     if args.volume_audit and (args.start != 0 or args.color != 0 or args.crop_stream
                               or args.wrap or args.seconds <= args.period or not args.b13_path):
         p.error("Volume audit needs --b13-path, full gold frames from 0 through settling")

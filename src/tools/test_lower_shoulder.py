@@ -10,10 +10,10 @@ from grain_style import B13_REFERENCE_RADIUS, hourglass_transit
 from mound_blend import Shoulder
 
 
-def glass(width, height, period):
+def glass(width, height, period, *, aperture_ratio=None):
     outer, wall = body_metrics(width, height)
     r = outer - wall
-    a = inner_width(period, 2*r)/2
+    a = inner_width(period, 2*r)/2 if aperture_ratio is None else aperture_ratio*r
     b = min(.45*outer, max(a+wall+2, 2.2*(a+wall), 1.06*math.sqrt(outer**2-r**2)))-wall
     gap = math.sqrt(outer**2-(a+wall)**2) + .055*height/2 - r
     top = gap + r - math.sqrt(r*r-b*b)
@@ -101,7 +101,8 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(SandNeck._round_rim(straight, [0., 0., 0.], 1., 9.), straight)
 
     def test_existing_room_and_short_oversupply(self):
-        for w,h,t in [(464,860,1),(464,860,2),(360,820,4),(400,875,5),(320,800,7)]:
+        for w,h,t in [(464,860,1),(464,860,2),(360,820,4),(400,875,5),(320,800,7),
+                      (464,860,5),(464,860,10)]:
             with self.subTest(size=(w,h),period=t):
                 neck = glass(w,h,t)
                 lift = Shoulder.for_neck(neck)
@@ -114,8 +115,16 @@ class CapacityTests(unittest.TestCase):
                 self.assertLessEqual(1+extra/neck.capacity,neck.charged_volume_ratio)
                 for i,(r,y) in enumerate(zip(neck.radii,neck.heights)):
                     self.assertLessEqual(lift.at(r), neck.gap + neck.sag(r)-y+1e-7)
-        for t in (5,10,15,50,600,360000):
+        for t in (15,50,600,360000):
             self.assertIsNone(Shoulder.for_neck(glass(464,860,t)))
+
+    def test_original_five_and_ten_second_apertures_need_no_shoulder(self):
+        # Reproduce the original narrow geometry even after the timer mapping changes.
+        for t in (5, 10):
+            ratio = .145 * (.098/.145) ** (math.log(t/5.) / math.log(10.))
+            neck = glass(464, 860, t, aperture_ratio=ratio)
+            self.assertLessEqual(neck.charged_volume_ratio - 1., Shoulder.FREE_VOLUME)
+            self.assertIsNone(Shoulder.for_neck(neck))
 
     def test_contact_curve_and_capacity_share_the_same_flare(self):
         from test_mound_blend import model

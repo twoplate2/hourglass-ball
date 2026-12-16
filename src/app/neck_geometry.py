@@ -2,11 +2,14 @@
 import math
 from bisect import bisect_right
 
-MAX_RATIO = 0.175
-FIVE_SECOND_RATIO = 0.145
+# Keep short openings within the full-height grain budget at normal density.
+MAX_RATIO = 0.180
+FIVE_SECOND_RATIO = 0.170
+TEN_SECOND_RATIO = 0.150
 FIFTY_SECOND_RATIO = 0.098
 MIN_RATIO = 0.026
 WIDE_PERIOD = 5.0
+TEN_SECONDS = 10.0
 MID_PERIOD = 50.0
 NARROW_PERIOD = 36000.0
 
@@ -27,9 +30,12 @@ def inner_width(period, diameter):
     if period < WIDE_PERIOD:
         u = math.log(period) / math.log(WIDE_PERIOD)
         return diameter * MAX_RATIO * (FIVE_SECOND_RATIO / MAX_RATIO) ** u
+    if period < TEN_SECONDS:
+        u = math.log(period / WIDE_PERIOD) / math.log(TEN_SECONDS / WIDE_PERIOD)
+        return diameter * FIVE_SECOND_RATIO * (TEN_SECOND_RATIO / FIVE_SECOND_RATIO) ** u
     if period < MID_PERIOD:
-        u = math.log(period / WIDE_PERIOD) / math.log(MID_PERIOD / WIDE_PERIOD)
-        return diameter * FIVE_SECOND_RATIO * (FIFTY_SECOND_RATIO / FIVE_SECOND_RATIO) ** u
+        u = math.log(period / TEN_SECONDS) / math.log(MID_PERIOD / TEN_SECONDS)
+        return diameter * TEN_SECOND_RATIO * (FIFTY_SECOND_RATIO / TEN_SECOND_RATIO) ** u
     u = min(1.0, math.log(period / MID_PERIOD) / math.log(NARROW_PERIOD / MID_PERIOD))
     return diameter * FIFTY_SECOND_RATIO * (MIN_RATIO / FIFTY_SECOND_RATIO) ** u
 

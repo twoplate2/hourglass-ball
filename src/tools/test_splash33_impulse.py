@@ -74,7 +74,7 @@ def representative_motion(source,period,geometry_scale=1.):
 
 def opening_capacity_samples(source):
     """Real widget travel time and full-cylinder upper bound on the reference glass."""
-    for duration in (1., 5., 20., 50., 6000.):
+    for duration in (1., 5., 10., 20., 50., 6000.):
         glass = representative_motion(source, duration, 1040. / 455.)
         arrival = glass._fall_delay
         depth = 2. * glass._neck_y - glass._taper["y_bot"] - glass._lower_sand_bot
@@ -103,16 +103,36 @@ def launch(fn,*,seed=297,scale=1.,x=270.,radius=208.8,reference=None,
 
 
 class Splash33ImpulseTests(unittest.TestCase):
-    def test_bulk_front_fits_the_charge_while_splash_speed_stays_comfortable(self):
-        samples = list(opening_capacity_samples(self.current))
+    def test_legacy_opening_time_windows(self):
+        # v3.89 used the slow opening. Keep those limits for its actual clock.
+        samples = list(opening_capacity_samples(historical('f38ef4dd75aa26c87a4ca79f8b22d92b57dacee2')))
         arrivals = [arrival for _, arrival, _, _ in samples]
         self.assertTrue(.28 < arrivals[0] < .43)
         self.assertTrue(1.20 < arrivals[1] < 1.55)
         self.assertGreater(min(arrivals[2:]), 2.0)
         self.assertLess(max(arrivals[2:]) - min(arrivals[2:]), .05)
+
+    def test_bulk_front_fits_the_charge_while_splash_speed_stays_comfortable(self):
+        samples = list(opening_capacity_samples(self.current))
+        # Keep the actual first flight and the maximum swept volume separate.
+        radius = 208.845
+        head = 2.15 * radius
         splash_scale = samples[0][0]._particle_motion_scale
-        for glass, arrival, released, _capacity in samples:
+        for glass, arrival, released, capacity in samples:
             with self.subTest(duration=glass.duration):
+                scale = radius / glass._R_inner
+                half = glass._taper["t_in"] * scale
+                depth = (2.*glass._neck_y - glass._taper["y_bot"] - glass._lower_sand_bot) * scale
+                from volume_transport import gentle_flow
+                time = min(.16*glass.duration, 1.6*(glass.duration/10.)**.25, 2.28)
+                if glass.duration <= 2.:
+                    time = {1.: .135, 2.: .28}[glass.duration]
+                speed = 34.2/time
+                released = gentle_flow(glass.duration, half, 32.).mass(arrival)
+                gravity = 2.*(head - speed*time) / time**2
+                expected = (math.sqrt(speed**2 + 2.*gravity*depth) - speed) / gravity / 1.035
+                self.assertAlmostEqual(arrival, expected, delta=1.e-6)
+                self.assertLessEqual(released, capacity)
                 self.assertAlmostEqual(glass._particle_motion_scale, splash_scale)
                 self.assertGreater(arrival, 0.)
                 self.assertLess(released, .45)

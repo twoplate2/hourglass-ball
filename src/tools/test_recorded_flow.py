@@ -86,6 +86,50 @@ class RecordedFlowTests(unittest.TestCase):
             self.assertGreater(len(g.serial), 250)
             self.assertLessEqual(len(g.serial), 4096)
 
+    def test_uniform_opening_budget_and_cached_arrivals(self):
+        from b13_stream import first_visible_floor_contact
+        from volume_transport import uniform_transit
+        floor = 2. * R
+        for period in (1., 2., 3., 4., 5., 6., 9., 10., 11., 15., 50., 600., 360000.):
+            half = inner_width(period, floor) / 2.
+            law = uniform_transit(period, half)
+            for seed in (19, 97, 181):
+                with self.subTest(period=period, seed=seed):
+                    args = dict(floor_depth=floor, opening_seed=seed, transit=law)
+                    time = 1.5 * law.age_at(floor)
+                    grains = sample_grains(time, period, half, floor, **args)
+                    self.assertGreater(len(grains.serial), 250)
+                    self.assertLessEqual(len(grains.serial), 4096)
+                    cached = sample_grains(time, period, half, floor, cached=True, **args)
+                    np.testing.assert_array_equal(cached.serial, grains.serial)
+                    np.testing.assert_array_equal(cached.depth, grains.depth)
+                    hit = first_visible_floor_contact(period, half, floor, 1., seed, transit=law)
+                    for offset, reached in ((-.0001, False), (.0001, True)):
+                        front = sample_grains(hit+offset, period, half, floor, 1., floor+100., **args)
+                        self.assertEqual(np.count_nonzero(front.depth >= floor) >= 3, reached)
+
+    def test_gentle_opening_budget_and_cached_arrivals(self):
+        from b13_stream import first_visible_floor_contact
+        from volume_transport import gentle_transit
+        floor = 2. * R
+        for period in (1., 2., 3., 4., 5., 6., 9., 10., 11., 15., 50., 600., 360000.):
+            half = inner_width(period, floor) / 2.
+            law = gentle_transit(period, half)
+            for seed in (19, 97, 181):
+                with self.subTest(period=period, seed=seed):
+                    args = dict(floor_depth=floor, opening_seed=seed, transit=law)
+                    time = 1.5 * law.age_at(floor)
+                    grains = sample_grains(time, period, half, floor, **args)
+                    self.assertGreater(len(grains.serial), 250)
+                    self.assertLessEqual(len(grains.serial), 4096)
+                    cached = sample_grains(time, period, half, floor, cached=True, **args)
+                    np.testing.assert_array_equal(cached.serial, grains.serial)
+                    np.testing.assert_array_equal(cached.depth, grains.depth)
+                    hit = first_visible_floor_contact(period, half, floor, 1., seed, transit=law)
+                    for offset, reached in ((-.0001, False), (.0001, True)):
+                        front = sample_grains(hit+offset, period, half, floor, 1., floor+100., **args)
+                        self.assertEqual(np.count_nonzero(front.depth >= floor) >= 3, reached)
+
     def test_core_ribbon_feathers_at_opening_nose_and_draining_tail(self):
         half, flow = glass(15.0)
         floor = 2.0 * R

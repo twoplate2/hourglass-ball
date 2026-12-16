@@ -75,10 +75,15 @@ def arrival_end(period, half, clearance):
 
 
 class VolumeFlow:
+    """Swept-volume reference for legacy captures and shared packet motion."""
+    stretch = 1.
+
     def __init__(self, duration, half, release_end=None):
+        self.release_profile = "swept-volume-v1" if release_end is None else "swept-volume-v3"
         self.end = duration if release_end is None else release_end
         self.half = half
         self.base = B13Transit.for_glass(duration, half)
+        self.tail_gravity = self.base.gravity
         # Reference-sphere volume divided by lip area. The glass controller
         # accounts for the initially filled neck in its reservoir balance.
         self.charge = (4.0 * R**3 / 3.0) / (half * half)
@@ -93,12 +98,20 @@ class VolumeFlow:
         length = self.base.depth_at(self.start)
         self.at_start = volume(length)
         self.v_start = self.base.speed_at(self.start) * stream_core_width_ratio(length) ** 2
-        self.rise = min(0.24 * (duration - self.start), 0.42 / scale)
-        self.fall = min(0.17 * (duration - self.start), 0.30 / scale)
+        remaining = duration - self.start
+        rise = .42 / scale
+        self.fall = min(.17 * remaining, .30 / scale)
         if release_end is not None:
+            # The free-falling head limits the opening flux. Once it lands,
+            # ease into the required flow over a fraction of that flight time.
+            # Long timers can need a slowdown instead of an acceleration.
+            mean = (self.total - self.at_start) / remaining
+            contrast = abs(mean - self.v_start) / max(mean, self.v_start)
+            rise = max(rise, self.start * contrast)
             # With a one-second glass even a single display interval can
             # consume the whole exposed tail. Start decelerating earlier.
-            self.fall = min(.34 * (duration - self.start), .80 / scale)
+            self.fall = min(.34 * remaining, .80 / scale)
+        self.rise = min(.24 * remaining, rise)
         self.flat_start = self.start + self.rise
         self.flat_end = duration - self.fall
         self.v_end = self.base.v0
@@ -125,6 +138,9 @@ class VolumeFlow:
     def depth_at(self, age):
         return self.base.depth_at(age)
 
+    def opening_coordinate(self, t):
+        return volume(self.base.depth_at(t))
+
     def coordinate(self, t):
         if getattr(t, "ndim", 0):
             # Avoid evaluating huge, unused powers on hour-long timers.
@@ -138,7 +154,7 @@ class VolumeFlow:
                     continue
                 val = t[test]
                 if cutoff == self.start:
-                    c[test] = volume(self.base.depth_at(val))
+                    c[test] = self.opening_coordinate(val)
                 elif cutoff == self.flat_start:
                     u = (val - self.start) / self.rise
                     c[test] = self.at_start + self.rise * (
@@ -154,7 +170,7 @@ class VolumeFlow:
                 c[settled] = self.total + volume(self.base.depth_at(t[settled] - self.end))
             return c
         if t <= self.start:
-            return volume(self.base.depth_at(t))
+            return self.opening_coordinate(t)
         if t < self.flat_start:
             u = (t - self.start) / self.rise
             return self.at_start + self.rise * (
@@ -211,7 +227,7 @@ class VolumeFlow:
             # travelled beyond the floor (large clock jumps).
             # Ballistic edge samples need their own travel bound too.
             cutoff = min(
-                self.coordinate(clock) - volume(floor_depth + 4.0) / 0.79,
+                self.coordinate(clock) - volume(floor_depth + 4.0) / (.79 * self.stretch),
                 self.coordinate(max(0.0, clock - self.age_at(floor_depth + 4.0) / 0.70)),
             )
             if cutoff > self.coordinate(start):
@@ -254,7 +270,7 @@ class VolumeFlow:
             previous = current
 
     def free_depth(self, age):
-        return age * (self.v_end * self.tip_scale + .5 * self.base.gravity * age)
+        return age * (self.v_end * self.tip_scale * self.stretch + .5 * self.tail_gravity * age)
 
     def tail_distance(self, t):
         """Signed travel to the last slice in swept-volume coordinates.
@@ -268,9 +284,9 @@ class VolumeFlow:
             q = np.maximum(0., left - .5 * self.taper)
             x = np.where(q < .5 * self.tip, np.sqrt(2. * self.tip * q), q + .5 * self.tip)
             x = np.where(left < self.taper, left * self.tip_scale, x)
-            return np.where(t >= self.end, -volume(self.free_depth(np.maximum(0., t-self.end))), x)
+            return np.where(t >= self.end, -volume(self.free_depth(np.maximum(0., t-self.end))) / self.stretch, x)
         if t >= self.end:
-            return -volume(self.free_depth(t - self.end))
+            return -volume(self.free_depth(t - self.end)) / self.stretch
         if left < self.taper:
             return left * self.tip_scale
         q = left - .5 * self.taper
@@ -279,15 +295,15 @@ class VolumeFlow:
     def tip_rate(self, t):
         if t >= self.end:
             age = t - self.end
-            speed = self.v_end * self.tip_scale + self.base.gravity * age
-            return speed * stream_core_width_ratio(self.free_depth(age))**2
+            speed = self.v_end * self.tip_scale * self.stretch + self.tail_gravity * age
+            return speed * stream_core_width_ratio(self.free_depth(age))**2 / self.stretch
         distance = self.tail_distance(t)
         factor = self.tip / max(self.tip / self.tip_scale, distance)
         return self.rate(t) * max(1., factor)
 
     def travel(self, length, lane, jitter):
         # Mild shear, fixed at emission, with a normalized mean close to 1.
-        factor = (1.0 - 0.14 * lane * lane) * (1.0 + 0.035 * jitter)
+        factor = self.stretch * (1.0 - 0.14 * lane * lane) * (1.0 + 0.035 * jitter)
         return position(length * factor), factor
 
     def motion(self, age, lane, jitter, outlet, scale, *, birth=None, bulk=True):
@@ -344,3 +360,281 @@ class VolumeFlow:
 @lru_cache(maxsize=48)
 def volume_flow(duration, half, release_end=None):
     return VolumeFlow(duration, half, release_end)
+
+
+_HEAD_DEPTH = 2.15 * R
+_HEAD_VOLUME = volume(_HEAD_DEPTH)
+_MAX_FLIGHT = 2.28
+
+
+@lru_cache(maxsize=48)
+def uniform_transit(period, half):
+    """Share the first flight between the optical front and contact carriers."""
+    speed = 4. * R**3 / (3. * half**2 * period)
+    flight = min(_MAX_FLIGHT, _HEAD_VOLUME / speed)
+    gravity = 2. * (_HEAD_DEPTH - speed * flight) / flight**2
+    return B13Transit(speed, gravity)
+
+
+class UniformFlow(VolumeFlow):
+    """Historical equal-volume control (C), kept for reproducible comparisons."""
+
+    release_profile = "uniform-tail-c"
+    edge_share = .002
+
+    def __init__(self, period, half, clearance):
+        self.half = half
+        self.base = uniform_transit(period, half)
+        self.slip_spread = self.base.slip_spread
+        self.charge = 4. * R**3 / (3. * half**2)
+        self.v_start = self.base.v0
+        # A very slow timer carries less sand per unit jet length. Keep its
+        # leading edge and the dense packets on the same bounded flight time.
+        self.stretch = max(1., _HEAD_VOLUME / (_MAX_FLIGHT * self.v_start))
+        span = min(1., .10 * period)
+        flight = .06 * span
+        self.start = period - span
+        self.end = period - flight
+        self.rise, self.fall = .20 * span, .09 * span
+        self.flat_start = self.start + self.rise
+        self.flat_end = self.end - self.fall
+        self.v_end = .12 * self.v_start
+        self.tip_scale = tip_scale(period)
+        # The last packet must traverse the actual free gap, including the
+        # slower outer lanes. No timer-end write to the pile is needed.
+        speed = self.v_end * self.tip_scale * self.stretch
+        self.tail_gravity = max(0., 2. * (1.12 * clearance - speed * flight) / flight**2)
+
+        budget = self.v_start * span
+        self.taper = min(.65 * half, 20., .016 * budget)
+        self.total = self.charge + .5 * self.taper
+        self.tip = self.taper * self.tip_scale**2
+        self.tip_start = self.start
+        # Integrate the two cubic ramps and the tapered cross-section.
+        # With these bounds even the widest taper needs < 1.136 times Q.
+        self.peak = (budget + .5 * self.taper
+                     - .5 * (self.v_start * self.rise + self.v_end * self.fall)
+                     ) / (span - flight - .5 * (self.rise + self.fall))
+        self.at_start = self.v_start * self.start
+        self.at_flat = self.at_start + .5 * (self.v_start + self.peak) * self.rise
+
+    def opening_coordinate(self, t):
+        return self.v_start * t
+
+    def rate(self, t):
+        if t <= self.start:
+            return self.v_start
+        return super().rate(t)
+
+    def mass(self, t):
+        return self.core_mass(t)
+
+    def boundary_mass(self, t):
+        return self.edge_share * self.mass(t)
+
+    def motion(self, age, lane, jitter, outlet, scale, *, birth=None, bulk=True):
+        # A slow edge on a long timer must also follow the departing tip.
+        if birth is not None:
+            bulk = bulk | (birth >= self.start)
+        return super().motion(age, lane, jitter, outlet, scale, birth=birth, bulk=bulk)
+
+
+@lru_cache(maxsize=48)
+def uniform_flow(period, half, clearance):
+    return UniformFlow(period, half, clearance)
+
+
+def _standard_head_time(period):
+    return min(.16 * period, 1.60 * (period / 10.) ** .25, 2.28)
+
+
+def _head_time(period):
+    if period <= 2.:
+        return period * (.135 + .005*(period-1.))
+    return _standard_head_time(period)
+
+
+@lru_cache(maxsize=48)
+def gentle_transit(period, half):
+    """Use one free-flight time for the opening, rim and first collision."""
+    head = _head_time(period)
+    # Preserve the old launch distance as the flight time changes.
+    v0 = 34.2 / head
+    return B13Transit(v0, 2. * (_HEAD_DEPTH - head * v0) / head**2)
+
+
+def _head_charge(z):
+    k = 760. / 88.**2
+    if getattr(z, 'ndim', 0):
+        log, exp = np.log1p, np.expm1
+    else:
+        log, exp = math.log1p, math.expm1
+    u = log(k * z)
+    return .64**2*z + .4608*exp(.71*u)/(.71*k) + .1296*exp(.42*u)/(.42*k)
+
+
+class GentleFlow(VolumeFlow):
+    """Match flux and its derivative at first contact and cruise.
+    Integrate the cruise rate to exactly half the charge at half time.
+    Fit a single extended taper from cruise to the last release.
+    """
+
+    release_profile = "gentle-tail-v1"
+    edge_share = .002
+
+    def __init__(self, period, half, clearance):
+        self.half = half
+        self.period = period
+        self.base = gentle_transit(period, half)
+        self.slip_spread = self.base.slip_spread
+        self.charge = 4. * R**3 / (3. * half**2)
+        self.start = a = _head_time(period)
+        # The selectable 1 s and 2 s timers use less of the clock for the free
+        # front. Let the flux keep rising across contact. Preserve the flight
+        # budget at the bell, even as the steady part gets longer.
+        self.rise = r = 0.15 * period if period <= 2. else a
+        self.flat_start = a + r
+        self.flat_end = .5 * period
+        flight = .08 * _standard_head_time(period)
+        self.end = period - flight
+        self.recovery = a
+        self.fall = d = 0.58 * a
+        self.ease_end = self.end - 0.16 * a
+        self.tip_start = self.ease_end - d
+        self.stretch = max(1., _head_charge(_HEAD_DEPTH) / (.38 * self.charge * a / period))
+        self.at_start = q = _head_charge(_HEAD_DEPTH) / self.stretch
+        k = 760. / 88.**2
+        width = stream_core_width_ratio(_HEAD_DEPTH)
+        slope = -.36 * .29 * k * (1. + k * _HEAD_DEPTH)**(-1.29)
+        v = self.base.speed_at(a)
+        self.v_start = w = width**2 * v / self.stretch
+        self.acc = g = (width**2 * self.base.gravity + 2. * width * slope * v*v) / self.stretch
+        self.peak = (.5*self.charge - q - .5*w*r - g*r*r/12.) / (.5*period - a - .5*r)
+        self.at_flat = q + .5*r*(w+self.peak) + g*r*r/12.
+        self.taper = min(.65 * half, 20., .025*q)
+        self.total = self.charge + .5*self.taper
+        self.v_end = .105 * w
+        # At 100 h a 0.17% throat alone would run for over ten minutes.
+        # Keep a small part of the second half upstream until the final
+        # drain. The clock depends only on duration, never on window size.
+        self.drain_span = 15.
+        self.reserve_length = .004 * self.charge * ramp(
+            min(1., max(0., (period - 1200.) / 2400.)))
+        # The two ramps transfer the mean of their endpoint rates.
+        # The terminal pulse has its own budget, so the midpoint is fixed.
+        budget = (.5 * (self.charge + self.taper) - self.reserve_length
+                  - (self.end-self.ease_end)*self.v_end)
+        self.cruise = (budget - .5*(self.peak*a + self.v_end*d)) / (
+            self.ease_end-self.flat_end-.5*(a+d))
+        self.at_cruise = .5*(self.charge + a*(self.peak+self.cruise))
+        self.tip_scale = tip_scale(period)
+        self.tip = self.taper * self.tip_scale**2
+        speed = self.v_end * self.tip_scale * self.stretch
+        self.tail_gravity = max(self.base.gravity, 2.*(1.32*clearance - speed*flight)/flight**2)
+
+    def _rising(self, t):
+        u = (t - self.start) / self.rise
+        return self.at_start + self.rise * (
+            self.v_start*u + (self.peak-self.v_start)*ramp_integral(u)
+            + self.acc*self.rise*u*u*(.5 - 2.*u/3. + .25*u*u))
+
+    def _recover(self, t):
+        u = (t-self.flat_end)/self.recovery
+        return .5*self.charge + self.recovery*(
+            self.peak*u + (self.cruise-self.peak)*ramp_integral(u))
+
+    def _drain_phase(self, t):
+        phase = 1. - (self.tip_start-t)/self.drain_span
+        if getattr(t, "ndim", 0):
+            return phase.clip(0., 1.)
+        return min(1., max(0., phase))
+
+    def _released_reserve(self, t):
+        # Integral of 30 u^2 (1-u)^2. Rate and acceleration vanish at
+        # both joins, with no last-frame credit or post-bell write.
+        u = self._drain_phase(t)
+        return self.reserve_length * u**3 * (10. + u*(6.*u-15.))
+
+    def _steady(self, t):
+        length = self.at_cruise + (t-self.flat_end-self.recovery)*self.cruise
+        return length + self._released_reserve(t) if self.reserve_length else length
+
+    def _last(self, t):
+        u = (self.ease_end-t)/self.fall
+        u = u.clip(0.) if getattr(t, "ndim", 0) else max(0., u)
+        length = (self.total - (self.end-t)*self.v_end
+                  - self.fall*(self.cruise-self.v_end)*ramp_integral(u))
+        return length
+
+    def coordinate(self, t):
+        if getattr(t, 'ndim', 0):
+            c = self.at_flat + self.peak * (t - self.flat_start)
+            for mask, law in [
+                (t < self.start, lambda x: _head_charge(self.base.depth_at(x))/self.stretch),
+                ((t >= self.start) & (t < self.flat_start), self._rising),
+                ((t > self.flat_end) & (t < self.flat_end+self.recovery), self._recover),
+                ((t >= self.flat_end+self.recovery) & (t < self.tip_start), self._steady),
+                ((t >= self.tip_start) & (t < self.end), self._last),
+                (t >= self.end, lambda x: self.total + volume(self.free_depth(x-self.end))/self.stretch),
+            ]:
+                if mask.any():
+                    c[mask] = law(t[mask])
+            return c
+        if t < self.start:
+            return _head_charge(self.base.depth_at(t)) / self.stretch
+        if t < self.flat_start:
+            return self._rising(t)
+        if t <= self.flat_end:
+            return self.at_flat + self.peak * (t - self.flat_start)
+        if t < self.flat_end+self.recovery:
+            return self._recover(t)
+        if t < self.tip_start:
+            return self._steady(t)
+        if t < self.end:
+            return self._last(t)
+        return self.total + volume(self.free_depth(t-self.end))/self.stretch
+
+    def rate(self, t):
+        if t < self.start:
+            return self.base.speed_at(t) * stream_core_width_ratio(self.base.depth_at(t))**2 / self.stretch
+        if t <= self.flat_end:
+            u = min(1., (t-self.start) / self.rise)
+            return (self.v_start + (self.peak-self.v_start)*ramp(u)
+                    + self.acc*self.rise*u*(1.-u)**2)
+        if t >= self.end:
+            return self.v_end
+        if t < self.tip_start:
+            u = min(1., (t-self.flat_end)/self.recovery)
+            speed = self.peak + (self.cruise-self.peak)*ramp(u)
+        else:
+            u = max(0., (self.ease_end-t)/self.fall)
+            speed = self.v_end + (self.cruise-self.v_end)*ramp(u)
+        if self.reserve_length and self.tip_start-self.drain_span < t < self.tip_start:
+            u = self._drain_phase(t)
+            speed += 30.*self.reserve_length/self.drain_span * (u*(1.-u))**2
+        return speed
+
+    def mass(self, t):
+        if t <= 0.:
+            return 0.
+        if t >= self.end:
+            return 1.
+        s = self.coordinate(t)
+        x = (self.total-s)/self.taper
+        # The release and both derivatives meet the packed portion and zero.
+        if x < 1.:
+            return 1.-self.taper*ramp_integral(x)/self.charge
+        return s / self.charge
+
+    def boundary_mass(self, t):
+        return self.edge_share * self.mass(t)
+
+    def motion(self, age, lane, jitter, outlet, scale, *, birth=None, bulk=True):
+        if birth is not None:
+            bulk = bulk | (birth >= self.tip_start)
+        return super().motion(age, lane, jitter, outlet, scale, birth=birth, bulk=bulk)
+
+
+@lru_cache(maxsize=48)
+def gentle_flow(period, half, clearance):
+    return GentleFlow(period, half, clearance)

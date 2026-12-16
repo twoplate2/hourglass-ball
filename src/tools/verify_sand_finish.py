@@ -17,6 +17,46 @@ import types
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def expected_drain_top(widget, volume):
+    """Solve the physical free surface independently of the transport.
+
+    The spherical pole is inside the B13 taper, not its inlet. Integrate
+    the packed taper by bisection, then include the rounded rim's lift.
+    No positions read from the rendered drain are used in this reference.
+    """
+    profile = widget._taper["in_pts"]
+    outlet = profile[-1][1]
+
+    def integral(rows):
+        return math.fsum((y-z)*(a*a + a*b + b*b)/3.
+                         for (a,y),(b,z) in zip(rows, rows[1:]))
+
+    lo, hi = outlet, profile[0][1]
+    for _ in range(48):
+        y = .5*(lo+hi)
+        rows = [(widget._neck_width_at(y), y)] + [(x,b) for x,b in profile if b < y]
+        if integral(rows) < volume:
+            lo = y
+        else:
+            hi = y
+    depth = hi-outlet
+    ratio = volume/profile[-1][0]**3
+    if ratio >= 2.4 or depth <= 0.:
+        return hi
+
+    # Resampling contracts the upper edges. The final rim adjustment
+    # redistributes volume within that height, so it cannot raise the top.
+    samples = {math.cos(i*math.pi/24.) for i in range(12)}
+    samples.update((y-outlet)/depth for _,y in profile if y < hi)
+    blend = (1.-ratio/2.4)**1.30
+    width = min(1., ratio**.27)
+    outline = []
+    for u in sorted(samples, reverse=True):
+        wall = widget._neck_width_at(outlet+u*depth)
+        outline.append((wall*(1.-blend+blend*width*math.sqrt(1.-u*u)),u))
+    return outlet+volume/integral(outline)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, default=ROOT / "main.py")
@@ -84,8 +124,26 @@ def main():
                 check(state["landed"] < 1 - 1e-12 or w.pn == 0,
                       label + ": no full mound with in-flight sand")
                 if state["upper"] == 0 and side:
-                    check(side[0][1] <= w._upper_sand_bot + 1e-6,
-                          label + ": drain does not rise into upper ball")
+                    # The upper sphere is cut off above its nominal pole.
+                    # Check the actual inlet, and certify every intervening
+                    # frustum against the booked neck volume independently.
+                    neck = getattr(w, "_sand_neck", None)
+                    if neck is None:
+                        check(side[0][1] <= w._upper_sand_bot + 1e-6,
+                              label + ": drain does not rise into upper ball")
+                    else:
+                        inlet = w._taper["in_pts"][0][1]
+                        check(side[0][1] <= inlet + 1e-6, label + ": drain outside the glass inlet")
+                        check(all(0 <= a <= w._neck_width_at(h)+1.e-6 for a,h in side),
+                              label + ": drain outside the neck wall")
+                        wet = math.fsum((h-k)*(a*a + a*b + b*b)/3.
+                                        for (a,h),(b,k) in zip(side,side[1:]))
+                        capacity = 4.*w._lower_radius**3/3.
+                        check(abs(wet/capacity - state["neck"]) < 1.e-9,
+                              label + ": drawn drain must exactly match neck inventory")
+                        expected = expected_drain_top(w, state["neck"]*capacity)
+                        check(abs(side[0][1]-expected) <= 1e-6,
+                              label + ": free surface matches the occupied taper")
                 if state["neck"] <= 1e-12:
                     check(not side, label + ": empty neck has no projected grains")
                 return state
@@ -116,16 +174,11 @@ def main():
                     label = "%sx%s/%ss" % (width, height, duration)
                     if duration > 50:
                         advance(w, 3.0)
-                        # The long-period tail is seeded from a valid conserved steady state.
-                        w.elapsed = duration - 3
-                        w.last_tick = w.last_frame = now[0]
-                        if hasattr(w, "_sand_released"):
-                            released = w._released_fraction_at(w.elapsed)
-                            live = math.fsum(float(v) for v in w.pmass[:w.pn])
-                            w._sand_released = released
-                            w._sand_landed = released - live
-                            w._sand_pending = 0.0
-                            w._mound_shape_cache = w._mound_curve_cache = None
+                        # Exercise the real large-step coalescer. Manually
+                        # seeding total sand without also advancing the
+                        # packet birth clock emits the skipped interval twice.
+                        advance(w, duration-20., step=duration)
+                        inspect(w, label + "/jump")
                     peak = 0
                     last_top = float("inf")
                     while w.running:

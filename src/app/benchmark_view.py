@@ -1,7 +1,6 @@
 """Performance history and one-run detail. Only details expose an export action."""
 import platform as device
 
-from kivy.config import Config
 from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
 from kivy.graphics import Color, Rectangle
@@ -29,22 +28,11 @@ PAPER = rgb("#fffcf5")
 COLS = (.17, .26, .25, .32)
 
 
-def device_info():
+def device_name():
     if platform != "android":
-        return device.system(), None
+        return device.system()
     from jnius import autoclass
-    model = str(autoclass("android.os.Build").MODEL)
-    activity = autoclass("org.kivy.android.PythonActivity").mActivity
-    hz = activity.getWindowManager().getDefaultDisplay().getRefreshRate()
-    return model, hz
-
-
-def limit_text(value):
-    try:
-        cap = int(value)
-    except (ValueError, TypeError):
-        return "未知"
-    return f"{cap} FPS" if cap > 0 else "未设限"
+    return str(autoclass("android.os.Build").MODEL)
 
 
 def all_plugged(rows):
@@ -194,22 +182,10 @@ class BenchmarkView(BoxLayout):
             line = self.heading + "\n" + self.subtitle
         self.popup.title = line
 
-    def _page(self, heading, subtitle, left, right="整机功耗估算", display=None):
+    def _page(self, heading, subtitle):
         self.clear_widgets()
         self.heading, self.subtitle = heading, subtitle
         self._title()
-        if display is not None:
-            # The display's reported Hz and the app's frame limit are independent.
-            cap = limit_text(Config.get("graphics", "maxfps"))
-            info = strip(37)
-            surface(info, rgb("#f1eddf"))
-            info.add_widget(label(f"刷新率：{display}", 15, INK, "left", size_hint_x=.46, fit=True))
-            info.add_widget(label(f"帧率上限：{cap}", 15, INK, "right", size_hint_x=.54, fit=True))
-            self.add_widget(info)
-        bar = strip(38)
-        bar.add_widget(label(left, 14, INK, "left", size_hint_x=.65, fit=True))
-        bar.add_widget(label(right, 13, AMBER, "right", size_hint_x=.35, fit=True))
-        self.add_widget(bar)
 
     def _buttons(self, *actions):
         self.hint = label("", 12, MUTED, size_hint_y=None, height=0)
@@ -227,16 +203,15 @@ class BenchmarkView(BoxLayout):
     def overview(self, notice=""):
         self.current = self.save = None
         try:
-            dev, hz = device_info()
+            dev = device_name()
         except Exception:
-            dev, hz = "Android", None
+            dev = "Android"
         try:
             entries = self.store.entries()
         except OSError:
             entries, notice = [], "历史记录暂时无法读取"
         self.entries = entries
-        self._page("性能测试", f"设备：{dev}", f"历史记录   共 {len(entries)} 次",
-                   display=f"{hz:.0f} Hz" if hz else "未知")
+        self._page("性能测试", f"设备：{dev}")
         if entries:
             self.add_widget(columns())
             scroll = RecycleView(do_scroll_x=False, bar_width=dp(3), scroll_type=["bars", "content"])
@@ -275,9 +250,13 @@ class BenchmarkView(BoxLayout):
         self.scroll = None
         hz = record.get("refresh")
         plugged = all_plugged(record["rows"])
-        self._page("测试详情", record["time"],
-                   record["mode"] + (f"   刷新率：{hz:.0f} Hz" if hz else ""),
-                   "外接电源" if plugged else "整机功耗估算")
+        self._page("测试详情", record["time"])
+        bar = strip(38)
+        mode = record["mode"] + (f"   刷新率：{hz:.0f} Hz" if hz else "")
+        power = "外接电源" if plugged else "整机功耗估算"
+        bar.add_widget(label(mode, 14, INK, "left", size_hint_x=.65, fit=True))
+        bar.add_widget(label(power, 13, AMBER, "right", size_hint_x=.35, fit=True))
+        self.add_widget(bar)
         self.add_widget(columns())
         scroll = ScrollView(do_scroll_x=False)
         body = BoxLayout(orientation="vertical", size_hint_y=None)
