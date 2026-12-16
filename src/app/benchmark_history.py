@@ -9,14 +9,15 @@ import tempfile
 import zipfile
 
 
+PERIODS = (5, 20, 60)
 _KEY = re.compile(r"[0-9]{8}_[0-9]{6}_[0-9]{6}")
 _FIELDS = ("period", "average_fps", "one_percent_low_fps", "power_w", "power_status")
 
 
 def validate(rows):
-    if not isinstance(rows, list) or len(rows) != 3 or not all(isinstance(r, dict) for r in rows):
+    if not isinstance(rows, list) or len(rows) != len(PERIODS) or not all(isinstance(r, dict) for r in rows):
         raise ValueError("incomplete benchmark")
-    if [r.get("period") for r in rows] != [1, 5, 15]:
+    if tuple(r.get("period") for r in rows) != PERIODS:
         raise ValueError("unexpected periods")
     for row in rows:
         for key in ("average_fps", "one_percent_low_fps"):

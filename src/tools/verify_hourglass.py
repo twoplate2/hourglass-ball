@@ -1157,8 +1157,8 @@ def main():
                       "benchmark records the flow state at every period transition")
                 check(all(s == (0, 0, 0, 0, 0) for s in states),
                       "next benchmark period waits for the sand to settle: %s" % (states,))
-                check([r["period"] for r in self._benchmark_results] == list(PERIODS),
-                      "benchmark order: 1, 5, 15 seconds")
+                check([r["period"] for r in self._benchmark_results] == [5, 20, 60],
+                      "benchmark order: 5, 20, 60 seconds")
                 for result in self._benchmark_results:
                     check(result["frames"] > 0 and len(result["slowest_five_fps"]) == 5,
                           "valid frame statistics: %ss" % result["period"])

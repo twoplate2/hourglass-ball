@@ -10,6 +10,7 @@ import sys
 import time
 
 from app.app_version import APP_VERSION
+from app.benchmark_history import PERIODS
 from app.benchmark_power import PowerSampler, power_text
 
 from kivy.clock import Clock
@@ -22,7 +23,6 @@ from kivy.uix.widget import Widget
 from kivy.utils import platform as runtime_platform
 
 
-PERIODS = (1, 5, 15)
 REPORT_REVISION = 5
 TAIL_MIN_FRAMES = 5     # "1% low" 至少平均这么多帧 —— 见 frame_statistics 里的说明
 # 🔴 **两轮之间的静置**(2026-10-06 用户: 「性能测试的时候, **等沙子彻底流动完成后的 1 秒
