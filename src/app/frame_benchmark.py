@@ -10,6 +10,7 @@ import sys
 import time
 
 from app.app_version import APP_VERSION
+from app.benchmark_power import PowerSampler, power_text
 
 from kivy.clock import Clock
 from kivy.config import Config
@@ -22,7 +23,7 @@ from kivy.utils import platform as runtime_platform
 
 
 PERIODS = (1, 5, 15)
-REPORT_REVISION = 4
+REPORT_REVISION = 5
 TAIL_MIN_FRAMES = 5     # "1% low" 至少平均这么多帧 —— 见 frame_statistics 里的说明
 # 🔴 **两轮之间的静置**(2026-10-06 用户: 「性能测试的时候, **等沙子彻底流动完成后的 1 秒
 #    之后**再进行下一次测试」)。
@@ -222,6 +223,9 @@ def format_benchmark_report(results, cancelled=False):
         result = by_period.get(period)
         block = format_benchmark_result(period, result)
         if result:
+            unit = " W" if result.get("power_w") is not None else ""
+            block += (f"\n整机平均功耗估算 {power_text(result)}{unit}"
+                      f"  ·  采样 {result.get('power_samples', 0)} 次")
             diagnostic = format_frame_diagnostics(result)
             if diagnostic:
                 block += "\n" + diagnostic
@@ -395,8 +399,22 @@ class BenchmarkFrameChart(Widget):
     def __init__(self, result, **kwargs):
         super().__init__(**kwargs)
         self.result = result
+        self.selected = None
         self.bind(pos=self._draw, size=self._draw)
         self._draw()
+
+    def on_touch_down(self, touch):
+        if not self.collide_point(*touch.pos) or getattr(touch, "is_mouse_scrolling", False):
+            return super().on_touch_down(touch)
+        # ScrollView only forwards taps after it has ruled out a scrolling gesture.
+        trace = self.result.get("frame_trace", [])
+        if not trace:
+            return False
+        fraction = (touch.x - self.x - dp(32)) / max(1, self.width - dp(44))
+        target = self.result["period"] * min(1., max(0., fraction))
+        self.selected = min(trace, key=lambda frame: abs(frame["elapsed_s"] - target))
+        self._draw()
+        return True
 
     def _label(self, text, x, y, right=False):
         label = CoreLabel(text=text, font_size=sp(11), color=(0.20, 0.14, 0.08, 1))
@@ -446,7 +464,22 @@ class BenchmarkFrameChart(Widget):
             # ⚠️ **逐帧 trace 日志里仍然记 `particles` 那一列**: A/B 分析、以及
             # "慢帧是不是跟着负载走"的诊断都还要用它, 只是不再画到图上。
             Color(1, 1, 1, 1)
-            self._label("绿=FPS", left + width, self.top - dp(13), right=True)
+            readout = "虚线为平均帧率"
+            if self.selected:
+                t = self.selected["elapsed_s"]
+                fps = 1000 / self.selected["frame_ms"]
+                readout = f"{t:.2f} 秒   {fps:.1f} FPS"
+                x = left + width * min(1., t / period)
+                Color(.08, .46, .36, .7)
+                Line(points=[x, bottom, x, bottom + height], width=1)
+                Color(1, 1, 1, 1)
+            self._label(readout, left + width, self.top - dp(13), right=True)
+            average = self.result.get("average_fps")
+            if average:
+                y = bottom + height * min(fps_top, average) / fps_top
+                Color(.68, .44, .13, .9)
+                Line(points=[left, y, left + width, y], width=1,
+                     dash_length=dp(5), dash_offset=dp(4))
 
 
 def frame_statistics(intervals):
@@ -623,6 +656,7 @@ class BenchmarkRunner:
                        for name in self._STATE_FIELDS}
         self._paused_at = time.perf_counter()
         self._environment = benchmark_environment(self.widget)
+        self._power = PowerSampler() if runtime_platform == "android" else None
         self.widget.running = False
         self.widget.completion_enabled = False
         self.widget._stop_sound()
@@ -631,6 +665,8 @@ class BenchmarkRunner:
         self._install_probes()
         Window.bind(on_flip=self._on_flip)
         self._event = Clock.schedule_once(self._prepare_case, 0)
+        if self._power is not None:
+            self._power.start()
 
     def _flow_settled(self):
         """上一轮的沙**彻底流动完成**了吗。
@@ -780,6 +816,8 @@ class BenchmarkRunner:
                 "environment_end": benchmark_environment(self.widget),
                 "flow_renderer": getattr(self.widget, "flow_renderer", "line_pool"),
                 **frame_statistics(self._intervals),
+                **(self._power.result(self.widget._run_started_at, now)
+                   if self._power is not None else {"power_status": "不可用"}),
                 "stage_mean_ms": {
                     key: sum(frame.get(key, 0) for frame in self._frame_details)
                          / len(self._frame_details)
@@ -925,6 +963,8 @@ class BenchmarkRunner:
                 "vertex_rebuild_kib": round(stats.get("vertex_bytes", 0) / 1024.0, 1)}
 
     def _finish(self, cancelled):
+        if self._power is not None:
+            self._power.close()
         self._sampling = False
         self.active = False
         Window.unbind(on_flip=self._on_flip)

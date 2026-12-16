@@ -77,5 +77,6 @@ jobs:
           python -B src/tools/test_recorded_flow.py
           python -B src/tools/test_mound_blend.py
           python -B src/tools/test_ui_polish.py
+          python -B src/tools/test_benchmark_history.py
           python -B src/tools/test_keep_awake.py
           python -B src/tools/test_physics_equiv.py

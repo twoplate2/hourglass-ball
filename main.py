@@ -221,10 +221,10 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.slider import Slider
 from kivy.uix.widget import Widget
 from kivy.utils import platform
-from app.frame_benchmark import (BenchmarkHoldArea, BenchmarkRunner, PERIODS,
-                             BenchmarkFrameChart,
-                             format_benchmark_result,
-                             benchmark_log_text, save_benchmark_log)
+from app.frame_benchmark import (BenchmarkHoldArea, BenchmarkRunner,
+                                 benchmark_log_text, save_benchmark_log)
+from app.benchmark_history import History, make_record
+from app.benchmark_view import BenchmarkView
 
 
 # ---- 中文字体: 用 name="Roboto" 覆盖 Kivy 默认字体,全局生效 ----
@@ -2742,6 +2742,14 @@ class _SandBgPopup(Popup):
 
 
 # ---------- 横屏反旋转层(移植自 hengping.md §4; 竖屏 angle=0 时行为等同无此层) ----------
+
+class _BenchmarkPopup(_SandBgPopup):
+    def _handle_keyboard(self, window, key, *args):
+        if key == 27 and getattr(self.content, "current", None) is not None:
+            self.content.overview()
+            return True
+        return super()._handle_keyboard(window, key, *args)
+
 
 class LandLayer(FloatLayout):
     """横屏时把"等效竖屏窗口"整体旋转 ±90° 铺满横窗; 竖屏 angle=0 零回归。
@@ -9401,68 +9409,27 @@ class HourglassApp(App):
             finish_preview()
             raise
 
-    def on_benchmark(self, *_):
+    def on_benchmark(self, *_args, record=None, notice=""):
         if self._benchmark_active() or self._benchmark_popup is not None:
             return
-        content = BoxLayout(orientation="vertical", spacing=dp(8),
-                            padding=(dp(8), dp(6), dp(8), dp(6)))
-        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
-        rows = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8))
-        rows.bind(minimum_height=rows.setter("height"))
-        scroll.add_widget(rows)
-        content.add_widget(scroll)
-        result_by_period = {r["period"]: r for r in self._benchmark_results}
-        for period in PERIODS:
-            result = result_by_period.get(period)
-            text = format_benchmark_result(period, result)
-            label = Label(text=text, font_size=sp(14), color=POPUP_TEXT,
-                          size_hint=(1, None), halign="left", valign="top")
-            label.bind(width=lambda inst, width: setattr(inst, "text_size", (width, None)))
-            label.bind(texture_size=lambda inst, size: setattr(inst, "height", size[1] + dp(8)))
-            rows.add_widget(label)
-            if result and result.get("frame_trace"):
-                rows.add_widget(BenchmarkFrameChart(
-                    result, size_hint=(1, None), height=dp(112)))
-        if self._benchmark_cancelled:
-            rows.add_widget(Label(text="测试已取消", color=POPUP_CONFIRM,
-                                  font_size=sp(14), size_hint_y=None, height=dp(26)))
-        commands = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
-        run_btn = Button(text="重新测试" if self._benchmark_results else "开始测试",
-                         font_size=sp(16), background_normal="",
-                         background_color=POPUP_GOLD_SEL, color=POPUP_TEXT)
-        close_btn = Button(text="关闭", font_size=sp(16), background_normal="",
-                           background_color=POPUP_CANCEL_BG, color=POPUP_TEXT)
-        save_btn = Button(text="保存文件", font_size=sp(16), background_normal="",
-                          background_color=POPUP_UNSEL_BASE, color=POPUP_TEXT,
-                          disabled=not self._benchmark_results)
-        save_btn.bind(on_press=self._save_benchmark_results)
-        self._benchmark_save_btn = save_btn
-        commands.add_widget(run_btn)
-        commands.add_widget(save_btn)
-        commands.add_widget(close_btn)
-        content.add_widget(commands)
-        self._benchmark_hint = Label(text="", font_size=sp(11), color=POPUP_TEXT,
-                                     size_hint_y=None, height=dp(30), halign="center",
-                                     valign="middle")
-        self._benchmark_hint.bind(
-            size=lambda inst, size: setattr(inst, "text_size", size))
-        content.add_widget(self._benchmark_hint)
-        popup_height = min(dp(600 if self._benchmark_results else 360),
-                           max(Window.width, Window.height) * 0.85)
-        popup = _SandBgPopup(title=f"Benchmark v{APP_VERSION}", content=content, size_hint=(0.94, None),
-                            height=popup_height,
-                            auto_dismiss=False)
-        popup.title_align = "center"
-        popup.title_size = sp(19)
-        self._benchmark_popup = popup
+        view = BenchmarkView(self._history(), lambda *_: self._start_benchmark(view.popup),
+                             self._save_benchmark_results, _BenchmarkPopup)
+        popup = self._benchmark_popup = view.popup
         popup.bind(on_dismiss=lambda *_: setattr(self, "_benchmark_popup", None))
-        close_btn.bind(on_press=lambda *_: popup.dismiss())
-        run_btn.bind(on_press=lambda *_: self._start_benchmark(popup))
+        if record is not None:
+            view.details(record)
+            if notice:
+                view.message(notice)
+        else:
+            view.overview(notice)
         popup.open()
+
+    def _history(self):
+        return History(os.path.join(self.user_data_dir, "benchmark_history"))
 
     def _benchmark_save_dir(self):
         """保存目录:Android 优先外部私有目录(adb / 文件管理器免 root 可取),
-        取不到再退回内部 user_data_dir;桌面写工程目录下的 _temp/benchmark_logs。"""
+        取不到再退回内部 user_data_dir。PC 日志随本次输出写入 temp/。"""
         if platform == "android":
             try:
                 from jnius import autoclass
@@ -9474,8 +9441,10 @@ class HourglassApp(App):
             except Exception as exc:
                 print(f"External dir unavailable: {exc}")
             return os.path.join(self.user_data_dir, "benchmark_logs")
+        from datetime import datetime
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "_temp", "benchmark_logs")
+                            "temp", stamp + "_benchmark", "benchmark_logs")
 
     @staticmethod
     def _publish_via_mediastore(filename, data):
@@ -9528,29 +9497,30 @@ class HourglassApp(App):
             print(f"MediaStore publish failed: {exc}")
         return None
 
-    def _save_benchmark_results(self, button):
-        """把这一轮的全部记录写成文件(逐帧 trace + 分位/超阈值/残差/分桶表),
-        并再往公共 Download 目录放一份同名副本 —— 私有目录是保底, Download 是给人取的。"""
-        if not self._benchmark_results:
+    def _save_benchmark_results(self, button, record):
+        """Export the originally recorded report, even after a restart or an update."""
+        popup = self._benchmark_popup
+        if (not popup or popup.content.current is not record
+                or popup.content.save is not button or self._benchmark_active()):
             return
+        from datetime import datetime
+        text = record["report"]
+        filename = f"benchmark_{datetime.now():%Y%m%d_%H%M%S_%f}.txt"
         try:
-            path = save_benchmark_log(self._benchmark_save_dir(),
-                                      self._benchmark_results,
-                                      self._benchmark_cancelled)
+            directory = self._benchmark_save_dir()
+            os.makedirs(directory, exist_ok=True)
+            path = os.path.join(directory, filename)
+            with open(path, "x", encoding="utf-8") as stream:
+                stream.write(text)
         except OSError as exc:
-            print(f"Benchmark save failed: {exc}")
-            button.text = "保存失败"
+            print(f"Benchmark export failed: {exc}")
+            popup.content.message("保存失败，请检查剩余空间")
             return
-        self._benchmark_log_path = path
-        print(f"Benchmark saved: {path}")
+        published = self._publish_to_download(filename, text)
+        print(f"Benchmark saved: {published or path}")
         button.text = "已保存"
-        published = self._publish_to_download(
-            os.path.basename(path),
-            benchmark_log_text(self._benchmark_results, self._benchmark_cancelled))
-        print(f"Benchmark published: {published or '(Download 不可写, 只留私有目录)'}")
-        hint = getattr(self, "_benchmark_hint", None)
-        if hint is not None:
-            hint.text = f"已写入 {published or path}"
+        popup.content.message("已保存到下载目录" if published else
+                              ("已保存到应用目录" if platform == "android" else "已保存到项目 temp 目录"))
 
     def _benchmark_controls(self, disabled):
         for control in [self.duration_btn, self.sound_btn, self._reset_btn] + [
@@ -9576,23 +9546,34 @@ class HourglassApp(App):
     def _benchmark_finished(self, results, cancelled):
         self._benchmark_results = results
         self._benchmark_cancelled = cancelled
-        directory = (self.user_data_dir if platform == "android"
-                     else os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                       "_temp"))
+        self._benchmark_log_path = None
+        record = None
+        notice = "已取消，历史记录不变" if cancelled else ""
         try:
-            self._benchmark_log_path = save_benchmark_log(
-                os.path.join(directory, "benchmark_logs"), results, cancelled)
-            print(f"Benchmark log: {self._benchmark_log_path}")
-        except OSError as exc:
-            self._benchmark_log_path = None
-            print(f"Benchmark log failed: {exc}")
+            report = benchmark_log_text(results, cancelled)
+            if not cancelled:
+                record = make_record(results, report)
+                store = self._history()
+                store.append(record)
+                self._benchmark_log_path = str(store.path(record))
+        except Exception as exc:
+            print("Benchmark history failed:", exc)
+            notice = "未能写入历史记录"
+        if platform != "android":
+            # Desktop automation also consumes the uncompressed diagnostic log.
+            try:
+                self._benchmark_log_path = save_benchmark_log(
+                    self._benchmark_save_dir(), results, cancelled)
+            except Exception as exc:
+                print("Benchmark log failed:", exc)
+        print("Benchmark log:", self._benchmark_log_path)
         self._benchmark_controls(False)
         self.duration_btn.text = _fmt_duration(self.hourglass.duration)
         self.update_time(max(0, self.hourglass.duration - self.hourglass.elapsed),
                          self.hourglass.duration)
         self.on_run_state_changed()
         if not getattr(self, "_benchmark_closing", False):
-            self.on_benchmark()
+            self.on_benchmark(record=record, notice=notice)
 
     def on_sound_picker(self, *_):
         """音效选择弹窗:点击即切换(生效但**不关窗**,可连续试听),当前项金色高亮,

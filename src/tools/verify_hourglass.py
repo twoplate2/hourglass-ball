@@ -72,8 +72,17 @@ def main():
         if "--uncapped" in sys.argv:
             from kivy.config import Config
             Config.set("graphics", "maxfps", "0")
+        from kivy.config import Config
+        Config.set("graphics", "window_state", "hidden")
+        # Headless Win32 windows have no foreground HWND for WM_PEN hooks.
+        if sys.platform == "win32":
+            for provider in ("wm_pen", "wm_touch"):
+                Config.remove_option("input", provider)
         from kivy.clock import Clock
         from kivy.core.window import Window
+        if sys.platform == "win32":
+            from verify_short_grain_runtime import native_hidden_check
+            native_hidden_check(Window, Config)
         from PIL import Image, ImageChops
         import main as app_module
         if "--source" in sys.argv:
@@ -155,6 +164,9 @@ def main():
                 print("已知缺陷 " + label + (("   " + note) if note else ""))
 
         class VerificationApp(app_module.HourglassApp):
+            def _history(self):
+                return app_module.History(Path(home) / "benchmark_history")
+
             def on_start(self):
                 if "--completion-demo" in sys.argv:
                     Clock.schedule_once(self.completion_demo, 1)
@@ -1075,9 +1087,12 @@ def main():
                     check(False, "dev menu's 性能测试 opens the benchmark popup")
                     self.stop()
                     return
-                check(self._benchmark_popup.title == f"Benchmark v{app_module.APP_VERSION}",
-                      "benchmark title includes the application version")
-                check(self._benchmark_save_btn.disabled, "no results disables save")
+                check(self._benchmark_popup.title.startswith("性能测试") and
+                      app_module.APP_VERSION not in self._benchmark_popup.title,
+                      "benchmark overview has no release number")
+                view = self._benchmark_popup.content
+                check(view.save is None and not view.entries and view.clear.disabled,
+                      "empty list hides export and disables clearing")
                 if "--quick" in sys.argv:
                     self._start_benchmark(self._benchmark_popup)
                     Clock.schedule_once(self.cancel_checks, 0.75)
@@ -1129,12 +1144,9 @@ def main():
                           for name, value in self._before.items()),
                       "UI cancellation restores animation state")
                 check(self._benchmark_popup is not None, "cancelled results popup opens")
-                # ⚠️ 2026-10-05: 这里原来调 `self.verify_copy()` —— **那个方法不存在**。
-                #    所以 `--quick` 这条路径**一跑到这儿就 AttributeError 崩掉**,
-                #    `FAILED:` 汇总行根本打不出来(实测: 明明已经有 FAIL 了, 却看不到汇总)。
-                #    与"长按入口改了导致提前 return"是同一类病: **闸门看起来在跑, 其实没在跑**。
-                #    `verify_save()` 自带兜底(没结果时自己造一轮), 直接用它。
-                self.verify_save()
+                view = self._benchmark_popup.content
+                check(view.current is None and view.save is None and not view.entries,
+                      "cancelled run is not saved or offered for export")
                 Clock.schedule_once(lambda _dt: self.stop(), 0.5)
 
             def finish_checks(self, _dt):
@@ -1162,34 +1174,28 @@ def main():
                 self.stop()
 
             def verify_save(self):
-                """保存文件按钮: 把这一轮结果整体交给 save_benchmark_log 并给出落盘提示。"""
-                original = app_module.save_benchmark_log
-                captured = []
-
-                def fake_save(directory, results, cancelled=False):
-                    captured.append((directory, results, cancelled))
-                    return os.path.join(directory, "benchmark_fake.txt")
-
-                try:
-                    app_module.save_benchmark_log = fake_save
-                    if not self._benchmark_results:
-                        self._benchmark_popup.dismiss()
-                        self._benchmark_results = [
-                            {"period": period, **frame_statistics([1 / 60] * 60)}
-                            for period in PERIODS]
-                        self.on_benchmark()
-                    button = self._benchmark_save_btn
-                    check(not button.disabled, "results enable save")
-                    button.dispatch("on_press")
-                    check(captured and captured[0][1] is self._benchmark_results,
-                          "save button writes the entire run")
-                    check(captured[0][2] == self._benchmark_cancelled,
-                          "save button keeps the cancelled flag")
-                    check(button.text == "已保存", "save confirmation")
-                    check(self._benchmark_hint.text.startswith("已写入"),
-                          "save reports where the file went")
-                finally:
-                    app_module.save_benchmark_log = original
+                view = self._benchmark_popup.content
+                record = view.current
+                check(bool(record and view.save), "completed run opens detail with export")
+                if record is None:
+                    return
+                view.overview()
+                check(view.save is None and len(view.entries) == 1,
+                      "one completed history entry and no export on list")
+                view.select(view.entries[0])
+                directory = Path(home) / "exports"
+                with patch.object(self, "_benchmark_save_dir", return_value=str(directory)):
+                    view.save.dispatch("on_release")
+                files = list(directory.glob("benchmark_*.txt"))
+                check(len(files) == 1 and files[0].read_text(encoding="utf8") == record["report"],
+                      "saved report is exactly the chosen original run")
+                check(view.save.text == "已保存" and "已保存" in view.hint.text,
+                      "single export shows confirmation")
+                view.overview()
+                view.clear.dispatch("on_release")
+                check(view.confirmation is not None and len(self._history().entries()) == 1,
+                      "clear requests confirmation before deleting anything")
+                view.confirmation.dismiss(animation=False)
 
             def auto_start(self, _dt):
                 self.root.apply_orientation()

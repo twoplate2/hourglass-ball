@@ -27,6 +27,7 @@ src/tools/test_opening_transit.py
 src/tools/test_recorded_flow.py
 src/tools/test_mound_blend.py
 src/tools/test_ui_polish.py
+src/tools/test_benchmark_history.py
 src/tools/test_keep_awake.py
 src/tools/test_physics_equiv.py"
 checked=0
