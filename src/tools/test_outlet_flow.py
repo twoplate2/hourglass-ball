@@ -139,7 +139,7 @@ class OutletFlowControls(unittest.TestCase):
         from check_visible_sand_volume import gentle_release, uniform_release, release_stop
         times = np.arange(661)/60.
         target = gentle_release(times, 10., 31.)
-        opts = dict(reference_half=31., release_end=9.872, gentle=True)
+        opts = dict(reference_half=31., release_end=9.872, gentle_profile="gentle-tail-v2")
         check_outlet_flow(from_curve(times, target), 10., **opts)
         for other in (uniform_release(times, 10., 31.),
                       np.where(times>=9., 1., target)):
@@ -147,6 +147,23 @@ class OutletFlowControls(unittest.TestCase):
                 check_outlet_flow(from_curve(times, other), 10., **opts)
         with self.assertRaisesRegex(ValueError, "停供"):
             release_stop(dict(period=10., outlet_profile="gentle-tail-v1", release_end=9.94))
+
+    def test_one_second_and_legacy_openings_are_not_interchangeable(self):
+        from check_visible_sand_volume import gentle_release
+        times = np.arange(661)/60.
+        half = 208.845 * .15
+        legacy = gentle_release(times, 10., half, profile="gentle-tail-v1")
+        self.assertAlmostEqual(legacy[96], .02331111853, places=8)
+        self.assertAlmostEqual(legacy[540], .9790611, places=6)
+        current = gentle_release(times, 10., half, profile="gentle-tail-v2")
+        self.assertAlmostEqual(current[60], .02331111853, places=8)
+        self.assertAlmostEqual(current[540], .95174137138, places=8)
+        for name, right, wrong in (("gentle-tail-v1", legacy, current),
+                                   ("gentle-tail-v2", current, legacy)):
+            opts = dict(reference_half=half, release_end=9.872, gentle_profile=name)
+            check_outlet_flow(from_curve(times, right), 10., **opts)
+            with self.assertRaises(ValueError):
+                check_outlet_flow(from_curve(times, wrong), 10., **opts)
 
     def test_each_side_of_the_outlet_must_match(self):
         times = np.arange(0., 6., 1. / 30.)
@@ -327,11 +344,11 @@ class ApplicationOutletFlowTests(unittest.TestCase):
                 self.assertEqual(model._supply_elapsed, duration)
                 try:
                     from check_visible_sand_volume import gentle_release
-                    self.assertEqual(model._outlet_flow().release_profile, "gentle-tail-v1")
+                    self.assertEqual(model._outlet_flow().release_profile, "gentle-tail-v2")
                     np.testing.assert_allclose(values, gentle_release(times, duration, half),
                                                rtol=0., atol=1.e-9)
                     check_outlet_flow(from_curve(times, np.array(values)), duration,
-                                      reference_half=half, release_end=cutoff, gentle=True)
+                                      reference_half=half, release_end=cutoff, gentle_profile="gentle-tail-v2")
                 except ValueError as error:
                     raise self.failureException(str(error)) from None
 

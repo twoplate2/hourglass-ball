@@ -124,9 +124,8 @@ class Splash33ImpulseTests(unittest.TestCase):
                 half = glass._taper["t_in"] * scale
                 depth = (2.*glass._neck_y - glass._taper["y_bot"] - glass._lower_sand_bot) * scale
                 from volume_transport import gentle_flow
-                time = min(.16*glass.duration, 1.6*(glass.duration/10.)**.25, 2.28)
-                if glass.duration <= 2.:
-                    time = {1.: .135, 2.: .28}[glass.duration]
+                time = {1.: .135, 5.: .8, 10.: 1., 20.: 1.4,
+                        50.: 2.28, 6000.: 2.28}[glass.duration]
                 speed = 34.2/time
                 released = gentle_flow(glass.duration, half, 32.).mass(arrival)
                 gravity = 2.*(head - speed*time) / time**2

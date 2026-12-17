@@ -107,13 +107,21 @@ def _gentle_head_time(period):
     return min(period * .16, 1.6 * (period / 10.)**.25, 2.28)
 
 
-def gentle_release(times, duration, reference_half):
+GENTLE_PROFILES = ("gentle-tail-v1", "gentle-tail-v2")
+
+
+def gentle_release(times, duration, reference_half, *, profile="gentle-tail-v2"):
     """Integrate the swept head and all subsequent rates by quadrature.
     Recover the polynomial coefficients from the contact and timing constraints.
     """
     times = np.asarray(times, dtype=float)
     original = _gentle_head_time(duration)
-    a, length = original, original
+    if profile not in GENTLE_PROFILES:
+        raise ValueError("未知的渐变出沙曲线")
+    # Reconstruct the new opening from the measured design anchors.
+    # Both profiles keep the same cutoff; the v1 clock remains replayable.
+    a = length = (original if profile == "gentle-tail-v1" else
+                  float(np.interp(duration, [0.,5.,10.,42.], [0.,.8,1.,2.28])))
     if duration <= 2.:
         a = float(np.interp(duration,[1.,2.],[0.135,0.28]))
         length = duration * 0.15
@@ -175,7 +183,7 @@ def gentle_release(times, duration, reference_half):
 def release_stop(meta):
     """Predict the cutoff independently of the sampled ledger."""
     period = meta["period"]
-    if meta.get("outlet_profile") == "gentle-tail-v1":
+    if meta.get("outlet_profile") in GENTLE_PROFILES:
         end = period-.08*_gentle_head_time(period)
         if not math.isclose(meta.get("release_end", math.nan), end, rel_tol=0., abs_tol=1.e-7):
             raise ValueError("渐变出沙的实际停供时刻与周期不符")
@@ -290,7 +298,7 @@ def uniform_release(times, duration, reference_half):
 
 
 def check_outlet_flow(samples, duration, *, pixels=False, reference_half=None, release_end=None,
-                      adaptive=False, uniform_tail=False, gentle=False):
+                      adaptive=False, uniform_tail=False, gentle_profile=None):
     """Check both sides of the outlet against one full bulb per selected period.
 
     Time starts at the start button. Samples must include the deadline and tail.
@@ -319,8 +327,8 @@ def check_outlet_flow(samples, duration, *, pixels=False, reference_half=None, r
     starts = np.flatnonzero(times < duration)
     ends = np.searchsorted(times, np.minimum(times[starts] + window, duration) - 1e-9)
     # Legacy captures and uniform-flow controls retain their original law.
-    if gentle:
-        expected = gentle_release(times, duration, reference_half)
+    if gentle_profile is not None:
+        expected = gentle_release(times, duration, reference_half, profile=gentle_profile)
     elif uniform_tail:
         expected = uniform_release(times, duration, reference_half)
     elif reference_half is None:
@@ -463,15 +471,15 @@ def check_capture(capture):
     errors = []
     geo = meta["frames"][0]["geometry"]
     profile = meta.get("outlet_profile", "linear")
-    if profile not in ("linear", "swept-volume-v1", "swept-volume-v2", "swept-volume-v3", "uniform-tail-c", "gentle-tail-v1"):
+    if profile not in ("linear", "swept-volume-v1", "swept-volume-v2", "swept-volume-v3", "uniform-tail-c", *GENTLE_PROFILES):
         raise ValueError("未知出沙曲线，不能判定")
     reference_half = (208.845 * geo["half_width"] / geo["radius"]
                       if profile != "linear" else None)
     stop = release_stop(meta)
-    end = stop if profile in ("swept-volume-v2", "swept-volume-v3", "uniform-tail-c", "gentle-tail-v1") else None
+    end = stop if profile in ("swept-volume-v2", "swept-volume-v3", "uniform-tail-c", *GENTLE_PROFILES) else None
     flow_options = dict(reference_half=reference_half, release_end=end,
                         adaptive=profile == "swept-volume-v3", uniform_tail=profile == "uniform-tail-c",
-                        gentle=profile == "gentle-tail-v1")
+                        gentle_profile=profile if profile in GENTLE_PROFILES else None)
     try:
         check_opening_inventory(opening, geo["radius"], geo["half_width"])
     except ValueError as error:

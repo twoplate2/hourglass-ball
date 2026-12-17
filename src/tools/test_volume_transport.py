@@ -98,7 +98,9 @@ class TransportChecks(unittest.TestCase):
     def test_gentle_opening_timing_and_thin_tail(self):
         from volume_transport import gentle_flow
         for duration, first, peak in ((1.,.135,.285),(2.,.28,.58),(5.,.8,1.6),
-                                      (10.,1.6,3.2),(50.,2.28,4.56)):
+                                      (6.,.84,1.68),(9.,.96,1.92),(10.,1.,2.),
+                                      (11.,1.04,2.08),(15.,1.2,2.4),(41.,2.24,4.48),
+                                      (42.,2.28,4.56),(50.,2.28,4.56)):
             f = gentle_flow(duration, inner_width(duration, 2*R)/2, 32.)
             self.assertAlmostEqual(f.base.age_at(2.15*R), first)
             self.assertAlmostEqual(f.flat_start, peak)
@@ -110,9 +112,19 @@ class TransportChecks(unittest.TestCase):
             self.assertLess(f.mass(f.end-.005), 1.)
             self.assertGreater(f.mass(f.end-.005), .99)
         ten = gentle_flow(10., inner_width(10., 2*R)/2, 32.)
-        self.assertAlmostEqual(ten.mass(1.6), .02331111853, places=8)
-        self.assertAlmostEqual(ten.mass(9.), .9790611, places=6)
+        # Measured in the selected one-second trial, including the neck.
+        for sec, fraction in ((1., .023311118529), (2., .110924417544),
+                              (2.5, .175770347954), (5., .5), (6., .620116707690),
+                              (9., .951741371377), (9.5, .996258559186)):
+            self.assertAlmostEqual(ten.mass(sec), fraction, places=9)
         self.assertAlmostEqual(ten.end, 9.872)
+
+    def test_opening_time_never_reverses_at_neighbouring_periods(self):
+        from volume_transport import gentle_flow
+        periods, _ = self.selectable_periods()
+        starts = [gentle_flow(t, inner_width(t, 2*R)/2, 32.).start for t in periods]
+        self.assertGreaterEqual(min(np.diff(starts)), 0.)
+        self.assertEqual(max(starts), 2.28)
 
     def test_hour_timers_keep_sand_over_the_neck_until_the_final_seconds(self):
         from volume_transport import gentle_flow

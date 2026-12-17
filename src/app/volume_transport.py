@@ -444,14 +444,17 @@ def uniform_flow(period, half, clearance):
     return UniformFlow(period, half, clearance)
 
 
-def _standard_head_time(period):
+def _tail_reference_time(period):
+    """Keep the 3.90 last-particle flight budget independent of the opening."""
     return min(.16 * period, 1.60 * (period / 10.) ** .25, 2.28)
 
 
 def _head_time(period):
     if period <= 2.:
         return period * (.135 + .005*(period-1.))
-    return _standard_head_time(period)
+    # Connect the 5 s opening (0.8 s) to the selected 10 s opening (1 s).
+    # Continue the same slope to the existing long-timer cap at 42 s.
+    return min(.16 * period, .8 + .04 * (period - 5.), 2.28)
 
 
 @lru_cache(maxsize=48)
@@ -479,7 +482,7 @@ class GentleFlow(VolumeFlow):
     Fit a single extended taper from cruise to the last release.
     """
 
-    release_profile = "gentle-tail-v1"
+    release_profile = "gentle-tail-v2"
     edge_share = .002
 
     def __init__(self, period, half, clearance):
@@ -495,7 +498,7 @@ class GentleFlow(VolumeFlow):
         self.rise = r = 0.15 * period if period <= 2. else a
         self.flat_start = a + r
         self.flat_end = .5 * period
-        flight = .08 * _standard_head_time(period)
+        flight = .08 * _tail_reference_time(period)
         self.end = period - flight
         self.recovery = a
         self.fall = d = 0.58 * a
