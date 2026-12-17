@@ -170,6 +170,55 @@ class RunRow(RecycleDataViewBehavior, ButtonBehavior, BoxLayout):
             self.open_record(self.record)
 
 
+class ChartScroll(ScrollView):
+    """曲线横移与详情纵向滚动共用一次触摸，超过阈值后锁定方向。"""
+    _gesture = None
+
+    def on_touch_down(self, touch):
+        if not self.collide_point(*touch.pos) or touch.is_mouse_scrolling:
+            return super().on_touch_down(touch)
+        if self._gesture is not None:
+            return True
+        pos = self.to_local(*touch.pos)
+        chart = next((child for child in self.children[0].children
+                      if isinstance(child, BenchmarkFrameChart) and child.collide_point(*pos)), None)
+        if chart is None:
+            return super().on_touch_down(touch)
+        self._gesture = (touch, chart, touch.x, touch.y, chart.first, self.scroll_y)
+        self._direction = None
+        touch.grab(self)
+        return True
+
+    def _drag(self, touch):
+        _, chart, x, y, first, scroll_y = self._gesture
+        dx, dy = touch.x - x, touch.y - y
+        if self._direction is None and max(abs(dx), abs(dy)) >= dp(6):
+            self._direction = "x" if abs(dx) > abs(dy) else "y"
+        if self._direction == "x":
+            chart.pan_from(first, dx)
+        elif self._direction == "y":
+            excess = self.viewport_size[1] - self.height
+            if excess > 0:
+                self.scroll_y = min(1., max(0., scroll_y - dy / excess))
+
+    def on_touch_move(self, touch):
+        if self._gesture is None or self._gesture[0] is not touch:
+            return super().on_touch_move(touch)
+        if touch.grab_current is self:
+            self._drag(touch)
+        return True
+
+    def on_touch_up(self, touch):
+        if self._gesture is None or self._gesture[0] is not touch:
+            return super().on_touch_up(touch)
+        self._drag(touch)
+        if self._direction is None:
+            self._gesture[1].select_at(self.to_local(*touch.pos)[0])
+        self._gesture = None
+        touch.ungrab(self)
+        return True
+
+
 class BenchmarkView(BoxLayout):
     def __init__(self, store, start, export, popup_type):
         super().__init__(orientation="vertical")
@@ -271,17 +320,17 @@ class BenchmarkView(BoxLayout):
         bar.add_widget(label(power, 16, AMBER, "right", size_hint_x=.45, fit=True))
         self.add_widget(bar)
         self.add_widget(columns())
-        scroll = ScrollView(do_scroll_x=False)
+        scroll = ChartScroll(do_scroll_x=False, always_overscroll=False)
         body = BoxLayout(orientation="vertical", size_hint_y=None)
         body.bind(minimum_height=body.setter("height"))
         charts = []
         curves = [frame_rate_curve(row["frame_trace"], row["period"]) for row in record["rows"]]
-        axis = BenchmarkFrameChart.shared_axis(record["rows"], curves)
+        axis = BenchmarkFrameChart.shared_axis(curves)
         for row, curve in zip(record["rows"], curves):
             line = Reading(large=True)
             line.show(row, plugged)
             body.add_widget(line)
-            chart = BenchmarkFrameChart(row, curve, axis, size_hint_y=None, height=dp(116))
+            chart = BenchmarkFrameChart(curve, axis, size_hint_y=None, height=dp(116))
             body.add_widget(chart)
             charts.append(chart)
 
@@ -292,7 +341,7 @@ class BenchmarkView(BoxLayout):
         scroll.bind(height=fit_charts)
         scroll.add_widget(body)
         self.add_widget(scroll)
-        self.add_widget(label("实线为近 0.5 秒帧率  ·  虚线为全程平均帧率", 12, MUTED, fit=True,
+        self.add_widget(label("每 0.1 秒最低帧率  ·  左右滑动查看，点选看耗时", 12, MUTED, fit=True,
                               size_hint_y=None, height=dp(24)))
         self.save = command("保存文件", lambda btn: self.export(btn, record), PAPER, width=1.25)
         self._buttons(command("重新测试", self.start, GOLD, width=1.3), self.save,

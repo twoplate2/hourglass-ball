@@ -1,6 +1,5 @@
 """One atomic, self-contained archive per completed run in private app storage."""
 from datetime import datetime, timedelta
-from collections import deque
 import json
 import math
 import os
@@ -56,27 +55,17 @@ def make_record(results, report):
 
 
 def frame_rate_curve(trace, period):
-    """仅供绘图。每 100 毫秒取最近五段的总帧数 / 总秒数，保留原始逐帧记录。"""
+    """每 0.1 秒保留耗时最长的原始帧。空段留空，边界帧归入刚结束的区间。"""
     if not trace:
         return []
-    curve = []
-    window = deque(maxlen=5)
-    index = 0
-    for tick in range(1, round(period * 10) + 1):
-        # 按整数刻度生成时间，避免逐次加 0.1 造成边界漂移。
-        end = tick / 10
-        count = 0
-        total_ms = 0.
-        while index < len(trace) and trace[index]["elapsed_s"] <= end:
-            ms = trace[index]["frame_ms"]
-            index += 1
-            if math.isfinite(ms) and ms > 0:
-                count += 1
-                total_ms += ms
-        window.append((count, total_ms))
-        elapsed_ms = sum(ms for _, ms in window)
-        fps = 1000 * sum(n for n, _ in window) / elapsed_ms if elapsed_ms else 0.
-        curve.append((end, fps))
+    curve = [None] * round(period * 10)
+    for frame in trace:
+        t, ms = frame["elapsed_s"], frame["frame_ms"]
+        if not (0 <= t <= period and math.isfinite(ms) and ms > 0):
+            continue
+        index = max(0, math.ceil(t * 10) - 1)
+        if curve[index] is None or ms > curve[index]["frame_ms"]:
+            curve[index] = frame
     return curve
 
 

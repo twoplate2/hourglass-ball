@@ -268,29 +268,58 @@ class PhonePowerRegression(unittest.TestCase):
 
 
 class FrameRateCurveTest(unittest.TestCase):
-    def test_spikes_use_total_time_not_mean_instantaneous_fps(self):
+    def test_slowest_frame_in_each_tenth_not_an_average(self):
         trace = [dict(elapsed_s=i / 100, frame_ms=4. if i % 2 else 16.)
                  for i in range(1, 101)]
-        self.assertEqual(frame_rate_curve(trace, 1), [(i / 10, 100.) for i in range(1, 11)])
+        curve = frame_rate_curve(trace, 1)
+        self.assertEqual([1000 / f["frame_ms"] for f in curve], [62.5] * 10)
+        self.assertEqual(curve[0], dict(elapsed_s=.02, frame_ms=16.))
         self.assertEqual(trace[0], dict(elapsed_s=.01, frame_ms=4.))
 
-    def test_slow_frame_enters_and_leaves_trailing_half_second(self):
+    def test_slow_frame_affects_only_one_interval_including_its_right_edge(self):
         trace = [dict(elapsed_s=i / 100, frame_ms=10.) for i in range(1, 51)]
         trace.append(dict(elapsed_s=.6, frame_ms=100.))
         trace.extend(dict(elapsed_s=i / 100, frame_ms=10.) for i in range(61, 111))
-        rates = dict(frame_rate_curve(trace, 1.1))
-        self.assertEqual(rates[.5], 100.)
-        self.assertEqual(rates[.6], 82.)
-        self.assertEqual(rates[1.], 82.)
-        self.assertEqual(rates[1.1], 100.)
+        curve = frame_rate_curve(trace, 1.1)
+        self.assertEqual([f["frame_ms"] for f in curve], [10.] * 5 + [100.] + [10.] * 5)
+        self.assertEqual(curve[5]["elapsed_s"], .6)
 
     def test_empty_and_stalled_windows(self):
         self.assertEqual(frame_rate_curve([], 10), [])
-        rates = dict(frame_rate_curve([dict(elapsed_s=.1, frame_ms=100.),
-                                       dict(elapsed_s=.8, frame_ms=700.)], .8))
-        self.assertEqual(rates[.1], 10.)
-        self.assertEqual(rates[.6], 0.)
-        self.assertAlmostEqual(rates[.8], 1000 / 700)
+        a, b = dict(elapsed_s=.1, frame_ms=100.), dict(elapsed_s=.8, frame_ms=700.)
+        self.assertEqual(frame_rate_curve([a, b], .8), [a] + [None] * 6 + [b])
+
+    def test_pan_clamps_to_ten_seconds_and_tap_uses_visible_interval(self):
+        path = ROOT / "src/app/frame_benchmark.py"
+        cls = next(n for n in ast.parse(path.read_text(encoding="utf8")).body
+                   if isinstance(n, ast.ClassDef) and n.name == "BenchmarkFrameChart")
+        ns = dict(Widget=object, dp=float)
+        exec(compile(ast.Module([cls], []), str(path), "exec"), ns)
+        chart = object.__new__(ns["BenchmarkFrameChart"])
+        chart.x, chart.width, chart._draw = 0, 1044, Mock()
+        self.assertEqual(chart.VISIBLE, 100)
+        for seconds in (10, 40, 90):
+            chart.curve = [None] * (seconds * 10)
+            chart.first = 0
+            chart.pan_from(0, -10000)
+            self.assertEqual(chart.first, seconds * 10 - 100)
+            chart.select_at(32 + 285)
+            self.assertEqual(chart.selected, chart.first + 28)
+            chart.select_at(1032)
+            self.assertEqual(chart.selected, len(chart.curve) - 1)
+            chart.pan_from(chart.first, 10000)
+            self.assertEqual(chart.first, 0)
+            chart.select_at(32)
+            self.assertEqual(chart.selected, 0)
+
+    def test_first_and_last_intervals_of_each_duration(self):
+        for period in (10, 40, 90):
+            trace = [dict(elapsed_s=0., frame_ms=9.), dict(elapsed_s=.1, frame_ms=10.),
+                     dict(elapsed_s=.10001, frame_ms=20.), dict(elapsed_s=period, frame_ms=7.)]
+            curve = frame_rate_curve(trace, period)
+            self.assertEqual(len(curve), period * 10)
+            self.assertEqual(curve[:2], trace[1:3])
+            self.assertEqual(curve[-1], trace[-1])
 
 
 class HistoryTest(unittest.TestCase):
@@ -335,7 +364,8 @@ class HistoryTest(unittest.TestCase):
         for row in restored["rows"]:
             curve = frame_rate_curve(row["frame_trace"], row["period"])
             self.assertEqual(len(curve), row["period"] * 10)
-            self.assertEqual(curve[-1][0], row["period"])
+            self.assertEqual(curve[0], row["frame_trace"][0])
+            self.assertIsNone(curve[-1])
         self.assertEqual(self.store.read(recs[1]), restored)
         self.assertEqual(power_text(restored["rows"][0]), "1.00")
 

@@ -36,25 +36,6 @@ SETTLE_AFTER_QUIET = 1.0
 SETTLE_TIMEOUT = 15.0
 
 
-def tukey_upper_adjacent(values):
-    """Tukey 上栅栏(`Q3 + 1.5*IQR`)以内的**最大值**(EDA 里的"相邻值")。
-
-    离群点判定用箱线图的标准栅栏; 而 EDA 的作图规矩是: 非箱线图的坐标轴范围取
-    **相邻值**、不取极值 —— 否则单个尖峰就把整张图压成一条草。
-    (Grafana 的"Y 轴按百分位自动缩放"就是为同一件事做的。)
-    """
-    data = sorted(values)
-    if not data:
-        return 0.0
-
-    def quantile(p):
-        return data[min(len(data) - 1, int(round(p * (len(data) - 1))))]
-
-    fence = quantile(0.75) + 1.5 * (quantile(0.75) - quantile(0.25))
-    inside = [value for value in data if value <= fence]
-    return max(inside) if inside else data[-1]
-
-
 def nice_axis_ceiling(value, ticks=4):
     """Heckbert 的 nice numbers(Graphics Gems): 返回 (上界, 步长)。
 
@@ -400,50 +381,55 @@ def save_benchmark_log(directory, results, cancelled=False):
 
 
 class BenchmarkFrameChart(Widget):
-    @staticmethod
-    def shared_axis(results, curves):
-        # Compute the robust bound separately per duration so the long
-        # run cannot outvote the short one. Reuse the scale on all redraws.
-        peak = 0.
-        for result, curve in zip(results, curves):
-            rates = [fps for _, fps in curve]
-            peak = max(peak, tukey_upper_adjacent(rates), result.get("average_fps") or 0.)
-        return nice_axis_ceiling(peak) if peak else (60., 15.)
+    # 每屏 10 秒，三个档位共用纵轴。平移只改变显示的区间。
+    VISIBLE = 100
 
-    def __init__(self, result, curve, axis, **kwargs):
+    @staticmethod
+    def shared_axis(curves):
+        peak = max((1000 / f["frame_ms"] for curve in curves for f in curve
+                    if f is not None), default=60.)
+        return nice_axis_ceiling(peak)
+
+    def __init__(self, curve, axis, **kwargs):
         super().__init__(**kwargs)
-        self.result = result
         self.curve = curve
         self.axis = axis
+        self.first = 0
         self.selected = None
         self.bind(pos=self._draw, size=self._draw)
         self._draw()
 
-    def on_touch_down(self, touch):
-        if not self.collide_point(*touch.pos) or getattr(touch, "is_mouse_scrolling", False):
-            return super().on_touch_down(touch)
-        # ScrollView only forwards taps after it has ruled out a scrolling gesture.
-        trace = self.result.get("frame_trace", [])
-        if not trace or not self.curve:
-            return False
-        fraction = (touch.x - self.x - dp(32)) / max(1, self.width - dp(44))
-        target = self.result["period"] * min(1., max(0., fraction))
-        self.selected = min(trace, key=lambda frame: abs(frame["elapsed_s"] - target))
-        self._draw()
-        return True
+    @property
+    def plot_width(self):
+        return max(1, self.width - dp(44))
 
-    def _label(self, text, x, y, right=False):
+    def pan_from(self, first, dx):
+        start = first - round(dx * self.VISIBLE / self.plot_width)
+        start = max(0, min(len(self.curve) - self.VISIBLE, start))
+        if start != self.first:
+            self.first = start
+            self.selected = None
+            self._draw()
+
+    def select_at(self, x):
+        fraction = (x - self.x - dp(32)) / self.plot_width
+        offset = min(self.VISIBLE - 1, max(0, int(fraction * self.VISIBLE)))
+        self.selected = self.first + offset if self.curve else None
+        self._draw()
+
+    def _label(self, text, x, y, right=False, center=False):
         label = CoreLabel(text=text, font_size=sp(11), color=(0.20, 0.14, 0.08, 1))
         label.refresh()
         texture = label.texture
+        if center:
+            x -= texture.width / 2
         Rectangle(texture=texture, pos=(x - texture.width if right else x, y),
                   size=texture.size)
 
     def _draw(self, *_):
         self.canvas.clear()
         left, bottom = self.x + dp(32), self.y + dp(20)
-        width, height = max(1, self.width - dp(44)), max(1, self.height - dp(34))
-        period = self.result["period"]
+        width, height = self.plot_width, max(1, self.height - dp(34))
         fps_top, fps_step = self.axis
         fps_ticks = max(1, int(round(fps_top / fps_step)))
         with self.canvas:
@@ -454,37 +440,47 @@ class BenchmarkFrameChart(Widget):
                 Color(1, 1, 1, 1)
                 self._label(f"{fps_step * i:g}", left - dp(5), y - dp(6), right=True)
             self._label("FPS", left, self.top - dp(13))
-            self._label("0 s", left, self.y)
-            self._label(f"{period} s", left + width, self.y, right=True)
+            # 一段对应一个点，画在该段中心。点选读数使用原始帧的实际时刻。
+            for tick in (0, self.VISIBLE // 2, self.VISIBLE):
+                seconds = (self.first + tick) / 10
+                x = left + width * tick / self.VISIBLE
+                self._label(f"{seconds:g} s", x, self.y, right=tick == self.VISIBLE,
+                            center=tick == self.VISIBLE // 2)
+            if len(self.curve) > self.VISIBLE:
+                scale = width / len(self.curve)
+                Color(.57, .49, .37, .65)
+                Rectangle(pos=(left + scale * self.first, self.y + dp(15)),
+                          size=(scale * self.VISIBLE, dp(2)))
+
+            def point_x(i):
+                return left + width * (i + .5) / self.VISIBLE
+
+            Color(.89, .39, .04, 1)
             points = []
-            for seconds, fps in self.curve:
-                points.extend((
-                    left + width * seconds / period,
-                    bottom + height * min(fps_top, fps) / fps_top))
-            if len(points) >= 4:
-                Color(0.07, 0.42, 0.34, 1)
-                Line(points=points, width=1)
-            # (2026-10-03 用户要求) 这里原本还有第二条橙色曲线 = 在途粒子数, 连同"粒子峰值 N"
-            # 的标签一起删掉 —— 图上只留 FPS 一条。
-            # ⚠️ **逐帧 trace 日志里仍然记 `particles` 那一列**: A/B 分析、以及
-            # "慢帧是不是跟着负载走"的诊断都还要用它, 只是不再画到图上。
-            Color(1, 1, 1, 1)
-            if self.selected:
-                t = self.selected["elapsed_s"]
-                _, fps = min(self.curve, key=lambda point: abs(point[0] - t))
-                ms = self.selected["frame_ms"]
-                readout = f"{t:.2f} 秒   {fps:.1f} FPS   单帧 {ms:.2f} ms"
-                x = left + width * min(1., t / period)
-                Color(.08, .46, .36, .7)
+            visible = self.curve[self.first:self.first + self.VISIBLE]
+            # 末尾的空值让最后一段和中途的断点共用绘制逻辑。
+            for i, frame in enumerate(visible + [None]):
+                if frame is None:
+                    # 未采到帧时断开，避免画出不存在的帧率。
+                    if len(points) >= 4:
+                        Line(points=points, width=max(1.1, dp(.75)))
+                    points = []
+                    continue
+                fps = 1000 / frame["frame_ms"]
+                points.extend((point_x(i), bottom + height * fps / fps_top))
+
+            if self.selected is not None:
+                frame = self.curve[self.selected]
+                x = point_x(self.selected - self.first)
+                Color(.55, .28, .06, .65)
                 Line(points=[x, bottom, x, bottom + height], width=1)
                 Color(1, 1, 1, 1)
+                if frame is None:
+                    readout = "此段无采样"
+                else:
+                    t, ms = frame["elapsed_s"], frame["frame_ms"]
+                    readout = f"{t:.3f} 秒   {1000 / ms:.1f} FPS   单帧 {ms:.2f} ms"
                 self._label(readout, left + width, self.top - dp(13), right=True)
-            average = self.result.get("average_fps")
-            if average:
-                y = bottom + height * min(fps_top, average) / fps_top
-                Color(.68, .44, .13, .9)
-                Line(points=[left, y, left + width, y], width=1,
-                     dash_length=dp(5), dash_offset=dp(4))
 
 
 def frame_statistics(intervals):
