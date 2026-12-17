@@ -15,6 +15,7 @@ from kivy.uix.recycleview.views import RecycleDataViewBehavior
 from kivy.uix.scrollview import ScrollView
 from kivy.utils import get_color_from_hex as rgb, platform
 
+from app.benchmark_history import frame_rate_curve
 from app.benchmark_power import power_text
 from app.frame_benchmark import BenchmarkFrameChart
 
@@ -274,12 +275,13 @@ class BenchmarkView(BoxLayout):
         body = BoxLayout(orientation="vertical", size_hint_y=None)
         body.bind(minimum_height=body.setter("height"))
         charts = []
-        axis = BenchmarkFrameChart.shared_axis(record["rows"])
-        for row in record["rows"]:
+        curves = [frame_rate_curve(row["frame_trace"], row["period"]) for row in record["rows"]]
+        axis = BenchmarkFrameChart.shared_axis(record["rows"], curves)
+        for row, curve in zip(record["rows"], curves):
             line = Reading(large=True)
             line.show(row, plugged)
             body.add_widget(line)
-            chart = BenchmarkFrameChart(row, axis=axis, size_hint_y=None, height=dp(116))
+            chart = BenchmarkFrameChart(row, curve, axis, size_hint_y=None, height=dp(116))
             body.add_widget(chart)
             charts.append(chart)
 
@@ -290,7 +292,7 @@ class BenchmarkView(BoxLayout):
         scroll.bind(height=fit_charts)
         scroll.add_widget(body)
         self.add_widget(scroll)
-        self.add_widget(label("实线为帧率    ·    虚线为平均帧率", 12, MUTED,
+        self.add_widget(label("实线为近 0.5 秒帧率  ·  虚线为全程平均帧率", 12, MUTED, fit=True,
                               size_hint_y=None, height=dp(24)))
         self.save = command("保存文件", lambda btn: self.export(btn, record), PAPER, width=1.25)
         self._buttons(command("重新测试", self.start, GOLD, width=1.3), self.save,

@@ -401,20 +401,20 @@ def save_benchmark_log(directory, results, cancelled=False):
 
 class BenchmarkFrameChart(Widget):
     @staticmethod
-    def shared_axis(results):
+    def shared_axis(results, curves):
         # Compute the robust bound separately per duration so the long
         # run cannot outvote the short one. Reuse the scale on all redraws.
         peak = 0.
-        for result in results:
-            rates = [1000.0 / f["frame_ms"] for f in result.get("frame_trace", [])
-                     if (f.get("frame_ms") or 0) > 0]
+        for result, curve in zip(results, curves):
+            rates = [fps for _, fps in curve]
             peak = max(peak, tukey_upper_adjacent(rates), result.get("average_fps") or 0.)
         return nice_axis_ceiling(peak) if peak else (60., 15.)
 
-    def __init__(self, result, axis=None, **kwargs):
+    def __init__(self, result, curve, axis, **kwargs):
         super().__init__(**kwargs)
         self.result = result
-        self.axis = axis or self.shared_axis([result])
+        self.curve = curve
+        self.axis = axis
         self.selected = None
         self.bind(pos=self._draw, size=self._draw)
         self._draw()
@@ -424,7 +424,7 @@ class BenchmarkFrameChart(Widget):
             return super().on_touch_down(touch)
         # ScrollView only forwards taps after it has ruled out a scrolling gesture.
         trace = self.result.get("frame_trace", [])
-        if not trace:
+        if not trace or not self.curve:
             return False
         fraction = (touch.x - self.x - dp(32)) / max(1, self.width - dp(44))
         target = self.result["period"] * min(1., max(0., fraction))
@@ -444,7 +444,6 @@ class BenchmarkFrameChart(Widget):
         left, bottom = self.x + dp(32), self.y + dp(20)
         width, height = max(1, self.width - dp(44)), max(1, self.height - dp(34))
         period = self.result["period"]
-        trace = self.result.get("frame_trace", [])
         fps_top, fps_step = self.axis
         fps_ticks = max(1, int(round(fps_top / fps_step)))
         with self.canvas:
@@ -458,10 +457,10 @@ class BenchmarkFrameChart(Widget):
             self._label("0 s", left, self.y)
             self._label(f"{period} s", left + width, self.y, right=True)
             points = []
-            for frame in trace:
+            for seconds, fps in self.curve:
                 points.extend((
-                    left + width * min(1, frame["elapsed_s"] / period),
-                    bottom + height * min(fps_top, 1000 / frame["frame_ms"]) / fps_top))
+                    left + width * seconds / period,
+                    bottom + height * min(fps_top, fps) / fps_top))
             if len(points) >= 4:
                 Color(0.07, 0.42, 0.34, 1)
                 Line(points=points, width=1)
@@ -472,8 +471,9 @@ class BenchmarkFrameChart(Widget):
             Color(1, 1, 1, 1)
             if self.selected:
                 t = self.selected["elapsed_s"]
-                fps = 1000 / self.selected["frame_ms"]
-                readout = f"{t:.2f} 秒   {fps:.1f} FPS"
+                _, fps = min(self.curve, key=lambda point: abs(point[0] - t))
+                ms = self.selected["frame_ms"]
+                readout = f"{t:.2f} 秒   {fps:.1f} FPS   单帧 {ms:.2f} ms"
                 x = left + width * min(1., t / period)
                 Color(.08, .46, .36, .7)
                 Line(points=[x, bottom, x, bottom + height], width=1)

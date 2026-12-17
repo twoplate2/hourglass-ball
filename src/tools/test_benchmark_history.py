@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
-from app.benchmark_history import History, make_record
+from app.benchmark_history import History, make_record, frame_rate_curve
 from app.benchmark_power import estimate, watts, power_text
 
 
@@ -267,6 +267,32 @@ class PhonePowerRegression(unittest.TestCase):
             self.assertEqual(power_text(estimate(readings(values), 0, 5)), fail)
 
 
+class FrameRateCurveTest(unittest.TestCase):
+    def test_spikes_use_total_time_not_mean_instantaneous_fps(self):
+        trace = [dict(elapsed_s=i / 100, frame_ms=4. if i % 2 else 16.)
+                 for i in range(1, 101)]
+        self.assertEqual(frame_rate_curve(trace, 1), [(i / 10, 100.) for i in range(1, 11)])
+        self.assertEqual(trace[0], dict(elapsed_s=.01, frame_ms=4.))
+
+    def test_slow_frame_enters_and_leaves_trailing_half_second(self):
+        trace = [dict(elapsed_s=i / 100, frame_ms=10.) for i in range(1, 51)]
+        trace.append(dict(elapsed_s=.6, frame_ms=100.))
+        trace.extend(dict(elapsed_s=i / 100, frame_ms=10.) for i in range(61, 111))
+        rates = dict(frame_rate_curve(trace, 1.1))
+        self.assertEqual(rates[.5], 100.)
+        self.assertEqual(rates[.6], 82.)
+        self.assertEqual(rates[1.], 82.)
+        self.assertEqual(rates[1.1], 100.)
+
+    def test_empty_and_stalled_windows(self):
+        self.assertEqual(frame_rate_curve([], 10), [])
+        rates = dict(frame_rate_curve([dict(elapsed_s=.1, frame_ms=100.),
+                                       dict(elapsed_s=.8, frame_ms=700.)], .8))
+        self.assertEqual(rates[.1], 10.)
+        self.assertEqual(rates[.6], 0.)
+        self.assertAlmostEqual(rates[.8], 1000 / 700)
+
+
 class HistoryTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -306,6 +332,11 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(restored["report"], a["report"])
         self.assertNotIn("第二轮", restored["report"])
         self.assertEqual(restored["rows"][2]["frame_trace"], self.rows[2]["frame_trace"])
+        for row in restored["rows"]:
+            curve = frame_rate_curve(row["frame_trace"], row["period"])
+            self.assertEqual(len(curve), row["period"] * 10)
+            self.assertEqual(curve[-1][0], row["period"])
+        self.assertEqual(self.store.read(recs[1]), restored)
         self.assertEqual(power_text(restored["rows"][0]), "1.00")
 
     def test_reject_wrong_period_set(self):
