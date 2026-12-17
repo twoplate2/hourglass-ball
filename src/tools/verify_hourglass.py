@@ -1090,9 +1090,12 @@ def main():
                     check(False, "dev menu's 性能测试 opens the benchmark popup")
                     self.stop()
                     return
-                check(self._benchmark_popup.title.startswith("性能测试") and
-                      app_module.APP_VERSION not in self._benchmark_popup.title,
-                      "benchmark overview has no release number")
+                from app.benchmark_view import device_name
+                check(self._benchmark_popup.title == f"对设备 {device_name()} 的性能测试",
+                      "benchmark overview names the device in one title")
+                check(self.start_btn.width > self._reset_btn.width
+                      and self._reset_btn.width >= app_module.dp(48),
+                      "restart has extra room and reset remains easy to tap")
                 view = self._benchmark_popup.content
                 check(view.save is None and not view.entries and view.clear.disabled,
                       "empty list hides export and disables clearing")
@@ -1180,6 +1183,10 @@ def main():
                 view = self._benchmark_popup.content
                 record = view.current
                 check(bool(record and view.save), "completed run opens detail with export")
+                if record:
+                    texts = [getattr(w, "text", "") for w in view.walk()]
+                    check(record["mode"] in texts and not any("刷新率" in t for t in texts),
+                          "detail keeps the renderer name without the refresh rate")
                 if record is None:
                     return
                 view.overview()

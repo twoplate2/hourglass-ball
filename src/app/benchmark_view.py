@@ -176,13 +176,16 @@ class BenchmarkView(BoxLayout):
     def _title(self, *_):
         if not hasattr(self, "heading"):
             return
+        if not self.subtitle:
+            self.popup.title = self.heading
+            return
         line = self.heading + "     " + self.subtitle
         probe = CoreLabel(text=line, font_size=sp(19))
         if probe.get_extents(line)[0] > self.popup.width - dp(46):
             line = self.heading + "\n" + self.subtitle
         self.popup.title = line
 
-    def _page(self, heading, subtitle):
+    def _page(self, heading, subtitle=""):
         self.clear_widgets()
         self.heading, self.subtitle = heading, subtitle
         self._title()
@@ -203,15 +206,15 @@ class BenchmarkView(BoxLayout):
     def overview(self, notice=""):
         self.current = self.save = None
         try:
-            dev = device_name()
+            dev = device_name().strip()
         except Exception:
-            dev = "Android"
+            dev = ""
         try:
             entries = self.store.entries()
         except OSError:
             entries, notice = [], "历史记录暂时无法读取"
         self.entries = entries
-        self._page("性能测试", f"设备：{dev}")
+        self._page(f"对设备 {dev} 的性能测试" if dev else "对当前设备的性能测试")
         if entries:
             self.add_widget(columns())
             scroll = RecycleView(do_scroll_x=False, bar_width=dp(3), scroll_type=["bars", "content"])
@@ -248,13 +251,11 @@ class BenchmarkView(BoxLayout):
     def details(self, record):
         self.current = record
         self.scroll = None
-        hz = record.get("refresh")
         plugged = all_plugged(record["rows"])
         self._page("测试详情", record["time"])
         bar = strip(38)
-        mode = record["mode"] + (f"   刷新率：{hz:.0f} Hz" if hz else "")
         power = "外接电源" if plugged else "整机功耗估算"
-        bar.add_widget(label(mode, 14, INK, "left", size_hint_x=.65, fit=True))
+        bar.add_widget(label(record["mode"], 14, INK, "left", size_hint_x=.65, fit=True))
         bar.add_widget(label(power, 13, AMBER, "right", size_hint_x=.35, fit=True))
         self.add_widget(bar)
         self.add_widget(columns())

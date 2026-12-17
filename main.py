@@ -8841,22 +8841,23 @@ class HourglassApp(App):
         _fit_hold_label(self._benchmark_area)
         self._benchmark_area.add_widget(hold_label)
         bottom.add_widget(self._benchmark_area)
-        self.start_btn = Button(text="开始", size_hint=(None, 1), width=dp(74),
+        # 为四字的“重新开始”预留宽度，切换计时状态时按钮位置不变。
+        self.start_btn = Button(text="开始", size_hint=(None, 1), width=dp(88),
                                 font_size=sp(17), bold=True,
                                 background_normal="",
                                 background_color=(0.353, 0.620, 0.243, 1), color=(1, 1, 1, 1))
         self.start_btn.bind(on_press=self.on_toggle)
-        _autofit_font(self.start_btn, sp(17), pad=6.0)
+        _autofit_font(self.start_btn, sp(17), pad=dp(12))
         bottom.add_widget(self.start_btn)
-        reset_btn = Button(text="重置", size_hint=(None, 1), width=dp(74), font_size=sp(20))
+        reset_btn = Button(text="重置", size_hint=(None, 1), width=dp(60), font_size=sp(20))
         _autofit_font(reset_btn, sp(17), pad=6.0)
         reset_btn.bind(on_press=self.on_reset)
         self._reset_btn = reset_btn
         bottom.add_widget(reset_btn)
 
-        # 底栏先预留版本文字的实测宽度，窄屏上四个按钮按相同比例收缩。
+        # 先给版本号留出一行，窄屏只在右侧两个按钮之间调剂触摸宽度。
         self._bottom_btns = (self.duration_btn, self.sound_btn, self.start_btn, reset_btn)
-        self._bottom_base_w = (dp(82), dp(74), dp(74), dp(74))
+        self._bottom_base_w = tuple(btn.width for btn in self._bottom_btns)
 
         def _fit_bottom_widths(*_args):
             if bottom.width <= dp(1):
@@ -8872,8 +8873,14 @@ class HourglassApp(App):
             avail = bottom.width - gap
             base = sum(self._bottom_base_w)
             scale = 1.0 if avail >= base + need else max(0.0, (avail - need) / base)
-            for btn, w in zip(self._bottom_btns, self._bottom_base_w):
-                btn.width = w * scale
+            widths = [w * scale for w in self._bottom_base_w]
+            if widths[3] < dp(48):
+                # 空间极窄时最多平分，不把“重新开始”压得比“重置”还窄。
+                pair = widths[2] + widths[3]
+                widths[3] = min(dp(48), pair / 2)
+                widths[2] = pair - widths[3]
+            for btn, width in zip(self._bottom_btns, widths):
+                btn.width = width
             self._benchmark_area.width = max(0.0, avail - base * scale)
             hold_label.text_size = self._benchmark_area.size   # 还给折行约束
             hold_label.texture_update()
