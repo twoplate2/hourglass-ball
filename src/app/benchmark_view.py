@@ -51,6 +51,14 @@ def surface(widget, color):
     return paint
 
 
+def fit_font(text, size, width, bold=False):
+    # Measure again after each step because glyph widths round to pixels.
+    px = sp(size)
+    while px > dp(10) and CoreLabel(font_size=px, bold=bold).get_extents(text)[0] > width:
+        px -= dp(.5)
+    return px
+
+
 def label(text, size, color=INK, align="center", *, fit=False, **kwargs):
     item = Label(text=text, font_size=sp(size), color=color, halign=align,
                  valign="middle", **kwargs)
@@ -59,12 +67,7 @@ def label(text, size, color=INK, align="center", *, fit=False, **kwargs):
         def resize(*_):
             if not item.text or item.width <= dp(5):
                 return
-            # Measure at the candidate font size. Integer glyph rounding makes
-            # a proportional estimate miss a few pixels on narrow screens.
-            px = sp(size)
-            while px > dp(10) and CoreLabel(font_size=px).get_extents(item.text)[0] > item.width - dp(1):
-                px -= dp(.5)
-            item.font_size = px
+            item.font_size = fit_font(item.text, size, item.width - dp(1), item.bold)
         item.bind(width=resize, text=resize)
         resize()
     return item
@@ -82,12 +85,21 @@ def strip(height, pad=10, **kwargs):
 
 
 def columns():
-    row = strip(34)
+    row = strip(38)
     surface(row, rgb("#f0ebdf"))
     titles = ("档位", "平均帧率", "1% Low", "平均功耗/W")
     for title, width, align in zip(titles, COLS, ("left", "center", "center", "right")):
-        cell = label(title, 12, MUTED, align, size_hint_x=width, fit=True)
+        cell = label(title, 18, INK, align, size_hint_x=width, bold=True)
         row.add_widget(cell)
+
+    def fit_columns(_, width):
+        available = width - row.padding[0] - row.padding[2]
+        size = min(fit_font(text, 18, available * fraction - dp(3), bold=True)
+                   for text, fraction in zip(titles, COLS))
+        for cell in row.children:
+            cell.font_size = size
+
+    row.bind(width=fit_columns)
     return row
 
 
@@ -169,25 +181,24 @@ class BenchmarkView(BoxLayout):
         self.history_scroll = 1.
         self.popup = popup_type(content=self, size_hint=(.94, None),
                                 height=min(dp(760), max(Window.size)*.91),
-                                auto_dismiss=False, title_size=sp(19), title_align="center")
+                                auto_dismiss=False, title_size=sp(24), title_align="center")
         surface(self, PAPER)
         self.popup.bind(width=self._title)
 
     def _title(self, *_):
         if not hasattr(self, "heading"):
             return
-        if not self.subtitle:
-            self.popup.title = self.heading
-            return
-        line = self.heading + "     " + self.subtitle
-        probe = CoreLabel(text=line, font_size=sp(19))
-        if probe.get_extents(line)[0] > self.popup.width - dp(46):
-            line = self.heading + "\n" + self.subtitle
+        line = self.heading
+        if self.current is not None:
+            # 列表保留短日期，旧记录的编号也带有四位年份。
+            stamp = f"{self.current['id'][:4]}/{self.current['time']}"
+            line = f"{stamp}的{self.heading}"
+        self.popup.title_size = fit_font(line, 24, self.popup.width - dp(46))
         self.popup.title = line
 
-    def _page(self, heading, subtitle=""):
+    def _page(self, heading):
         self.clear_widgets()
-        self.heading, self.subtitle = heading, subtitle
+        self.heading = heading
         self._title()
 
     def _buttons(self, *actions):
@@ -252,11 +263,11 @@ class BenchmarkView(BoxLayout):
         self.current = record
         self.scroll = None
         plugged = all_plugged(record["rows"])
-        self._page("测试详情", record["time"])
+        self._page("测试详情")
         bar = strip(38)
         power = "外接电源" if plugged else "整机功耗估算"
-        bar.add_widget(label(record["mode"], 14, INK, "left", size_hint_x=.65, fit=True))
-        bar.add_widget(label(power, 13, AMBER, "right", size_hint_x=.35, fit=True))
+        bar.add_widget(label(record["mode"], 16, INK, "left", size_hint_x=.55, fit=True))
+        bar.add_widget(label(power, 16, AMBER, "right", size_hint_x=.45, fit=True))
         self.add_widget(bar)
         self.add_widget(columns())
         scroll = ScrollView(do_scroll_x=False)

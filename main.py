@@ -151,52 +151,29 @@ if sys.platform == "win32" and "P4A_BOOTSTRAP" not in os.environ and "ANDROID_AR
 
 from kivy.config import Config          # ⚠️ 必须在下面那个 if **之前**！
 
-def _maxfps_path():
-    """`maxfps` 标记文件的路径(**与 main.py 同目录**)。
-
-    ⚠️ **不再有 UI 入口** —— 2026-10-07 用户要求「删掉沙漏设置里那个帧率节奏机制, 默认选最高」,
-    所以开发者菜单里那一行已经拆掉。这个标记文件现在**只剩开发用途**: 设备上做 A/B 时
-    `adb shell "echo 120 > <app>/maxfps"`(环境变量 `HG_MAXFPS` 优先)。
-    **出货默认恒为 "0"(= 不设上限, 节拍交给 vsync)。**
-    """
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "maxfps")
+FPS_CAPS = (30, 45, 60, 90, 120, 144, 165, 0)  # 每秒帧数，0 表示不限
 
 
 def _maxfps_knob():
-    """Kivy 帧率上限(安卓出厂 = `"0"` = 完全不睡, 节拍交给 vsync)。
-
-    ## 为什么留一个旋钮(2026-10-07)
-
-    `maxfps` 是 Kivy `Clock.idle()` 的**睡眠地板**: `cap=120` ⇒ 地板 `(11/15)/120 = 6.111ms`,
-    而 165Hz 一格 vsync 是 **6.06ms** —— 两者**几乎重合** ⇒ **睡眠变成了抖动的缓冲**
-    (某帧多干 δ, 就少睡 δ, 周期不变)。
-    DanZhu 在**同一台设备**上实测过这个取舍: `cap=120` ⇒ 平均 160.5 / 1%Low **118.9**;
-    `cap=165`(等价于我们的 0) ⇒ 平均 165.1 / 1%Low **112.1** ⇒ **平均 −3% 换尾部 +6%**。
-
-    我方单侧证据(1s 档四轮)当年是反的: M 从 96.7 → **173.4**、p90 12.93 → **7.12ms**
-    —— 但那是在 **60Hz 模拟器**上、且 `maxfps=60` 的台阶(12.222ms)远高于 vsync 的情形,
-    **不能外推到 165Hz 面板**(面板格 6.06ms 与 120 档地板 6.111ms 几乎重合, 是另一种状态)。
-
-    ⚠️ **这是口味取舍(平均 vs 尾部), 归用户** ⇒ 只装旋钮, **默认 "0"**(与今天一字不差)。
-    设备侧:`adb shell "echo 120 > <app>/maxfps"`(要重启 app 才生效 —— 它在 import 期读)。
-    """
+    """保留开发用启动覆盖值，未指定时使用用户保存的档位。"""
     env = os.environ.get("HG_MAXFPS")
     if env:
         try:
             return str(int(float(env)))
-        except ValueError:
+        except (ValueError, OverflowError):
             pass
     try:
-        _p = _maxfps_path()
+        _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maxfps")
         if os.path.exists(_p):
             with open(_p) as fh:
                 return str(int(float(fh.read().strip() or 0)))
     except Exception:
         pass
-    return "0"
+    return None
 
 
-Config.set('graphics', 'maxfps', _maxfps_knob())
+FPS_OVERRIDE = _maxfps_knob()
+Config.set('graphics', 'maxfps', FPS_OVERRIDE or "0")
 if "P4A_BOOTSTRAP" not in os.environ and "ANDROID_ARGUMENT" not in os.environ:
     # 桌面端默认解除 60Hz VSync 锁帧以提供 120+ FPS 充足性能冗余(可通过 HG_VSYNC=1 恢复)。
     Config.set('graphics', 'vsync', os.environ.get('HG_VSYNC', '0'))
@@ -1318,6 +1295,7 @@ def _stream_open_table():
 # —— 不把"系统到底给了哪些档"记下来, 就分不清是**系统没开**(要在显示设置里选极致刷新率)
 # 还是**我们没要到**(请求方式不对)。见 `_apply_max_refresh_rate` 的注释。
 REFRESH_INFO = None
+DEFAULT_CLOCK_RESOLUTION = Clock.clock_resolution
 
 
 def _refresh_cap():
@@ -2885,6 +2863,7 @@ class HourglassWidget(Widget):
         self._sand_active = False
         self._opening_seed = None
         self._opening_worker = None
+        self.fps_cap = 0
         self.use_fixed_grid = False
         self.grid_unavailable = False
         self._opening_job = None
@@ -4472,6 +4451,16 @@ class HourglassWidget(Widget):
 
     # ---------- 配置持久化 ----------
 
+    def set_fps_cap(self, cap):
+        self.fps_cap = cap if type(cap) is int and cap in FPS_CAPS else 0
+        # Kivy 只在初始化时读取 maxfps。切档时同步运行中的时钟与性能测试报告。
+        effective = FPS_OVERRIDE if FPS_OVERRIDE is not None else str(self.fps_cap)
+        Config.set("graphics", "maxfps", effective)
+        Clock._max_fps = float(effective)
+        # 默认时钟容差允许提前唤醒，限帧时等待完整帧间隔。
+        Clock.clock_resolution = (0 if self.fps_cap and FPS_OVERRIDE is None
+                                  else DEFAULT_CLOCK_RESOLUTION)
+
     def load_config(self):
         try:
             with open(config_path(), 'r', encoding='utf-8') as f:
@@ -4485,6 +4474,7 @@ class HourglassWidget(Widget):
                 json.dump({'duration': self.duration, 'color_name': color_name,
                            'sound_name': self.sound_name,
                            'fixed_grid': self.use_fixed_grid,
+                           'fps_cap': self.fps_cap,
                            # 沙体材质(隐藏菜单的浓度滑块)。存 mode+grain 而不是序号 ——
                            # 以后改名/换量程都不会让旧配置串到别的档。
                            'sand_mode': SAND_MATERIAL,
@@ -8726,6 +8716,7 @@ class HourglassApp(App):
 
         self.hourglass = HourglassWidget(size_hint=(1, 1), defer_loop=True)
         cfg = self.hourglass.load_config()
+        self.hourglass.set_fps_cap(cfg.get("fps_cap"))
         self.hourglass.use_fixed_grid = self._initial_grid(cfg)
         if isinstance(cfg.get('duration'), (int, float)) and cfg['duration'] > 0:
             self.hourglass.duration = cfg['duration']
@@ -9226,23 +9217,7 @@ class HourglassApp(App):
             self._dev_popup.dismiss()
 
     def _open_dev_menu(self, *_):
-        """长按**版本号**进的隐藏菜单: 沙子浓度滑块 + **沙体颗粒六档** + **沙面起伏六档** + 性能测试。
-
-        两个六档是 2026-10-05 加的: 用户在对照图里逐档比过, 选定 D/D 为出厂默认,
-        并要求"加入设置"以便自己改。它们是**离散档位**不是滑块 —— 换沙体颗粒要重烘
-        一张 512² 材质(约 17ms), 连续拖动会卡; 沙面起伏很轻但也没必要连续。
-
-        2026-10-04 用户要求: 原来沙子材质是「平色/淡/标准/浓」四档按钮, 改成连续滑块。
-        ⚠️ **不要照这句去菜单里找"玻璃反光滑块"** —— 那句 2026-10-04 的用户要求里
-        确实提过"并加一个玻璃反光滑块", 但**那个滑块当天之后就被整块删掉了**
-        (`main.py:692` 的 `self._dev_sliders` 现在只装了一个滑杆, r23-1号 在设备上
-        逐个控件点过、确认菜单里没有它)。旧注释一直留在这儿, 会让人以为它还在。
-
-        ⚠️ 沙子浓度**不能每帧烘正式材质**: 实测 512² 生成 17.6ms + 上传 ⇒ 拖动必卡。
-        所以拖动中只烘 `SAND_PREVIEW_SIZE`(128², 4.2ms) 的低分预览, 停手 0.35s 才烘正式版。
-        玻璃反光没这个问题(只重建十几条静态 Line), 但**落盘**一样要等停手 —— 否则拖动
-        每帧写一次配置文件。
-        """
+        """长按版本号进入沙漏设置。沙纹浓淡连续预览，帧率上限按档切换。"""
         if self._dev_popup is not None or self._benchmark_active():
             return
         hg = self.hourglass
@@ -9269,8 +9244,8 @@ class HourglassApp(App):
             row.add_widget(val)
             return row, val
 
-        def make_slider(value):
-            return _SmoothSlider(min=0.0, max=100.0, value=value,
+        def make_slider(value, maximum=100.0, step=0):
+            return _SmoothSlider(min=0.0, max=maximum, step=step, value=value,
                           size_hint=(1, None), height=dp(40),
                           value_track=True,
                           value_track_color=(*POPUP_GOLD_SEL[:3], 0.9),
@@ -9344,7 +9319,6 @@ class HourglassApp(App):
             Clock.schedule_once(commit_sand, 0.35)
 
         sand_slider.bind(value=on_sand)
-        self._dev_sliders = (sand_slider,)   # 供测试/自检取用
 
         _mid(Widget(size_hint=(1, None), height=dp(8)))
 
@@ -9387,12 +9361,38 @@ class HourglassApp(App):
         _mid(stream_box)
         self._dev_level_btns = {"grain": grain_btns, "rough": rough_btns, "stream": stream_btns}
 
-        _mid(Widget(size_hint=(1, None), height=dp(6)))
+        def fps_text(cap):
+            return f"{cap} 帧/秒" if cap else "不限"
+
+        fps_row, fps_label = make_row("帧率上限", fps_text(hg.fps_cap))
+        _mid(fps_row)
+        # 用档位序号等距吸附，保存在配置里的是实际帧率。
+        fps_slider = make_slider(FPS_CAPS.index(hg.fps_cap), maximum=len(FPS_CAPS) - 1, step=1)
+        _mid(fps_slider)
+        self._dev_sliders = (sand_slider, fps_slider)
+
+        def pick_fps(_slider, value):
+            cap = FPS_CAPS[int(value)]
+            if cap != hg.fps_cap:
+                hg.set_fps_cap(cap)
+                fps_label.text = fps_text(cap)
+                hg.save_config(self._selected_color_name())
+
+        fps_slider.bind(value=pick_fps)
+        scale = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(16))
+        for cap in FPS_CAPS:
+            scale.add_widget(Label(text=str(cap or "不限"), font_size=sp(12), color=POPUP_TEXT))
+        # 让左右两个端点对齐各自刻度的中心。
+        fps_slider.bind(width=lambda slider, width: setattr(
+            slider, "padding", max(dp(16), width / (2 * len(FPS_CAPS)))))
+        _mid(scale)
+
+        footer = BoxLayout(orientation="horizontal", size_hint=(1, None),
+                           height=dp(46), spacing=dp(8))
         bench = Button(text="性能测试", font_size=sp(16), bold=True, background_normal="",
-                       background_color=POPUP_CONFIRM, color=POPUP_TEXT_WHITE,
-                       size_hint=(1, None), height=dp(50))
+                       background_color=POPUP_CONFIRM, color=POPUP_TEXT_WHITE)
         bench.bind(on_press=lambda *_: (self._close_dev_menu(), self.on_benchmark()))
-        _mid(bench)
+        footer.add_widget(bench)
 
         def close_menu(*_):
             # 拖动中直接点「确定」⇒ 先把没落定的预览烘成正式版, 再关
@@ -9402,10 +9402,9 @@ class HourglassApp(App):
             self._close_dev_menu()
 
         close = Button(text="确定", font_size=sp(16), background_normal="",
-                       background_color=POPUP_CANCEL_BG, color=POPUP_TEXT,
-                       size_hint=(1, None), height=dp(46))
+                       background_color=POPUP_CANCEL_BG, color=POPUP_TEXT)
         close.bind(on_press=close_menu)
-        # ⚠️ close 在这一步**不挂父** —— 挂哪儿取决于装不装得下(见末尾分支)
+        footer.add_widget(close)
 
         # ⚠️ **高度改成"贴着内容 + 贴底"**（用户 2026-10-05: 「少一个预览功能?」）——
         #    原来高度写死 dp(560), 内容没那么高 ⇒ 标题下面一大块空白;
@@ -9427,15 +9426,15 @@ class HourglassApp(App):
         popup.bind(on_dismiss=finish_preview)
         # 高度跟着内容长(同周期/音效弹窗那条已跑过真机的链路)
         # ================= F2: 两种结构, 按"装不装得下"选(同周期弹窗) =================
-        # 按控件计算菜单高度，避免分屏或小窗口中的「确定」按钮超出屏幕。
-        #  ① 装得下 ⇒ **原结构一字不改**(逐像素 0 差异); ② 装不下 ⇒ 中段滚动 + footer 钉底。
+        # 按控件计算菜单高度，避免分屏或小窗口中的底部按钮超出屏幕。
+        #  装不下时只滚动中间的选项。
         # 为什么必须分两种结构(不能一律套 ScrollView)见周期弹窗那段长注释。
         natural = (sum(w.height for w in mid_widgets) + content.spacing * len(mid_widgets)
-                   + close.height + content.padding[1] + content.padding[3])
-        if natural + dp(78) <= max(Window.width, Window.height):
+                   + footer.height + content.padding[1] + content.padding[3])
+        if natural + dp(78) <= max(Window.width, Window.height) * 0.985:
             for w in mid_widgets:                       # ① 原结构
                 content.add_widget(w)
-            content.add_widget(close)
+            content.add_widget(footer)
             # ⚠️ 本菜单**没有** pos_hint(原实现就没有): 内容贴 wrapper 的**底部**摆。
             #    照抄周期弹窗那句 `pos_hint={'top':1}` 会让内容整体上移 17px(实测逐像素对不上)。
             content.size_hint_y = None
@@ -9449,12 +9448,12 @@ class HourglassApp(App):
             scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
             scroll.add_widget(rows)
             content.add_widget(scroll)
-            content.add_widget(close)                   # 「确定」钉在 footer
+            content.add_widget(footer)                   # 两个按钮固定在底部
             content.size_hint_y = None
             content.pos_hint = {'top': 1}
             # 高度显式算(ScrollView 不参与 minimum_height) + 夹到 max(W,H)*0.85。
             def _fit_dev_height(*_args):
-                mid = (rows.minimum_height + close.height
+                mid = (rows.minimum_height + footer.height
                        + content.padding[1] + content.padding[3] + content.spacing)
                 avail = max(Window.width, Window.height) * 0.85 - dp(78)
                 content.height = min(mid, avail)

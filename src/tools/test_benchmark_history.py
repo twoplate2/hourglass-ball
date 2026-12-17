@@ -69,6 +69,33 @@ class PowerTest(unittest.TestCase):
 
 
 class NavigationTest(unittest.TestCase):
+    def test_detail_title_keeps_the_year_and_shrinks_only_if_needed(self):
+        path = ROOT / "src/app/benchmark_view.py"
+        nodes = ast.parse(path.read_text(encoding="utf8")).body
+        fit = next(n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == "fit_font")
+        cls = next(n for n in nodes
+                   if isinstance(n, ast.ClassDef) and n.name == "BenchmarkView")
+        title = next(n for n in cls.body if getattr(n, "name", "") == "_title")
+        ns = dict(CoreLabel=Mock(), sp=float, dp=float)
+        ns["CoreLabel"].side_effect = lambda font_size, **kwargs: SimpleNamespace(
+            get_extents=lambda text: (15 * font_size, font_size))
+        exec(compile(ast.Module([fit, title], []), str(path), "exec"), ns)
+        view = SimpleNamespace(popup=SimpleNamespace(width=440), heading="测试详情",
+                               current={"id": "20261214_160704_120000", "time": "12/14 16:07:04"})
+        ns["_title"](view)
+        self.assertEqual(view.popup.title, "2026/12/14 16:07:04的测试详情")
+        self.assertEqual(view.popup.title_size, 24)
+        view.popup.width = 310
+        ns["_title"](view)
+        self.assertEqual(view.popup.title, "2026/12/14 16:07:04的测试详情")
+        self.assertLess(view.popup.title_size, 24)
+        self.assertLessEqual(view.popup.title_size * 15, view.popup.width - 46)
+        view.popup.width = 440
+        view.current, view.heading = None, "对当前设备的性能测试"
+        ns["_title"](view)
+        self.assertEqual(view.popup.title, view.heading)
+        self.assertEqual(view.popup.title_size, 24)
+
     def test_back_on_confirm_does_not_assume_detail_or_clear_history(self):
         path = ROOT / "main.py"
         cls = next(n for n in ast.parse(path.read_text(encoding="utf8")).body

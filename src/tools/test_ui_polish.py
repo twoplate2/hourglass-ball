@@ -5,6 +5,8 @@ not start Kivy or replace the separate on-device appearance review.
 """
 
 import ast
+import json
+import tempfile
 from copy import deepcopy
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -466,6 +468,12 @@ class UIPolishTests(unittest.TestCase):
                    current_grain_level=lambda: "3", current_rough_level=lambda: "3",
                    _grain_level=lambda _value: (1, 1.8), _rough_level=lambda _value: 0.004)
         hg = hourglass()
+        hg.fps_cap = 0
+        env["FPS_CAPS"] = next((ast.literal_eval(n.value) for n in TREE.body
+                                if isinstance(n, ast.Assign) and
+                                getattr(n.targets[0], "id", "") == "FPS_CAPS"), ())
+        env.update(Config=Mock(), FPS_OVERRIDE=None, DEFAULT_CLOCK_RESOLUTION=-1)
+        clock.config = env["Config"]
         app = SimpleNamespace(_dev_popup=None, _benchmark_active=lambda: False,
                               hourglass=hg, _selected_color_name=lambda: "金沙",
                               on_benchmark=Mock())
@@ -474,6 +482,45 @@ class UIPolishTests(unittest.TestCase):
         if open_now:
             app._open_dev_menu()
         return app, hg, clock
+
+    def test_settings_footer_is_one_row_with_benchmark_first(self):
+        app, hg, _ = self.open_settings()
+        footer = app._dev_popup.content.children[-1]
+        self.assertEqual([w.text for w in footer.children], ["性能测试", "确定"])
+        self.assertEqual(footer.orientation, "horizontal")
+        footer.children[0].trigger("on_press")
+        self.assertIsNone(app._dev_popup)
+        app.on_benchmark.assert_called_once()
+        self.assertFalse(hg._settings_preview)
+
+    def test_frame_caps_apply_save_and_restore_without_resetting_timer(self):
+        app, hg, clock = self.open_settings()
+        env = app._open_dev_menu.__func__.__globals__
+        hg.set_fps_cap = MethodType(method("HourglassWidget", "set_fps_cap", env), hg)
+        caps = (30, 45, 60, 90, 120, 144, 165, 0)
+        slider = app._dev_sliders[1]
+        self.assertEqual((slider.min, slider.max, slider.step, slider.value), (0, 7, 1, 7))
+        for bad in (None, "60", 55, -1, True, [], {}):
+            hg.set_fps_cap(bad)
+            self.assertEqual((hg.fps_cap, clock._max_fps), (0, 0))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            env.update(config_path=lambda: path, json=json, SAND_MATERIAL="grain",
+                       current_clump_level=lambda: "3", SAND_GRAIN_REV=1)
+            hg.use_fixed_grid, hg.sound_name = True, "test"
+            hg.save_config = MethodType(method("HourglassWidget", "save_config", env), hg)
+            load = method("HourglassWidget", "load_config", env)
+            for index, cap in enumerate(caps):
+                app._dev_sliders[1].trigger("value", index)
+                self.assertEqual((hg.fps_cap, clock._max_fps), (cap, cap))
+                self.assertEqual(clock.clock_resolution, 0 if cap else -1)
+                clock.config.set.assert_called_with("graphics", "maxfps", str(cap))
+                self.assertEqual(load(hg)["fps_cap"], cap)
+                app._dev_popup.dismiss()
+                hg.set_fps_cap(load(hg)["fps_cap"])
+                app._open_dev_menu()
+                self.assertEqual(app._dev_sliders[1].value, index)
+                self.assertEqual((hg.elapsed, hg.duration, hg.running), (20, 50, False))
 
     def test_grid_choice_rebuilds_only_on_change_and_preserves_run(self):
         app, hg, _ = self.open_settings()
