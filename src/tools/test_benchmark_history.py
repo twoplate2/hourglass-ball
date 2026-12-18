@@ -337,6 +337,12 @@ class HistoryTest(unittest.TestCase):
         self.store.append(rec)
         return rec
 
+    def test_history_marks_the_actual_gpu_path(self):
+        for renderer, mode in (("GpuGrainStream", "GPU 沙柱"),
+                               ("FixedGpuStream", "固定网格"), ("TextureStream", "自动")):
+            self.rows[0]["environment"] = {"stream_renderer": renderer}
+            self.assertEqual(make_record(self.rows, "trial")["mode"], mode)
+
     def test_two_records_in_one_clock_tick_keep_both_reports(self):
         from datetime import datetime
         stamp = datetime(2026, 12, 16, 12, 0, 1, 999999)

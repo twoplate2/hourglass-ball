@@ -551,6 +551,25 @@ class UIPolishTests(unittest.TestCase):
                 self.assertEqual(app._dev_sliders[1].value, index)
                 self.assertEqual((hg.elapsed, hg.duration, hg.running), (20, 50, False))
 
+    def test_gpu_grains_opt_in_and_return_to_fixed_without_reset(self):
+        app, hg, _ = self.open_settings()
+        hg.use_fixed_grid = hg._geom_ready = True
+        hg._build_dynamic_canvas = Mock()
+        hg.redraw = Mock()
+        hg.set_fixed_grid = MethodType(method("HourglassWidget", "set_fixed_grid"), hg)
+        buttons = app._dev_level_btns["stream"]
+        before = (hg.elapsed, hg.duration, hg.running)
+        buttons["GPU 沙柱"].trigger("on_press")
+        self.assertTrue(hg.use_gpu_grains and hg.use_fixed_grid)
+        buttons["GPU 沙柱"].trigger("on_press")
+        hg._build_dynamic_canvas.assert_called_once()
+        buttons["固定网格"].trigger("on_press")
+        self.assertFalse(hg.use_gpu_grains)
+        self.assertTrue(hg.use_fixed_grid)
+        self.assertEqual(hg.redraw.call_count, 2)
+        self.assertEqual(hg.save_config.call_count, 2)
+        self.assertEqual((hg.elapsed, hg.duration, hg.running), before)
+
     def test_grid_choice_rebuilds_only_on_change_and_preserves_run(self):
         app, hg, _ = self.open_settings()
         hg.use_fixed_grid = False

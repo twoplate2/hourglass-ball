@@ -49,7 +49,8 @@ def make_record(results, report):
                               for f in item["frame_trace"] if f["frame_ms"] > 0]
         rows.append(row)
     return {"id": _record_id(now), "time": now.strftime("%m/%d %H:%M:%S"),
-            "mode": "固定网格" if env.get("stream_renderer") == "FixedGpuStream" else "自动",
+            "mode": {"FixedGpuStream": "固定网格", "GpuGrainStream": "GPU 沙柱"}.get(
+                env.get("stream_renderer"), "自动"),
             "refresh": env.get("refresh_hz"), "rows": rows,
             "report": report.rstrip() + "\n\n测试完成时间 " + now.isoformat(timespec="seconds") + "\n"}
 

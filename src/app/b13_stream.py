@@ -903,8 +903,201 @@ varying vec3 v_meta;
 """ + _GRID_END
 
 
+# Keep the fixed mesh and RGBA8 float encoding. Vertex samplers use separate
+# texture units for the original fallback packet, surface and birth records.
+def _grid_reader(name, sampler):
+    decoder = _GRID_COMMON[_GRID_COMMON.index("float read_word"):]
+    return decoder.replace("read_word", name).replace("texture2D(packet", "texture2D(" + sampler)
+
+
+_GPU_GRAIN = _GRID_COMMON + """
+uniform sampler2D bed;
+uniform vec2 basis;
+uniform sampler2D births;
+uniform vec4 flight;
+uniform vec4 glass;
+uniform vec4 movement;
+uniform float origin;
+varying vec2 v_local;
+varying vec3 v_grain;
+""" + _grid_reader("bed_word", "bed") + _grid_reader("born_word", "births") + """
+float bed_at(float px) {
+    float k = clamp(px-basis.x,0.,basis.y);
+    float a = min(floor(k),basis.y-1.);
+    vec2 uv0 = vec2((a+.5)/1024.,.5);
+    float l = bed_word(uv0,0.);
+    return l+(bed_word(uv0,1.)-l)*(k-a);
+}
+""" + _GRID_BEGIN + """
+    if (origin >= 0.) {
+        float order = mod(slot+origin,8192.);
+        vec2 q = vec2((mod(order,64.)*16.+.5)/1024., (floor(order/64.)+.5)/128.);
+        float born = born_word(q,0.);
+        float age = flight.x - slot*flight.y - born;
+        float ta = age*born_word(q,2.);
+        float z = ta*(flight.z+0.5*flight.w*ta);
+        if (age<0. || z>movement.x) {
+            gl_Position=vec4(-2.,-2.,0.,1.);
+            return;
+        }
+        float h = glass.w;
+        float gs = movement.y;
+        float narrow = born_word(q,3.);
+        float wave = born_word(q,4.);
+        float lane = born_word(q,1.) + born_word(q,5.)*exp(-z/max(12.,2.6*h));
+        float env = 1. - exp(-z/max(8.,1.4*h));
+        float shoulder = abs(lane)*(1.-.60*lane*lane);
+        float core=.64+.36*pow(88./sqrt(7744.+760.*z),.58);
+        float halfw=max(.65*gs,h-.32*gs)*core*narrow;
+        lane += .92*env*lane*(1.-abs(lane))*wave;
+        float x=lane*halfw*(1.+.52*env*shoulder*wave);
+        float spread=1.-exp(-z/(2.*h+26.));
+        float span=(.088*h+1.65*gs)*spread*narrow*(1.-.9*wave);
+        x+=born_word(q,6.)*span+born_word(q,7.)*(.42*gs*spread*narrow);
+        float stretch=clamp(1.+.00065*((flight.z+flight.w*ta)/movement.z-15.),1.,1.32);
+        float rx=max(1.05,glass.z*(born_word(q,8.)*gs+.45));
+        float px=glass.x+glass.z*x;
+        float py=glass.y-glass.z*z;
+        float corner=vTexCoords0.y;
+        v_local=vec2((corner==1.||corner==2.)?1.:-1.,corner>=2.?1.:-1.);
+        vec2 pos=vec2(px,py)+v_local*vec2(rx,rx*stretch);
+        v_py=pos.y;
+        v_grain=vec3(born_word(q,9.),bed_at(px),z);
+        gl_Position=projection_mat*modelview_mat*vec4(pos+vPosition,0.,1.);
+        return;
+    }
+    // During the tail, use precisely the CPU packet layout of the fixed grid.
+    float sel = vTexCoords0.y;
+    float right = (sel == 1.0 || sel == 2.0) ? 2.0 : 0.0;
+    float top = sel >= 2.0 ? 2.0 : 0.0;
+    vec2 xy = vec2(read_word(uv, right), read_word(uv, top + 1.0));
+    v_local = vec2(right - 1.0, top - 1.0);
+    v_grain = vec3(read_word(uv,4.0), read_word(uv,5.0), read_word(uv,6.0));
+""" + _GRID_END
+
+
+class _BirthRange(NamedTuple):
+    first: int
+    last: int
+    time: float
+    rate: float
+    v0: float
+    gravity: float
+    limit: float
+    scale: float
+    speed: float
+
+
+class _GpuPackets:
+    """Keep birth data in serial order across frames, including ring wrap."""
+
+    capacity = 8192
+    row_size = 64
+
+    def __init__(self, surface_x):
+        from kivy.graphics.texture import Texture
+
+        self.n = len(surface_x)
+        if not 2 <= self.n <= 1024:
+            raise ValueError("Unsupported surface width")
+        self.basis = (float(surface_x[0]), float(self.n - 1))
+        self.row = np.zeros(1024, dtype='<f4')
+        self.table = np.zeros((self.capacity, 16), dtype='<f4')
+        self.height = Texture.create(size=(1024, 1), colorfmt='rgba')
+        self.birth = Texture.create(size=(1024, self.capacity // self.row_size), colorfmt='rgba')
+        for texture in (self.height, self.birth):
+            texture.mag_filter = texture.min_filter = 'nearest'
+            texture.add_reload_observer(self.reload)
+            self.reload(texture)
+        self.key = None
+        self.start = self.stop = 0
+
+    def reload(self, texture):
+        data = self.row if texture is self.height else self.table
+        texture.blit_buffer(data.view(np.uint8).ravel(), colorfmt='rgba', bufferfmt='ubyte')
+
+    def bind(self, ctx):
+        from kivy.graphics import BindTexture
+
+        ctx['bed'] = 2
+        ctx['basis'] = self.basis
+        ctx['births'] = 3
+        ctx['origin'] = -1.
+        ctx['flight'] = ctx['glass'] = (0., 0., 0., 0.)
+        ctx['movement'] = (0., 0., 1., 0.)
+        with ctx:
+            BindTexture(texture=self.height, index=2)
+            BindTexture(texture=self.birth, index=3)
+
+    def prepare(self, t, end, half, scale, deep, floor, seed, flow):
+        # Packing and the final handoff follow the original CPU path.
+        tr = flow.base
+        if t <= 0. or t >= min(flow.tip_start, tr.packing_start):
+            return None
+        rate = _target_grain_rate(end, half, max(20., float(floor)), scale, tr)
+        limit = max(0., deep) + 2.*scale
+        span = (tr.age_at(limit + 8.*scale) / max(.25, tr.lane_factor(1., -1.))
+                + _arch_span(end, tr) + .03)
+        first = max(0, math.floor(max(0., t-span)*rate) - 2)
+        last = math.ceil(t*rate) + 2
+        begin = first // self.row_size * self.row_size
+        stop = (last+self.row_size-1) // self.row_size * self.row_size
+        if stop-begin > self.capacity or first >= last:
+            return None
+        shift = int(seed)*6364136223846793005 & (BLOCK-1)
+        key = end, tr, rate, shift
+        if key != self.key or begin < self.start or begin > self.stop:
+            self.key = key
+            self.stop = begin
+        self.start = begin
+        if self.stop < stop:
+            # Prefetch whole rows without overwriting the oldest live record.
+            new_stop = min(begin+self.capacity, max(stop, self.stop+256))
+            self._fill(_birth_window(end, tr, rate, shift, 0.), new_stop)
+        return _BirthRange(first, last, t, rate, float(tr.v0), float(tr.gravity),
+                           float(limit), float(scale), float(time_scale_for_duration(end)))
+
+    def _fill(self, window, stop):
+        _, _, _, tones, radii, shift, fringe, wobble, *_ = _birth_material()
+        while self.stop < stop:
+            offset = self.stop % self.capacity
+            count = min(self.capacity-offset, stop-self.stop)
+            serial, ids, birth, lane, factor, _, allowed, narrow, wave = window._generate(
+                self.stop, self.stop+count)
+            data = self.table[offset:offset+count]
+            # Store only the residual delay. Long clocks stay in CPU float64.
+            data[:, 0] = np.where(allowed, birth-serial/window.rate, 1.e6)
+            data[:, 1], data[:, 2] = lane, factor
+            data[:, 3], data[:, 4] = narrow, wave
+            for col, values in enumerate((shift, fringe, wobble, radii, tones), 5):
+                data[:, col] = values[ids]
+            self.birth.blit_buffer(data.view(np.uint8).ravel(), colorfmt='rgba', bufferfmt='ubyte',
+                                   size=(1024, count//self.row_size), pos=(0, offset//self.row_size))
+            self.stop += count
+
+    def emit(self, stream, packet, surface_y, pigment):
+        self.row[:self.n] = surface_y
+        self.reload(self.height)
+        while packet.last-packet.first > len(stream.batches)*stream.chunk:
+            stream._add_batch()
+        for i, batch in enumerate(stream.batches):
+            base = packet.first + i*stream.chunk
+            n = max(0, min(packet.last-base, stream.chunk))
+            if n:
+                batch.ctx['origin'] = float(base % self.capacity)
+                batch.ctx['flight'] = (float(packet.time-base/packet.rate),
+                                       float(1./packet.rate), packet.v0, packet.gravity)
+                batch.ctx['glass'] = tuple(float(v) for v in stream.jet)
+                batch.ctx['movement'] = (packet.limit, packet.scale, packet.speed, 0.)
+                batch.ctx['pigment'] = pigment
+                batch.ctx.flag_update()
+            if batch.count != n:
+                batch.ctx['live_count'] = float(n)
+                batch.count = n
+
+
 class _FixedBatch:
-    def __init__(self, slots, ribbon=False):
+    def __init__(self, slots, ribbon=False, gpu=None):
         from kivy.graphics import BindTexture, Mesh, RenderContext
         from kivy.graphics.texture import Texture
 
@@ -917,7 +1110,7 @@ class _FixedBatch:
         self.texture.add_reload_observer(self.reload)
         self.reload(self.texture)
         self.ctx = ctx = RenderContext(use_parent_projection=True, use_parent_modelview=True)
-        ctx.shader.vs = _GRID_RIBBON if ribbon else _GRID_GRAIN
+        ctx.shader.vs = _GPU_GRAIN if gpu else (_GRID_RIBBON if ribbon else _GRID_GRAIN)
         ctx.shader.fs = (RIBBON_FRAGMENT_SHADER if ribbon else GRAIN_FRAGMENT_SHADER)
         if not ctx.shader.success:
             raise RuntimeError('Fixed grid shader unavailable')
@@ -928,6 +1121,8 @@ class _FixedBatch:
         if ribbon:
             ctx['seed_offset'] = 0.
             ctx['half_cells'] = 3.
+        if gpu:
+            gpu.bind(ctx)
         self.vertices, self.indices = grid_geometry(slots, ribbon)
         with ctx:
             BindTexture(texture=self.texture, index=1)
@@ -960,6 +1155,7 @@ class FixedGpuStream(HybridStream):
         StreamArea.__init__(self, widget)
         self.native_splashes = _native_splashes_available()
         self.context = InstructionGroup()
+        self.gpu = _GpuPackets(self.surface_x) if isinstance(self, GpuGrainStream) else None
         self.ribbon = _FixedBatch(2 * RIBBON_ROWS, ribbon=True)
         self.grain_ctx = InstructionGroup()
         self.batches = []
@@ -968,7 +1164,7 @@ class FixedGpuStream(HybridStream):
         self.context.add(self.grain_ctx)
 
     def _add_batch(self):
-        batch = _FixedBatch(self.chunk)
+        batch = _FixedBatch(self.chunk, gpu=self.gpu)
         self.batches.append(batch)
         self.grain_ctx.add(batch.ctx)
 
@@ -993,6 +1189,11 @@ class FixedGpuStream(HybridStream):
                 r[:,index,6] = np.interp(x, self.surface_x, surface_y)
             self.ribbon.publish(2*len(z), pigment)
 
+        if isinstance(grains, _BirthRange):
+            return self.gpu.emit(self, grains, surface_y, pigment)
+        if self.gpu:
+            for batch in self.batches:
+                batch.ctx['origin'] = -1.
         count = len(grains.x)
         while count > len(self.batches)*self.chunk:
             self._add_batch()
@@ -1018,6 +1219,10 @@ class FixedGpuStream(HybridStream):
         self.ribbon.publish(0, None)
         for batch in self.batches:
             batch.publish(0, None)
+
+
+class GpuGrainStream(FixedGpuStream):
+    """Opt-in vertex shader for free-falling grains on the fixed grid."""
 
 
 class TextureStream(StreamArea):
@@ -1128,14 +1333,30 @@ def _fixed_grid_supported():
             and glGetIntegerv(GL_MAX_TEXTURE_SIZE)[0] >= 1024)
 
 
+def _gpu_grains_supported():
+    from kivy.graphics.opengl import GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, glGetIntegerv
+    return glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS)[0] >= 3
+
+
 def _make_stream(widget, renderer):
     if getattr(widget, "use_fixed_grid", False):
         try:
             if not _fixed_grid_supported():
                 raise RuntimeError("Fixed grid requires vertex texture sampling")
+            if getattr(widget, "use_gpu_grains", False):
+                try:
+                    if not _gpu_grains_supported():
+                        raise RuntimeError("GPU grains require three vertex samplers")
+                    return GpuGrainStream(widget)
+                except Exception:
+                    widget.use_gpu_grains = False
+                    widget.gpu_grains_unavailable = True
+                    logging.getLogger(__name__).warning(
+                        "GPU grains unavailable; using fixed grid", exc_info=True)
             return FixedGpuStream(widget)
         except Exception:
             # A failed grid setup must not force the custom mesh on Adreno 840.
+            widget.use_gpu_grains = False
             widget.use_fixed_grid = False
             widget.grid_unavailable = True
             logging.getLogger(__name__).warning("Fixed mesh unavailable; using auto", exc_info=True)
@@ -1209,6 +1430,7 @@ def install(widget_class):
 
     def use_lines(w):
         if getattr(w, "use_fixed_grid", False):
+            w.use_gpu_grains = False
             w.use_fixed_grid = False
             w.grid_unavailable = True
         close_stream(w)
@@ -1287,21 +1509,26 @@ def install(widget_class):
         # _fall_delay / mass-carrier impact are synchronized to the millisecond.
         from volume_transport import volume_flow
         flow = w._outlet_flow() if hasattr(w, "_outlet_flow") else volume_flow(end, half)
-        grains = sample_grains(
-            time,
-            end,
-            half,
-            gap,
-            grain_scale,
-            deepest,
-            getattr(stream, "stride", 1),
-            0.0,
-            opening_seed=seed,
-            first_exit=0.0,
-            floor_depth=floor_depth,
-            transit=flow.base,
-            cached=isinstance(stream, HybridStream) or getattr(stream, "parallel", False),
-        )
+        grains = None
+        if isinstance(stream, GpuGrainStream):
+            grains = stream.gpu.prepare(time, end, half, grain_scale, deepest,
+                                        floor_depth, seed, flow)
+        if grains is None:
+            grains = sample_grains(
+                time,
+                end,
+                half,
+                gap,
+                grain_scale,
+                deepest,
+                getattr(stream, "stride", 1),
+                0.0,
+                opening_seed=seed,
+                first_exit=0.0,
+                floor_depth=floor_depth,
+                transit=flow.base,
+                cached=isinstance(stream, HybridStream) or getattr(stream, "parallel", False),
+            )
         if (time >= flow.tip_start
                 and getattr(getattr(w, "pmass", None), "ndim", 0)):
             grains = _tail_packet_grains(w, grains, time, flow, scale, grain_scale, seed)
@@ -1310,7 +1537,8 @@ def install(widget_class):
         )
         if time >= flow.end and not w.pn:
             ribbon = None
-        if not len(grains.x) and ribbon is None:
+        gpu_range = isinstance(grains, _BirthRange)
+        if not gpu_range and not len(grains.x) and ribbon is None:
             if hasattr(stream, "clear"):
                 stream.clear()
             else:
@@ -1341,13 +1569,18 @@ def install(widget_class):
             grain_scale=grain_scale,
         )
         w._short_flow_state = dict(
-            active=bool(len(grains.x) or ribbon is not None),
+            active=True,
             particles=w.pn,
-            rendered_particles=len(grains.x),
+            # The GPU clips inactive candidates. Do not count them as visible grains.
+            rendered_particles=None if gpu_range else len(grains.x),
             material_mode="b13",
             pitch=scale * grain_scale,
             position_style="b13_hybrid",
         )
+
+        if gpu_range:
+            w._short_flow_state.update(position_style="gpu_grains",
+                                       candidate_slots=grains.last-grains.first)
 
     def draw(w):
         if w._b13_mesh is not None:

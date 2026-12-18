@@ -1,11 +1,11 @@
 [app]
 
 # 启动器中显示的可见名称
-title = 跳跳的沙漏
+title = 跳跳的沙漏 GPU
 
 # 内部包名(小写,无空格,无中文)
 package.name = hourglass
-package.domain = org.shalou
+package.domain = org.shalou.gpu
 
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,ttf,otf,wav

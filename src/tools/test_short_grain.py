@@ -704,6 +704,22 @@ class GridTests(unittest.TestCase):
         self.assertEqual(len(inds), (stream.RIBBON_ROWS-1)*6)
         self.assertEqual(max(inds), 2*stream.RIBBON_ROWS-1)
 
+    def test_failed_gpu_grains_return_to_fixed_grid(self):
+        import b13_stream as stream
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        for supported in (True, False):
+            w = SimpleNamespace(use_fixed_grid=True, use_gpu_grains=True)
+            with patch.object(stream, '_fixed_grid_supported', return_value=True), \
+                    patch.object(stream, '_gpu_grains_supported', return_value=supported), \
+                    patch.object(stream, 'GpuGrainStream', side_effect=RuntimeError('shader')) as gpu, \
+                    patch.object(stream, 'FixedGpuStream', return_value='fixed'), \
+                    self.assertLogs('b13_stream', level='WARNING'):
+                self.assertEqual(stream._make_stream(w, b'Adreno (TM) 840'), 'fixed')
+                self.assertEqual(gpu.call_count, int(supported))
+                self.assertTrue(w.use_fixed_grid and w.gpu_grains_unavailable)
+                self.assertFalse(w.use_gpu_grains)
+
     def test_auto_and_opt_in_binding(self):
         import b13_stream as stream
         from types import SimpleNamespace
