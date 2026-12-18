@@ -33,6 +33,42 @@ def model():
 
 
 class MoundBlendTests(unittest.TestCase):
+    def test_mound_quad_positions_match_scalar_and_keep_uvs(self):
+        import mound_blend
+        from array import array
+        from unittest.mock import patch
+
+        class Buffer:
+            def __init__(self, n):
+                self._v = array("f", range(16*n))
+
+            def __len__(self):
+                return len(self._v)//16
+
+        carve, edge = Buffer(6), Buffer(6)
+        uv = np.asarray(carve._v).reshape(6, 4, 4)[:, :, 2:].copy()
+        cols = [(-2., 3., False, 0.), (1., 8.1234567, True, .035),
+                (2.7, 7.987654, True, 7.), (3., 7.7, True, 5.),
+                (6., 6., True, 2.), (7., 5., False, 0.)]
+        for n, strength, diameter in ((6, 1., .8), (5, .37, 2.), (3, 0., 0.), (1, 1., 1.)):
+            expected = np.zeros((2, 6, 4, 4), dtype=np.float32)
+            expected[:, :, :, 2:] = uv
+            for i, ((x, y, free, h), (u, v, other, k)) in enumerate(zip(cols[:n], cols[1:n])):
+                expected[0, i, :, :2] = [(x,y), (u,v), (u,20.), (x,20.)]
+                if free and other:
+                    t = min(1., abs(.5*(x+u)-2.)/max(1.e-9, 2.5*diameter))
+                    width = min(3., h, k)*(1.-strength*(1.-t*t*(3.-2.*t)))
+                    expected[1, i, :, :2] = [(x,y), (u,v), (u,v-width), (x,y-width)]
+            self.assertTrue(mound_blend.write_mound_quads(
+                carve, edge, cols[:n], 2., 20., strength, diameter, 3.))
+            self.assertEqual(carve._v.tobytes()+edge._v.tobytes(), expected.tobytes())
+
+        before = carve._v.tobytes(), edge._v.tobytes()
+        with patch.object(mound_blend, "np", None):
+            self.assertFalse(mound_blend.write_mound_quads(carve, edge, cols, 2., 20., 1., 1., 3.))
+        self.assertFalse(mound_blend.write_mound_quads(carve, edge, cols*2, 2., 20., 1., 1., 3.))
+        self.assertEqual((carve._v.tobytes(), edge._v.tobytes()), before)
+
     def test_packed_mesh_survives_texture_change_clear_and_reuse(self):
         tree = ast.parse((ROOT/'main.py').read_text(encoding='utf8'))
         nodes = [n for n in tree.body if getattr(n, 'name', '') == '_QuadBand']

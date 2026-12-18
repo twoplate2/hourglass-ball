@@ -227,6 +227,35 @@ class SettingsHoldTests(unittest.TestCase):
 
 
 class UIPolishTests(unittest.TestCase):
+    def test_unchanged_pause_reuses_scene_but_keeps_clock_and_warmup(self):
+        app = Mock()
+        tick = method("HourglassWidget", "_tick_at", {
+            "App": SimpleNamespace(get_running_app=lambda: app), "FLOW_RENDERER": "b13"})
+        hg = SimpleNamespace(last_frame=10., elapsed=5., duration=15., running=False,
+                             _completion_triggered=False, _settings_preview=False,
+                             _warm_queue=[], _warm_batches_step=Mock(), redraw=Mock(),
+                             sand_base=(1., .5, 0.), sand_dark=(0.,)*3, sand_light=(1.,)*3,
+                             _paused_frame=None, _geom_ready=True)
+        tick(hg, 11.)
+        tick(hg, 12.)
+        hg.redraw.assert_called_once()
+        self.assertEqual(hg.last_frame, 12.)
+        self.assertEqual(hg.elapsed, 5.)
+        self.assertEqual(hg._warm_batches_step.call_count, 2)
+        self.assertEqual(app.update_time.call_count, 2)
+        hg.sand_base = (.5, .5, 0.)
+        tick(hg, 13.)
+        self.assertEqual(hg.redraw.call_count, 2)
+        hg._settings_preview = True
+        tick(hg, 14.)
+        hg._settings_preview = False
+        tick(hg, 15.)
+        self.assertEqual(hg.redraw.call_count, 4)
+        hg.elapsed = 0.
+        tick(hg, 16.)
+        tick(hg, 17.)
+        self.assertEqual(hg.redraw.call_count, 6)
+
     def state_label(self, elapsed, running=False, benchmark=False, *, requested=False, error=False):
         app = SimpleNamespace(hourglass=SimpleNamespace(
             duration=50.0, elapsed=elapsed, running=running,

@@ -2835,6 +2835,7 @@ class HourglassWidget(Widget):
         self.elapsed = 0.0
         self.running = False
         self._settings_preview = False
+        self._paused_frame = None
         self.last_tick = None
         self.last_frame = time.perf_counter()
 
@@ -4663,6 +4664,7 @@ class HourglassWidget(Widget):
         self.last_frame = now
         flow_dt = 0.0
         completed = False
+        paused_frame = None
         if self.running:
             if self.last_tick is not None:
                 previous = self.elapsed
@@ -4689,7 +4691,15 @@ class HourglassWidget(Widget):
             self.update_particles(dt, flow_dt=flow_dt)
         else:
             self._warm_batches_step()
-        self.redraw()
+            # 暂停后仍保留计时回调和预热。只复用已绘制的静止画布，
+            # 换色要等下一帧生效，设置预览和预热期间仍逐帧更新。
+            if (FLOW_RENDERER == "b13" and 0 < self.elapsed < self.duration
+                    and not self._settings_preview and not self._warm_queue):
+                paused_frame = (self.elapsed, self.duration, self.sand_base,
+                                self.sand_dark, self.sand_light)
+        if paused_frame is None or paused_frame != self._paused_frame:
+            self.redraw()
+            self._paused_frame = paused_frame
         app = App.get_running_app()
         if app is not None:
             app.update_time(max(0.0, self.duration - self.elapsed), self.duration)
@@ -6948,25 +6958,28 @@ class HourglassWidget(Widget):
                     if idx == len(fixed) or fixed[idx] != dx:
                         y, free, thick = profile.column(dx, apex)
                         cols.insert(idx, (cx + dx, bottom + y, free, thick))
-        for i in range(len(carve)):
-            if i + 1 >= len(cols):
-                carve.zero(i)
-                if i < len(band):
+        from mound_blend import write_mound_quads
+        if not write_mound_quads(carve, band, cols, cx, top, strength,
+                                 flow_diameter, SAND_SURFACE_BAND):
+            for i in range(len(carve)):
+                if i + 1 >= len(cols):
+                    carve.zero(i)
+                    if i < len(band):
+                        band.zero(i)
+                    continue
+                x0, y0, free0, th0 = cols[i]
+                x1, y1, free1, th1 = cols[i + 1]
+                carve.set(i, [x0, y0, x1, y1, x1, top, x0, top])
+                if i >= len(band):
+                    continue
+                if free0 and free1:
+                    w = min(SAND_SURFACE_BAND, th0, th1)
+                    midpoint = abs(0.5 * (x0 + x1) - cx)
+                    w *= 1.0 - strength * (1.0 - _smoothstep(
+                        0.0, 2.5 * flow_diameter, midpoint))
+                    band.set(i, [x0, y0, x1, y1, x1, y1 - w, x0, y0 - w])
+                else:
                     band.zero(i)
-                continue
-            x0, y0, free0, th0 = cols[i]
-            x1, y1, free1, th1 = cols[i + 1]
-            carve.set(i, [x0, y0, x1, y1, x1, top, x0, top])
-            if i >= len(band):
-                continue
-            if free0 and free1:
-                w = min(SAND_SURFACE_BAND, th0, th1)
-                midpoint = abs(0.5 * (x0 + x1) - cx)
-                w *= 1.0 - strength * (1.0 - _smoothstep(
-                    0.0, 2.5 * flow_diameter, midpoint))
-                band.set(i, [x0, y0, x1, y1, x1, y1 - w, x0, y0 - w])
-            else:
-                band.zero(i)
         if NECK_CARVE_OFF:          # 消融: 判"行468-545那条亮带"是 carve 还是 band
             carve.clear()
         carve.flush()
@@ -6987,6 +7000,7 @@ class HourglassWidget(Widget):
 
     def _build_dynamic_canvas(self):
         """保留真圆/Stencil/Line 画法,只在几何变化时重建固定指令。"""
+        self._paused_frame = None
         self.canvas.clear()
         cx, Ri = self._cx, self._R_inner
         self._sand_chords = []
@@ -7334,6 +7348,8 @@ class HourglassWidget(Widget):
                 rect.size = (0, 0)
 
     def redraw(self):
+        # 手动重绘（材质、设置、性能测试恢复等）不能沿用此前的暂停帧。
+        self._paused_frame = None
         if not self._geom_ready:
             return
         stream = getattr(self, "_b13_mesh", None)
@@ -9881,6 +9897,7 @@ class HourglassApp(App):
 
     def on_resume(self):
         self._set_keep_awake(True)
+        self.hourglass._paused_frame = None
         if platform == "android":
             self.hourglass._stop_completion_sound()
             if self.hourglass._completion_spoken is not None:

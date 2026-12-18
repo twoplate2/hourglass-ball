@@ -13,6 +13,43 @@ except ImportError:
     np=None
 
 
+def write_mound_quads(carve, band, cols, cx, top, strength, diameter, max_width):
+    """Write positions into the two packed QuadBand buffers, preserving UVs."""
+    if (np is None or not cols or len(carve) != len(band)
+            or len(cols) > len(carve) + 1
+            or getattr(carve._v, "typecode", None) != "f"
+            or getattr(band._v, "typecode", None) != "f"):
+        return False
+
+    # Each quad has four (x, y, u, v) vertices. The buffer belongs to Kivy's
+    # mesh and is never resized or retained by these local views.
+    mask = np.frombuffer(carve._v, dtype=np.float32).reshape(-1, 4, 4)
+    edge = np.frombuffer(band._v, dtype=np.float32).reshape(-1, 4, 4)
+    x, y, free, thick = np.asarray(cols, dtype=np.float64).T
+    n = len(cols) - 1
+    mask[n:, :, :2] = 0.
+    edge[n:, :, :2] = 0.
+    mask = mask[:n]
+    edge = edge[:n]
+    mask[:, 0, 0] = mask[:, 3, 0] = x[:-1]
+    mask[:, 1, 0] = mask[:, 2, 0] = x[1:]
+    mask[:, 0, 1] = y[:-1]
+    mask[:, 1, 1] = y[1:]
+    mask[:, 2:, 1] = top
+
+    # Same smoothstep as the scalar loop. Compute the lower edge in float64
+    # from the original columns, never from the already rounded mask.
+    width = np.minimum(max_width, np.minimum(thick[:-1], thick[1:]))
+    midpoint = np.abs(.5 * (x[:-1] + x[1:]) - cx)
+    t = np.minimum(1., midpoint / max(1e-9, 2.5 * diameter))
+    width *= 1. - strength * (1. - t*t*(3. - 2.*t))
+    edge[:, :, :2] = mask[:, :, :2]
+    edge[:, 2, 1] = y[1:] - width
+    edge[:, 3, 1] = y[:-1] - width
+    edge[(free[:-1] == 0.) | (free[1:] == 0.), :, :2] = 0.
+    return True
+
+
 class VolumeColumns:
     def __init__(self,radius,xs,shoulder=None):
         self.shoulder = shoulder
