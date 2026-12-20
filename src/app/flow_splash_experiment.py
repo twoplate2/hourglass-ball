@@ -32,9 +32,18 @@ _FLARE_PACK = __import__("struct").Struct("<5f")
 TEXEL_STEP = 1.0 / (CHUNK * TEXELS_PER_SPLASH)
 TEXEL_STEP_UNIFORM = "texel_step"
 
+# Packed device path: one RGBA8 texture per chunk, 5 texels per splash
+# (4 float32 bounds texels + 1 RGBA8 tint texel). 2048 slots cover SPLASH_MAX
+# (2000) in a single mesh/binding/upload. Large chunks are safe on GLES:
+# 2048 * 5 = 10240 <= GL_MAX_TEXTURE_SIZE (device reports 32768).
+PCHUNK = 2048
+PTEXELS_PER_SPLASH = 5
+PTEXEL_STEP = 1.0 / (PCHUNK * PTEXELS_PER_SPLASH)
+
 # 中性化: 把不用的槽位推到画面外(四边界全取一个大负数 ⇒ 退化成画外的点, 出不了像素)。
 # 与沙流的 `PAD_ENDPOINT` 同一个思路 —— **索引只增不减**, 缩的时候不动索引。
 PAD = _FLT.pack(-1e5, -1e5, -1e5, -1e5)
+_PAD20 = PAD + bytes(4)
 
 VERTEX_SHADER = """
 $HEADER$
@@ -124,6 +133,40 @@ void main(void) {
     context["tints"] = 2
     context["tint_step"] = 1.0 / CHUNK
     return context
+
+PACKED_VERTEX_SHADER = VERTEX_SHADER.replace(
+    "uniform sampler2D bounds;",
+    "uniform sampler2D bounds;\nvarying vec2 v_local;"
+).replace(
+    "frag_color = color * vec4(1.0, 1.0, 1.0, opacity);",
+    "vec4 tint = texture2D(bounds, vec2(vTexCoords0.x + texel_step * 4.0, 0.5));\n"
+    "    v_local = vec2(mod(sel, 2.0), floor(sel * 0.5)) * 2.0 - 1.0;\n"
+    "    frag_color = color * tint * vec4(1.0, 1.0, 1.0, opacity);"
+)
+PACKED_FRAGMENT_SHADER = """
+$HEADER$
+varying vec2 v_local;
+void main(void) {
+    float r = length(v_local);
+    if (r >= 1.0) discard;
+    float alpha = 1.0 - smoothstep(0.36, 1.0, r);
+    float facet = 0.11 * clamp(dot(v_local, vec2(-0.48, 0.68)), -1.0, 1.0);
+    vec3 rgb = clamp(frag_color.rgb + vec3(facet), 0.0, 1.0);
+    gl_FragColor = vec4(rgb, frag_color.a * alpha);
+}
+"""
+
+
+def _packed_context():
+    context = RenderContext(use_parent_projection=True, use_parent_modelview=True)
+    context.shader.vs = PACKED_VERTEX_SHADER
+    context.shader.fs = PACKED_FRAGMENT_SHADER
+    if not context.shader.success:
+        raise RuntimeError("packed splash batch shader failed to compile")
+    context[TEXEL_STEP_UNIFORM] = PTEXEL_STEP
+    context["bounds"] = 1
+    return context
+
 
 # 角点选择子 **放在 texcoord 的 `.y`**(0..3 = 左下/右下/右上/左上), 位置属性恒为 (0,0)。
 # 与沙流渲染器用 `vTexCoords0.y` 当 `end` 标记完全同构 —— 那是已经跑通的约定。
@@ -406,12 +449,14 @@ class SplashBatch:
 class ColoredSplashBatch(SplashBatch):
     """Static bounds meshes plus one RGBA8 texel per existing splash."""
 
-    __slots__ = ("tint_parts", "_last_count")
+    __slots__ = ("tint_parts", "_last_count", "_tint_ptrs_arr")
 
     def __init__(self, group):
         super().__init__(group)
         self.tint_parts = []
         self._last_count = 0
+        self._tint_ptrs_arr = (_np.zeros(8, dtype=_np.uint64)
+                               if _np is not None else None)
 
     def _ensure_part(self, chunk):
         part = super()._ensure_part(chunk)
@@ -437,6 +482,16 @@ class ColoredSplashBatch(SplashBatch):
             self.group.add(binding)
             self.group.add(mesh)
             self.tint_parts.append([texture, data, binding])
+            if _np is not None:
+                view = _np.frombuffer(data, dtype=_np.uint8)
+                arr = self._tint_ptrs_arr
+                if arr is None or arr.size <= slot:
+                    size = max(8, (slot + 1) * 2)
+                    grown = _np.zeros(size, dtype=_np.uint64)
+                    if arr is not None:
+                        grown[:arr.size] = arr
+                    arr = self._tint_ptrs_arr = grown
+                arr[slot] = view.ctypes.data
         return part
 
     def update_tinted_arrays(self, count, xs, ys, hws, hhs, colours):
@@ -457,6 +512,251 @@ class ColoredSplashBatch(SplashBatch):
             data[:n * 4] = mv[start * 4:(start + n) * 4]
             blit(texture, data, n)
 
+    def update_direct(self, widget, vertices, scale, grain, contact):
+        """Fused native appearance+bounds+tint write into the chunk buffers."""
+        if _perf_native is None or _np is None:
+            return False
+        total = widget._sn
+        if total <= 0 or getattr(vertices, "typecode", None) != "f":
+            return False
+        chunks = (total + CHUNK - 1) // CHUNK
+        parts = self.parts
+        if len(parts) < chunks:
+            for chunk in range(len(parts), chunks):
+                self._ensure_part(chunk)
+        ptrs = self._data_ptrs_arr
+        tptrs = self._tint_ptrs_arr
+        if (ptrs is None or tptrs is None or ptrs.size < chunks
+                or tptrs.size < chunks):
+            return False
+        fn = getattr(_perf_native, "splash_render_direct", None)
+        if fn is None or not fn(widget, vertices, scale, grain, contact,
+                               CHUNK, ptrs, tptrs, chunks):
+            return False
+        previous_count = self._last_count
+        self._last_count = total
+        blit = flow_batch_experiment.blit_texture
+        pad = PAD
+        for chunk in range(chunks):
+            start = chunk * CHUNK
+            n = total - start
+            if n > CHUNK:
+                n = CHUNK
+            part = parts[chunk]
+            data = part[4]
+            previous = part[5]
+            upload = n
+            if n > previous:
+                capacity = min(CHUNK, (n + 63) & ~63)
+                if capacity > n:
+                    data[n * 16:capacity * 16] = pad * (capacity - n)
+                part[0].indices = part[2][:capacity * 6]
+                part[5] = capacity
+                upload = capacity
+            elif n < previous:
+                old_live = (previous if previous_count is None
+                            else min(previous, previous_count - start))
+                if old_live > n:
+                    data[n * 16:old_live * 16] = pad * (old_live - n)
+                    upload = old_live
+            if upload:
+                blit(part[3], data, upload * 4)
+        tint_parts = self.tint_parts
+        for chunk in range(chunks):
+            start = chunk * CHUNK
+            n = total - start
+            if n > CHUNK:
+                n = CHUNK
+            tpart = tint_parts[chunk]
+            blit(tpart[0], tpart[1], n)
+        for part in parts[chunks:]:
+            if part[5]:
+                part[0].indices = array("H")
+                part[5] = 0
+        return True
+
+
+class PackedSplashBatch:
+    """Coloured splashes in a single texture per chunk (bounds+tint interleaved)."""
+
+    def __init__(self, group):
+        self.group = group
+        self.parts = []
+        self._views = []
+        self._data_ptrs_arr = (_np.zeros(8, dtype=_np.uint64)
+                               if _np is not None else None)
+        self._ptrs_ptr = (self._data_ptrs_arr.ctypes.data
+                          if _np is not None else 0)
+        self._last_count = 0
+
+    def _ensure_part(self, chunk):
+        while chunk >= len(self.parts):
+            slot = len(self.parts)
+            binding = BindTexture(index=1)
+            mesh = Mesh(mode="triangles")
+            self.group.add(binding)
+            self.group.add(mesh)
+            data = bytearray(PCHUNK * PTEXELS_PER_SPLASH * 4)
+            texture = Texture.create(size=(PCHUNK * PTEXELS_PER_SPLASH, 1),
+                                     colorfmt="rgba")
+            texture.mag_filter = texture.min_filter = "nearest"
+
+            def reload_data(target, _data=data):
+                target.blit_buffer(_data, colorfmt="rgba", bufferfmt="ubyte")
+            texture.add_reload_observer(reload_data)
+            binding.texture = texture
+            span = PCHUNK * PTEXELS_PER_SPLASH
+            vertices = flow_batch_experiment.build_vertices(
+                [(0.0, 0.0, sel) for sel in _SELECTORS], PCHUNK,
+                PTEXELS_PER_SPLASH, span)
+            indices = array("H", (
+                index + i * len(_SELECTORS)
+                for i in range(PCHUNK) for index in (0, 1, 3, 0, 3, 2)))
+            part = [mesh, vertices, indices, texture, data, 0]
+            mesh.vertices = vertices
+            self.parts.append(part)
+            if _np is not None:
+                view = _np.frombuffer(data, dtype=_np.uint8)
+                self._views.append(view)
+                arr = self._data_ptrs_arr
+                if arr is None or arr.size <= slot:
+                    size = max(8, (slot + 1) * 2)
+                    grown = _np.zeros(size, dtype=_np.uint64)
+                    if arr is not None:
+                        grown[:arr.size] = arr
+                    arr = self._data_ptrs_arr = grown
+                    self._ptrs_ptr = arr.ctypes.data
+                arr[slot] = view.ctypes.data
+        return self.parts[chunk]
+
+    def warm(self, chunk=0):
+        return self._ensure_part(0)
+
+    def update_direct(self, widget, vertices, scale, grain, contact):
+        if _perf_native is None or _np is None:
+            return False
+        total = widget._sn
+        if total <= 0 or getattr(vertices, "typecode", None) != "f":
+            return False
+        chunks = (total + PCHUNK - 1) // PCHUNK
+        parts = self.parts
+        if len(parts) < chunks:
+            for chunk in range(len(parts), chunks):
+                self._ensure_part(chunk)
+        ptrs = self._data_ptrs_arr
+        if ptrs is None or ptrs.size < chunks:
+            return False
+        fn = getattr(_perf_native, "splash_render_packed", None)
+        if fn is None or not fn(widget, vertices, scale, grain, contact,
+                               PCHUNK, ptrs, chunks, self._ptrs_ptr):
+            return False
+        previous_count = self._last_count
+        self._last_count = total
+        blit = flow_batch_experiment.blit_texture
+        pad20 = _PAD20
+        if chunks == 1:
+            part = parts[0]
+            data = part[4]
+            previous = part[5]
+            upload = total
+            if total > previous:
+                capacity = (total + 63) & ~63
+                if capacity > PCHUNK:
+                    capacity = PCHUNK
+                if capacity > total:
+                    data[total * 20:capacity * 20] = pad20 * (capacity - total)
+                part[0].indices = part[2][:capacity * 6]
+                part[5] = capacity
+                upload = capacity
+            elif total < previous:
+                old_live = (previous if previous_count is None
+                            else min(previous, previous_count))
+                if old_live > total:
+                    data[total * 20:old_live * 20] = pad20 * (old_live - total)
+                    upload = old_live
+            if upload:
+                blit(part[3], data, upload * PTEXELS_PER_SPLASH)
+            return True
+        for chunk in range(chunks):
+            start = chunk * PCHUNK
+            n = total - start
+            if n > PCHUNK:
+                n = PCHUNK
+            part = parts[chunk]
+            data = part[4]
+            previous = part[5]
+            upload = n
+            if n > previous:
+                capacity = min(PCHUNK, (n + 63) & ~63)
+                if capacity > n:
+                    data[n * 20:capacity * 20] = pad20 * (capacity - n)
+                part[0].indices = part[2][:capacity * 6]
+                part[5] = capacity
+                upload = capacity
+            elif n < previous:
+                old_live = (previous if previous_count is None
+                            else min(previous, previous_count - start))
+                if old_live > n:
+                    data[n * 20:old_live * 20] = pad20 * (old_live - n)
+                    upload = old_live
+            if upload:
+                blit(part[3], data, upload * PTEXELS_PER_SPLASH)
+        for part in parts[chunks:]:
+            if part[5]:
+                part[0].indices = array("H")
+                part[5] = 0
+        return True
+
+    def update_tinted_arrays(self, count, xs, ys, hws, hhs, colours):
+        """Fallback when the native packed writer is unavailable."""
+        rgba = _tint_bytes(colours, count)
+        chunks = -(-count // PCHUNK) if count else 0
+        parts = self.parts
+        if chunks > len(parts):
+            for chunk in range(len(parts), chunks):
+                self._ensure_part(chunk)
+        previous_count = self._last_count
+        self._last_count = count
+        blit = flow_batch_experiment.blit_texture
+        pad20 = _PAD20
+        pack_into = _FLT.pack_into
+        for chunk in range(chunks):
+            start = chunk * PCHUNK
+            n = count - start
+            if n > PCHUNK:
+                n = PCHUNK
+            part = parts[chunk]
+            data = part[4]
+            for i in range(n):
+                k = start + i
+                off = i * 20
+                hw = hws[k]
+                hh = hhs[k]
+                pack_into(data, off, xs[k] - hw, ys[k] - hh,
+                          xs[k] + hw, ys[k] + hh)
+                data[off + 16:off + 20] = rgba[k * 4:k * 4 + 4]
+            previous = part[5]
+            upload = n
+            if n > previous:
+                capacity = min(PCHUNK, (n + 63) & ~63)
+                if capacity > n:
+                    data[n * 20:capacity * 20] = pad20 * (capacity - n)
+                part[0].indices = part[2][:capacity * 6]
+                part[5] = capacity
+                upload = capacity
+            elif n < previous:
+                old_live = (previous if previous_count is None
+                            else min(previous, previous_count - start))
+                if old_live > n:
+                    data[n * 20:old_live * 20] = pad20 * (old_live - n)
+                    upload = old_live
+            if upload:
+                blit(part[3], data, upload * PTEXELS_PER_SPLASH)
+        for part in parts[chunks:]:
+            if part[5]:
+                part[0].indices = array("H")
+                part[5] = 0
+
 
 def available():
     """能力探测 —— **必须建在画布之前**, 因为 shader 失败发生在画布构建时, 外面包不住。"""
@@ -474,6 +774,7 @@ def available():
 
 def install(widget_class):
     """把飞溅层换成批处理。**读改 `_splash_group` 里的内容, 不动 canvas 顺序。**"""
+    import os as _os
     from kivy.graphics.opengl import GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS
     if glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS)[0] < 2:
         raise RuntimeError("coloured splash batch needs two vertex texture samplers")
@@ -490,13 +791,31 @@ def install(widget_class):
         try:
             # Prepare a detached replacement. Shader/texture failures leave the
             # original group and colour intact for ordinary coloured Rectangles.
-            context = _tint_context()
-            prepared = InstructionGroup()
-            color = Color(*self.sand_light)
-            prepared.add(color)
-            batch = ColoredSplashBatch(prepared)
-            batch.warm()
-            context.add(prepared)
+            pn = globals().get("_perf_native")
+            packed = False
+            if (_os.environ.get("HG_SPLASH_PACK", "1") != "0"
+                    and pn is not None
+                    and getattr(pn, "splash_render_packed_ready", lambda: False)()
+                    and glGetIntegerv(GL_MAX_TEXTURE_SIZE)[0] >= PCHUNK * PTEXELS_PER_SPLASH):
+                try:
+                    context = _packed_context()
+                    prepared = InstructionGroup()
+                    color = Color(*self.sand_light)
+                    prepared.add(color)
+                    batch = PackedSplashBatch(prepared)
+                    batch.warm()
+                    context.add(prepared)
+                    packed = True
+                except Exception as exc:
+                    print("packed splash batch unavailable, using split textures:", exc)
+            if not packed:
+                context = _tint_context()
+                prepared = InstructionGroup()
+                color = Color(*self.sand_light)
+                prepared.add(color)
+                batch = ColoredSplashBatch(prepared)
+                batch.warm()
+                context.add(prepared)
         except Exception as exc:
             print("coloured splash batch unavailable, using Rectangles:", exc)
             return
@@ -885,7 +1204,7 @@ class FlareBatch:
         indices = array("H", (
             index + i * len(_SELECTORS)
             for i in range(CHUNK) for index in _INDICES))
-        part = [mesh, vertices, indices, texture, data, 0]
+        part = [mesh, vertices, indices, texture, data, 0, 0]
         mesh.vertices = vertices
         self.parts.append(part)
         return part
@@ -910,21 +1229,29 @@ class FlareBatch:
             if n > CHUNK:
                 n = CHUNK
             part = self._ensure_part(chunk)
-            mesh, _vertices, indices, texture, data, previous = part
+            mesh, _vertices, indices, texture, data, capacity, live = part
             if n:
                 src = start * 20
                 data[:n * 20] = raw[src:src + n * 20]
-            _upload = n
-            if n > previous:
-                mesh.indices = indices[:n * len(_INDICES)]
-                part[5] = n
-            elif n < previous:
-                data[n * 20:previous * 20] = FLARE_PAD * (previous - n)
-                _upload = previous
+            _upload = capacity
+            if n > capacity:
+                capacity = min(CHUNK, (n + 31) & ~31)
+                if capacity > n:
+                    data[n * 20:capacity * 20] = FLARE_PAD * (capacity - n)
+                mesh.indices = indices[:capacity * len(_INDICES)]
+                part[5] = capacity
+                _upload = capacity
+            elif n < live:
+                data[n * 20:live * 20] = FLARE_PAD * (live - n)
+                if capacity == 0:
+                    _upload = 0
+            part[6] = n
             if _upload:
                 flow_batch_experiment.blit_texture(
                     texture, data, _upload * FLARE_TEXELS)
         for part in self.parts[chunks:]:
+            if part[6]:
+                part[6] = 0
             if part[5]:
                 part[0].indices = array("H")
                 part[5] = 0

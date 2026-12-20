@@ -580,23 +580,27 @@ class _MarkCollector:
     ⚠️ 默认 `_PROF_MARK is None` ⇒ 出货路径零开销(一次局部读 + 一次判空)。
     """
 
-    __slots__ = ("acc", "_last")
+    __slots__ = ("acc", "_last", "_pc")
 
     def __init__(self):
-        self.acc = {}
-        self._last = time.perf_counter()
+        self._pc = time.perf_counter
+        self.acc = []
+        self._last = self._pc()
 
     def reset(self):
-        self.acc = {}
-        self._last = time.perf_counter()
+        self.acc = []
+        self._last = self._pc()
 
     def __call__(self, name):
-        t = time.perf_counter()
-        self.acc[name] = self.acc.get(name, 0.0) + (t - self._last) * 1000.0
+        t = self._pc()
+        self.acc.append((name, t - self._last))
         self._last = t
 
     def snapshot(self):
-        return dict(self.acc)
+        out = {}
+        for name, dt in self.acc:
+            out[name] = out.get(name, 0.0) + dt * 1000.0
+        return out
 
 # 颈部颗粒的**批处理直通**钩子 —— 由 `tools/flow_splash_experiment.install_neck` 填。
 # 填了就跳过"写记录器 -> 再收集成桶"那两步(设备实测合计 ~0.35ms/帧), 直接把已经是
@@ -739,7 +743,7 @@ class _MoundArea:
     所以查表 + 线性插值就是**精确求逆**, 不必每帧二分。
     """
 
-    __slots__ = ("heights", "areas", "capacity")
+    __slots__ = ("heights", "areas", "capacity", "_native_ctx")
 
     def __init__(self, bottom, top, weights, offsets):
         events = {}
@@ -781,7 +785,14 @@ class _MoundArea:
 
 def _smoothstep(lo, hi, v):
     """标准夹紧平滑插值(专家 dingbu.md §4.2 用的那个)。"""
-    t = min(1.0, max(0.0, (v - lo) / max(1e-9, hi - lo)))
+    span = hi - lo
+    if not (span > 1e-9):
+        span = 1e-9
+    t = (v - lo) / span
+    if not (t > 0.0):
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
     return t * t * (3.0 - 2.0 * t)
 
 
@@ -910,7 +921,9 @@ class _MoundProfile:
     """
 
     __slots__ = ("radius", "shape", "xs", "flat", "heap", "slope_l", "slope_r",
-                 "_ctab_axes", "_geom_cache", "_shape_np", "_shape_ptr")
+                 "_ctab_axes", "_geom_cache", "_shape_np", "_shape_ptr",
+                 "_native_contact", "_lift_last", "_col_bounds_cache",
+                 "_contact_many_fast")
 
     def __init__(self, radius, shape, samples=MOUND_AREA_SAMPLES):
         n = len(shape)
@@ -951,6 +964,7 @@ class _MoundProfile:
         # 所以不必另设失效代。
         self._ctab_axes = None
         self._geom_cache = {}
+        self._lift_last = None
 
     def shape_at(self, dx):
         """轮廓偏移 f(dx) —— 控制点之间线性插值(与面积表、绘制折线同一份定义)。"""
@@ -988,7 +1002,7 @@ class _MoundProfile:
         return apex + self.shape_at(dx)
 
     def _cap_lift(self, x):
-        lift = getattr(self.heap, 'lift', None)
+        lift = getattr(self.heap, "lift", None)
         if not lift:
             return 0.
         return lift[0] * lift[1](x)
@@ -996,9 +1010,23 @@ class _MoundProfile:
     def bounds(self, dx):
         """该列的球内底/球内顶高度(绝对) —— 理想圆公式, 实际接缝仍交给 Ellipse 裁剪。"""
         r = self.radius
-        x = min(max(dx, -r), r)
+        x = -r if dx < -r else dx
+        if x > r:
+            x = r
+        cb = getattr(self, "_col_bounds_cache", None)
+        if cb is not None and cb[0] == x and cb[1] == r:
+            return cb[2], cb[3]
         half = math.sqrt(max(0.0, r * r - x * x))
-        return r - half, r + half + self._cap_lift(x)
+        lift = getattr(self.heap, "lift", None)
+        if not lift:
+            return r - half, r + half
+        lc = self._lift_last
+        if lc is not None and lc[0] == x:
+            lv = lc[1]
+        else:
+            lv = lift[0] * lift[1](x)
+            self._lift_last = (x, lv)
+        return r - half, r + half + lv
 
     def contact_np(self, dxs, apex):
         """`contact()` 的**向量版** —— 对一批 `dx` 一次算完, 算式逐字照抄。
@@ -1031,7 +1059,7 @@ class _MoundProfile:
         half = np.where(d2 > 0.0, np.sqrt(np.maximum(d2, 0.0)), 0.0)
         floor = r - half
         roof = r + half
-        lift = getattr(self.heap, 'lift', None)
+        lift = getattr(self.heap, "lift", None)
         if lift:
             roof += lift[0] * np.fromiter(map(lift[1], x.flat), dtype=float).reshape(x.shape)
         z = (dxs + r) / (2.0 * r) * sn
@@ -1091,16 +1119,75 @@ class _MoundProfile:
 
         三个量与 `contact` / `free_surface` **同定义**, 只是算一次。
         """
-        floor, roof, off = self.geometry_at(dx)
+        r = self.radius
+        x = dx if dx > -r else -r
+        if x > r:
+            x = r
+        d2 = r * r - x * x
+        half = math.sqrt(d2) if d2 > 0.0 else 0.0
+        floor = r - half
+        roof = r + half
+        lift = getattr(self.heap, "lift", None)
+        if lift:
+            lc = self._lift_last
+            if lc is not None and lc[0] == x:
+                roof += lc[1]
+            else:
+                lv = lift[0] * lift[1](x)
+                self._lift_last = (x, lv)
+                roof += lv
+        shape = self.shape
+        sn = len(shape) - 1
+        z = (dx + r) / (2.0 * r) * sn
+        if z <= 0.0:
+            off = shape[0]
+        elif z >= sn:
+            off = shape[-1]
+        else:
+            i = int(z)
+            off = shape[i] + (shape[i + 1] - shape[i]) * (z - i)
         p = apex + off
         y = floor if p < floor else (roof if p > roof else p)
+        self._col_bounds_cache = (x, r, floor, roof)
         return y, floor < p < roof, y - floor
 
     def contact(self, dx, apex):
         """该列的**接触高度**(绝对) —— 粒子/尘埃的判定面, 与绘制同一份定义。"""
         floor, roof, off = self.geometry_at(dx)
         p = apex + off
-        return floor if p < floor else (roof if p > roof else p)
+        return floor if p < floor else roof if p > roof else p
+
+    def contact_uncached(self, dx, apex):
+        """Same formula as contact() without populating geometry_at's cache."""
+        r = self.radius
+        x = dx if dx > -r else -r
+        if x > r:
+            x = r
+        d2 = r * r - x * x
+        half = math.sqrt(d2) if d2 > 0.0 else 0.0
+        floor = r - half
+        roof = r + half
+        lift = getattr(self.heap, "lift", None)
+        if lift:
+            lc = self._lift_last
+            if lc is not None and lc[0] == x:
+                roof += lc[1]
+            else:
+                lv = lift[0] * lift[1](x)
+                self._lift_last = (x, lv)
+                roof += lv
+        shape = self.shape
+        sn = len(shape) - 1
+        z = (dx + r) / (2.0 * r) * sn
+        if z <= 0.0:
+            off = shape[0]
+        elif z >= sn:
+            off = shape[-1]
+        else:
+            i = int(z)
+            off = shape[i] + (shape[i + 1] - shape[i]) * (z - i)
+        p = apex + off
+        return floor if p < floor else roof if p > roof else p
 
     def contact_table_axes(self, n, x_offset, inv):
         """`(offs, floors, roofs)` —— **只跟几何有关**的三条数组, 每个 `_MoundProfile`
@@ -1455,6 +1542,29 @@ class _SandMaterial:
         texture.blit_buffer(self.rgba, colorfmt="rgba", bufferfmt="ubyte")
 
 
+from kivy.graphics import Canvas as _KivyCanvas
+
+_PROBE_CANVAS = _KivyCanvas()
+
+
+def _probe_quad(texture):
+    """Default Quad tex_coords/texture without dead Quad+BindTexture in the active canvas."""
+    with _PROBE_CANVAS:
+        _PROBE_CANVAS.clear()
+        probe = Quad(points=[0] * 8, texture=texture)
+    return [float(x) for x in probe.tex_coords], probe.texture
+
+
+def _detached_bind(texture):
+    """BindTexture kept outside every active canvas (Kivy's own Mesh texture
+    binding performs the actual per-frame bind; this object only records the
+    current texture for inspection/compatibility)."""
+    with _PROBE_CANVAS:
+        _PROBE_CANVAS.clear()
+        bind = BindTexture(texture=texture)
+    return bind
+
+
 class _QuadBand:
     """N 个四边形 = **一个 `Mesh`** —— 逐像素等价, 指令数却从 2N 掉到 2。
 
@@ -1480,11 +1590,16 @@ class _QuadBand:
 
     __slots__ = ("mesh", "bind", "_v", "_uv", "_n", "_zx")
 
-    def __init__(self, n, texture=None, *, packed=False):
+    def __init__(self, n, texture=None, *, packed=False, explicit_bind=False):
         # uv 与默认纹理**向一个空 `Quad` 要**, 不猜 Kivy 的默认值(猜错就是整条带偏色)
-        probe = Quad(points=[0] * 8, texture=texture)
         self._n = n
-        self._uv = [float(x) for x in probe.tex_coords]
+        _pq = globals().get("_probe_quad")
+        if _pq is not None:
+            self._uv, _ptex = _pq(texture)
+        else:
+            _probe = Quad(points=[0] * 8, texture=texture)
+            self._uv = [float(x) for x in _probe.tex_coords]
+            _ptex = _probe.texture
         self._v = [0.0] * (n * 16)
         self._zx = (0.0,) * (n * 4)
         idx = []
@@ -1501,9 +1616,13 @@ class _QuadBand:
         # ⚠️ `BindTexture` 必须**写进指令流**(与逐 `Quad` 时 Kivy 自动加的那条同义);
         #    只给 `Mesh.texture` 赋值**不等于**绑上了纹理。见 `flow_splash_experiment` 里
         #    同一条教训("建了 BindTexture 不等于绑了这张纹理")。
-        self.bind = BindTexture(texture=probe.texture)
+        _db = globals().get("_detached_bind")
+        if explicit_bind or _db is None:
+            self.bind = BindTexture(texture=_ptex)
+        else:
+            self.bind = _db(_ptex)
         self.mesh = Mesh(mode="triangles", vertices=self._v, indices=idx,
-                         texture=probe.texture)
+                         texture=_ptex)
 
     def __len__(self):
         return self._n
@@ -1571,7 +1690,11 @@ class _QuadBand:
         uv 也按新纹理的默认值重铺一遍(`Quad` 的 `tex_coords` 就是这么来的)。"""
         self.bind.texture = tex
         self.mesh.texture = tex
-        self._uv = [float(x) for x in Quad(points=[0] * 8, texture=tex).tex_coords]
+        _pq = globals().get("_probe_quad")
+        if _pq is not None:
+            self._uv, _ = _pq(tex)
+        else:
+            self._uv = [float(x) for x in Quad(points=[0] * 8, texture=tex).tex_coords]
         self._uv_fill()
 
     def flush(self):
@@ -1628,6 +1751,80 @@ class _QuadView:
         # ⚠️ 逐条换纹理对整条带是**全局**效果(一个 Mesh 只有一张纹理) —— 与逐 Quad
         #    时代"每 Quad 各自一张"不同。探针若靠逐条换纹理来做对照, 得改成整条换。
         self._b.set_texture(tex)
+
+
+class _MarkerLinesBatch:
+    """One GL_LINES mesh for the 20 surface-marker segments.
+
+    Kivy's width-1 Line is itself a two-vertex GL line strip; this mesh keeps
+    the exact same endpoints and float32 colours while collapsing 20 Color +
+    20 Line instructions into one draw call.
+    """
+    __slots__ = ("context", "mesh", "buf", "view", "ptr", "slots", "indices",
+                 "active")
+
+    def __init__(self, slots):
+        from array import array as _array
+        from kivy.graphics import RenderContext
+        self.slots = slots
+        buf = _array("f", [0.0]) * (slots * 12)
+        for i in range(slots):
+            buf[i * 12] = buf[i * 12 + 6] = -1e5
+            buf[i * 12 + 1] = buf[i * 12 + 7] = -1e5
+        self.buf = buf
+        if _np is not None:
+            view = _np.frombuffer(buf, dtype=_np.float32)
+            if not view.flags.writeable:
+                raise RuntimeError("marker vertex buffer is not writable")
+            self.view = view
+            self.ptr = int(view.ctypes.data)
+        else:
+            self.view = None
+            self.ptr = 0
+        context = RenderContext(use_parent_projection=True, use_parent_modelview=True)
+        context.shader.vs = """
+$HEADER$
+attribute vec4 vColor;
+varying vec4 v_color;
+void main(void) {
+    v_color = vColor;
+    gl_Position = projection_mat * modelview_mat * vec4(vPosition.xy, 0.0, 1.0);
+}
+"""
+        context.shader.fs = """
+$HEADER$
+varying vec4 v_color;
+void main(void) {
+    gl_FragColor = v_color;
+}
+"""
+        if not context.shader.success:
+            raise RuntimeError("marker lines shader failed to compile")
+        idx = _array("H", range(slots * 2))
+        with context:
+            mesh = Mesh(vertices=buf, indices=idx, mode="lines",
+                        fmt=[(b"vPosition", 2, "float"),
+                             (b"vColor", 4, "float")])
+        self.context = context
+        self.mesh = mesh
+        self.indices = idx
+        self.active = False
+
+    def flush(self):
+        self.mesh.vertices = self.buf
+        if not self.active:
+            self.mesh.indices = self.indices
+            self.active = True
+
+    def clear(self):
+        buf = self.buf
+        for i in range(self.slots):
+            o = i * 12
+            buf[o] = buf[o + 6] = -1e5
+            buf[o + 1] = buf[o + 7] = -1e5
+            buf[o + 2] = buf[o + 3] = buf[o + 4] = buf[o + 5] = 0.0
+            buf[o + 8] = buf[o + 9] = buf[o + 10] = buf[o + 11] = 0.0
+        self.flush()
 
 
 def sand_material(base, dark, light, size=None, grain=None, shade=None):
@@ -2860,6 +3057,63 @@ class LandLayer(FloatLayout):
 
 # ---------- 沙漏画布 ----------
 
+_RAD_52 = math.radians(52.0)
+_RAD_68 = math.radians(68.0)
+_RAD_78 = math.radians(78.0)
+_RAD_85 = math.radians(85.0)
+
+
+class _FastEffectRandom(random.Random):
+    """Same RNG stream as random.Random with less Python glue in hot emitters."""
+
+    def __init__(self):
+        super().__init__()
+        self._rand = self.random
+        self._bits = self.getrandbits
+
+    def uniform(self, a, b):
+        return a + (b - a) * self._rand()
+
+    def choice(self, seq):
+        n = len(seq)
+        if n == 2:
+            bits = self._bits
+            r = bits(2)
+            while r >= 2:
+                r = bits(2)
+            return seq[r]
+        if n == 1:
+            bits = self._bits
+            r = bits(1)
+            while r >= 1:
+                r = bits(1)
+            return seq[0]
+        if not n:
+            raise IndexError("Cannot choose from an empty sequence")
+        getrandbits = self._bits
+        k = n.bit_length()
+        r = getrandbits(k)
+        while r >= n:
+            r = getrandbits(k)
+        return seq[r]
+
+    def randrange(self, start, stop=None, step=1):
+        if stop is None:
+            stop = start
+            start = 0
+        if step != 1:
+            return super().randrange(start, stop, step)
+        if stop <= start:
+            raise ValueError("empty range for randrange()")
+        n = stop - start
+        getrandbits = self._bits
+        k = n.bit_length()
+        r = getrandbits(k)
+        while r >= n:
+            r = getrandbits(k)
+        return start + r
+
+
 class HourglassWidget(Widget):
 
     def __init__(self, *, defer_loop=False, **kwargs):
@@ -3051,7 +3305,13 @@ class HourglassWidget(Widget):
     @property
     def neck_w(self):
         """颈部半宽,log 插值:短周期→宽,长周期→窄,上下限保证沙流可视"""
-        return self._neck_width_for_duration(self.duration)
+        key = (self.width, self.height, self.duration)
+        cached = getattr(self, "_neck_w_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        value = self._neck_width_for_duration(self.duration)
+        self._neck_w_cache = (key, value)
+        return value
 
     def _neck_width_for_duration(self, duration):
         from neck_geometry import body_metrics,outer_half
@@ -3214,6 +3474,9 @@ class HourglassWidget(Widget):
         #   轮廓是 65 点固定数组(微不对称尖堆 + 受限微粗糙), **与沙量无关** ⇒
         #   两张面积表只建一次, 每帧只查一次表求逆。粗糙数组用固定 seed, 整轮不重抽。
         self._geom_generation += 1
+        self._splash_high_cache = None
+        self._top_y_cache = None
+        self._contact0_cache = None
         try:
             cap_radius = (min(Ri * .12, self._taper["t_in"] * 1.1) if FLOW_RENDERER == "b13"
                           else min(Ri * .22, self._taper["t_in"] * 2.))
@@ -3226,8 +3489,18 @@ class HourglassWidget(Widget):
                 0.35 + 0.65 * (1.0 - (2.0 * i / (MOUND_SHAPE_NODES - 1) - 1.0) ** 2)
                 for i in range(MOUND_SHAPE_NODES))
             # 演化帧: 与静态版同幅度、同节点口径, 只是**随时间平滑地换形状**
-            self._upper_rough_frames = _build_rough_frames(Ri, UPPER_ROUGH_FRAC, UPPER_ROUGH_SEED)
+            self._upper_rough_frames = _build_rough_frames(
+                Ri, UPPER_ROUGH_FRAC, UPPER_ROUGH_SEED)
+            if _np is not None:
+                self._upper_rough_frames_np = _np.ascontiguousarray(
+                    self._upper_rough_frames, dtype=_np.float64)
+                self._upper_rough_out = _np.empty(
+                    len(self._upper_rough_frames[0]), dtype=_np.float64)
+            else:
+                self._upper_rough_frames_np = None
+                self._upper_rough_out = None
             self._upper_rough_cache = None
+            self._upper_rough_peak = None
             # 暂停时 elapsed 不变，两项缓存必须同时失效，新的沙面起伏才会生效。
             self._upper_rough_cache_t = None
             self._upper_env_h = None          # `_upper_rough_at` 的包络 memo(见那里)
@@ -3337,12 +3610,19 @@ class HourglassWidget(Widget):
 
     @property
     def _natural_flight_time(self):
+        key = (self._geom_ready, getattr(self, "_geom_generation", 0), self.duration)
+        cached = getattr(self, "_natural_flight_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         if not self._geom_ready:
-            return FALL_DELAY
-        outlet = 2 * self._neck_y - self._taper['y_bot']
-        distance = max(0, outlet - self._lower_sand_bot)
-        speed = 60. if FLOW_RENDERER == "b13" else 50.
-        return 2. * distance / (speed + math.sqrt(speed**2 + 900. * distance))
+            value = FALL_DELAY
+        else:
+            outlet = 2 * self._neck_y - self._taper['y_bot']
+            distance = max(0, outlet - self._lower_sand_bot)
+            speed = 60. if FLOW_RENDERER == "b13" else 50.
+            value = 2. * distance / (speed + math.sqrt(speed**2 + 900. * distance))
+        self._natural_flight_cache = (key, value)
+        return value
 
     def _b13_transit_at(self, clock):
         from grain_style import B13_REFERENCE_RADIUS
@@ -3352,7 +3632,13 @@ class HourglassWidget(Widget):
 
     @property
     def _b13_transit(self):
-        return self._b13_transit_at(self.elapsed + self._stream_settle_age)
+        key = (getattr(self, "_geom_generation", 0), self.duration)
+        cached = getattr(self, "_b13_transit_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        value = self._b13_transit_at(self.elapsed + self._stream_settle_age)
+        self._b13_transit_cache = (key, value)
+        return value
 
     @property
     def _fall_delay(self):
@@ -3372,12 +3658,19 @@ class HourglassWidget(Widget):
     @property
     def _particle_motion_scale(self):
         """粒子取样与飞溅的倍率。B13 的输运量不改变材质和飞溅的运动节奏。"""
+        key = (self._geom_ready, getattr(self, "_geom_generation", 0), self.duration)
+        cached = getattr(self, "_particle_motion_scale_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         if self._geom_ready and FLOW_RENDERER == "b13":
             from grain_style import b13_first_flight
             distance = 2. * self._neck_y - self._taper["y_bot"] - self._lower_sand_bot
-            return self._natural_flight_time / max(1e-6, b13_first_flight(distance, self._R_inner))
-        available = max(1e-6, self._fall_delay - self._neck_fill_time)
-        return max(1.0, self._natural_flight_time / available)
+            value = self._natural_flight_time / max(1e-6, b13_first_flight(distance, self._R_inner))
+        else:
+            available = max(1e-6, self._fall_delay - self._neck_fill_time)
+            value = max(1.0, self._natural_flight_time / available)
+        self._particle_motion_scale_cache = (key, value)
+        return value
 
     def _effective_fallen(self):
         if self._sand_active:
@@ -3408,7 +3701,13 @@ class HourglassWidget(Widget):
         if FLOW_RENDERER == "b13":
             # The stream first lays down a shallow patch. Open its slopes as
             # sand accumulates, solving the same deposited volume each time.
-            opening = 3. * (self._taper["t_in"] / self._R_inner)**2
+            _gg = getattr(self, "_geom_generation", 0)
+            _op = getattr(self, "_mound_opening_cache", None)
+            if _op is None or _op[0] != _gg:
+                _op = self._mound_opening_cache = (
+                    _gg,
+                    3. * (self._taper["t_in"] / self._R_inner)**2)
+            opening = _op[1]
             inclination = .22 + .78 * _smoothstep(0., opening, self._sand_landed)
             # Only already deposited sand can form the shoulders. Retain the
             # opening and mid-flow profile until the upper walls confine it.
@@ -3416,33 +3715,50 @@ class HourglassWidget(Widget):
             closing = .8 * portion + .2 * _smoothstep(0., 1., portion)
             if closing == 1.:
                 k, blend, inclination = 0, 0., 1.
+        self._mound_sync_saturated = (FLOW_RENDERER == "b13"
+                                      and inclination == 1.0 and closing == 0.0)
         key = (k, blend, inclination, closing, self._sand_landed if closing else None)
         if getattr(self, "_mound_frame_k", None) == key:
             return
-        from mound_blend import VolumeColumns, blend_profile
+        funcs = getattr(self, "_mound_blend_funcs", None)
+        if funcs is None:
+            from mound_blend import VolumeColumns as _VC, blend_profile as _BP
+            funcs = self._mound_blend_funcs = (_VC, _BP)
+        VolumeColumns, blend_profile = funcs
         low, high = frames[k][1], frames[(k + 1) % nf][1]
-        if getattr(self, "_mound_blend_columns", None) is None:
-            cols = VolumeColumns(
+        cols = getattr(self, "_mound_blend_columns", None)
+        if cols is None:
+            cols = self._mound_blend_columns = VolumeColumns(
                 low.radius, low.xs, getattr(self, "_lower_shoulder", None))
-            self._mound_blend_columns = cols
         self._mound_frame_k = key
-        self._mound_profile = blend_profile(low, high, blend, self._mound_blend_columns,
-                                            inclination, closing, self._sand_landed)
+        self._mound_profile = blend_profile(low, high, blend, cols,
+                                            inclination, closing, self._sand_landed,
+                                            reuse=True)
         self._mound_shape = self._mound_profile.shape
         self._mound_shape_cache = self._mound_curve_cache = None
 
     def _mound_height_px(self):
+        key = (self.elapsed, self.duration, self._geom_generation,
+               self._sand_active,
+               self._sand_landed if self._sand_active else None)
+        cached = getattr(self, "_mound_height_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         eff = self._effective_fallen()
         ball_h_inner = 2 * self._lower_radius
         if self._sand_active:
-            return self._raw_height_ratio(eff) * ball_h_inner
-        delay = self._fall_delay
-        if self.elapsed < delay:
-            return 0.0
-        target = max(self._raw_height_ratio(eff) * ball_h_inner, self._mound_floor(eff))
-        appear_window = max(0.01, min(MOUND_APPEAR, self.duration - delay))
-        appear = min(1.0, (self.elapsed - delay) / appear_window)
-        return appear * target
+            value = self._raw_height_ratio(eff) * ball_h_inner
+        else:
+            delay = self._fall_delay
+            if self.elapsed < delay:
+                value = 0.0
+            else:
+                target = max(self._raw_height_ratio(eff) * ball_h_inner, self._mound_floor(eff))
+                appear_window = max(0.01, min(MOUND_APPEAR, self.duration - delay))
+                appear = min(1.0, (self.elapsed - delay) / appear_window)
+                value = appear * target
+        self._mound_height_cache = (key, value)
+        return value
 
     def _sphere_fill_fraction(self, fraction):
         """Convert an upper-body share of the charged vessel to sphere units."""
@@ -3454,7 +3770,13 @@ class HourglassWidget(Widget):
     def _upper_sand_height_px(self):
         """上球、颈部、在途与落地共用一份归一化沙量。"""
         fraction = self._sphere_fill_fraction(self._upper_sand_fraction())
-        return self._raw_height_ratio(fraction) * 2 * self._R_inner
+        key = (getattr(self, "_geom_generation", 0), fraction)
+        cached = getattr(self, "_upper_height_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        value = self._raw_height_ratio(fraction) * 2 * self._R_inner
+        self._upper_height_cache = (key, value)
+        return value
 
     def _transfer_timing(self):
         """Cup-lip opening, last release, and initial packed neck capacity."""
@@ -3476,17 +3798,18 @@ class HourglassWidget(Widget):
         return self._sand_timing
 
     def _outlet_flow(self):
+        fast = getattr(self, "_outlet_flow_fast", None)
+        gen = getattr(self, "_geom_generation", 0)
+        if (fast is not None and fast[1] == self.duration
+                and fast[2] is self._sand_neck
+                and fast[3] == gen):
+            return fast[0]
         neck = self._sand_neck
         half = self._taper["t_in"] / neck.scale
         clearance = (neck.outlet - self._lower_sand_top) / neck.scale
-        key = (self.duration, self._taper["t_in"], neck.scale, neck.outlet,
-               self._lower_sand_top)
-        cached = getattr(self, "_outlet_flow_cache", None)
-        if cached is not None and cached[0] == key:
-            return cached[1]
         from volume_transport import gentle_flow
         flow = gentle_flow(self.duration, half, clearance)
-        self._outlet_flow_cache = (key, flow)
+        self._outlet_flow_fast = (flow, self.duration, neck, gen)
         return flow
 
     def _released_fraction_at(self, elapsed):
@@ -3507,37 +3830,37 @@ class HourglassWidget(Widget):
         current = elapsed is None
         if current:
             elapsed = self._supply_elapsed
+        _key = None
         if current:
+            try:
+                _key = (elapsed, self._sand_released, self._last_release_time,
+                        self.duration, self._geom_generation, self._sand_active,
+                        self._sand_timing)
+            except AttributeError:
+                _key = (elapsed, getattr(self, "_sand_released", None),
+                        getattr(self, "_last_release_time", None),
+                        self.duration, getattr(self, "_geom_generation", 0),
+                        getattr(self, "_sand_active", False),
+                        getattr(self, "_sand_timing", None))
             cached = getattr(self, "_upper_frac_cache", None)
-            if cached is not None:
-                if (cached[0] == elapsed and cached[1] == getattr(self, "_sand_released", None)
-                        and cached[2] == getattr(self, "_last_release_time", None)
-                        and cached[3] == self.duration
-                        and cached[4] == getattr(self, "_geom_generation", None)
-                        and cached[5] == getattr(self, "_sand_active", False)
-                        and cached[6] == getattr(self, "_sand_timing", None)):
-                    return cached[7]
+            if cached is not None and cached[0] == _key:
+                return cached[1]
         start, _end, reserve = self._transfer_timing()
         # A resize can round the aperture differently. Keep the exact debit
         # already posted for this clock; requests for other times are forecasts.
         if (current and FLOW_RENDERER == "b13" and getattr(self, "_sand_active", False)
-                and self._last_release_time == min(elapsed, _end)):
+                and getattr(self, "_last_release_time", None) == min(elapsed, _end)):
             remaining = 1.0 - self._sand_released
         else:
             remaining = 1.0 - self._released_fraction_at(elapsed)
         filled = min(1.0, max(0.0, elapsed / start)) if start > 0. else 1.
         neck = min(remaining, reserve * filled)
         result = max(0.0, remaining - neck)
-        if current:
-            self._upper_frac_cache = (
-                elapsed, getattr(self, "_sand_released", None),
-                getattr(self, "_last_release_time", None), self.duration,
-                getattr(self, "_geom_generation", None),
-                getattr(self, "_sand_active", False),
-                getattr(self, "_sand_timing", None), result)
+        if current and _key is not None:
+            self._upper_frac_cache = (_key, result)
         return result
 
-    def _reservoir_flow_state(self, upper_height):
+    def _reservoir_flow_state(self, upper_height, upper_lvl=None, upper_frac=None):
         """Supply the packed material with the same sand level and mass clock as the mask."""
         hot = getattr(self, "_hot_b13_constants", None)
         if hot is None:
@@ -3551,16 +3874,34 @@ class HourglassWidget(Widget):
         period = 1.25
         start = max(0., now - .5 * period)
         end = now + .5 * period
-        before, after = self._upper_sand_fraction(start), self._upper_sand_fraction(end)
+        _flow_fn = getattr(self, "_outlet_flow", None)
+        if _flow_fn is not None:
+            t_start, _t_end, reserve = self._transfer_timing()
+            mass = _flow_fn().mass
+            rem_b = 1.0 - mass(start)
+            rem_a = 1.0 - mass(end)
+            if t_start > 0.0:
+                nk_b = min(rem_b, reserve * min(1.0, max(0.0, start / t_start)))
+                nk_a = min(rem_a, reserve * min(1.0, max(0.0, end / t_start)))
+            else:
+                nk_b = min(rem_b, reserve)
+                nk_a = min(rem_a, reserve)
+            before = max(0.0, rem_b - nk_b)
+            after = max(0.0, rem_a - nk_a)
+        else:
+            before, after = self._upper_sand_fraction(start), self._upper_sand_fraction(end)
         loss_rate = (before - after) / (end - start)
         if FLOW_RENDERER == "b13":
             loss_rate *= self._sand_neck.charged_volume_ratio
         # Volume / equatorial area = 4R/3. Both canvas speed and lip speed scale with R.
         rate_ratio = max(0., loss_rate) * (4./3.) * B13_REFERENCE_RADIUS / B13_TEXTURE_SPEED
         diameter = 2. * self._R_inner
-        emptied = 1. - self._upper_sand_fraction()
+        emptied = 1. - (self._upper_sand_fraction() if upper_frac is None
+                        else upper_frac)
         drop, width = self._upper_funnel_params(emptied, upper_height)
-        surface = (self._upper_level_for(upper_height) / diameter, drop / diameter,
+        level = (self._upper_level_for(upper_height) if upper_lvl is None
+                 else upper_lvl)
+        surface = (level / diameter, drop / diameter,
                    width / diameter, rate_ratio)
         surface_speed = (self._raw_height_ratio(self._sphere_fill_fraction(before))
                          - self._raw_height_ratio(self._sphere_fill_fraction(after))) / (end - start)
@@ -3666,15 +4007,22 @@ class HourglassWidget(Widget):
         if not NECK_FRONT:
             return self._lower_sand_bot
         if FLOW_RENDERER == "b13":
+            age = self.elapsed + self._stream_settle_age
+            ck = getattr(self, "_falling_front_cache", None)
+            gk = getattr(self, "_geom_generation", 0)
+            if ck is not None and ck[0] == age and ck[1] == gk:
+                return ck[2]
             hot = getattr(self, "_hot_b13_constants", None)
             if hot is None:
                 from grain_style import B13_REFERENCE_RADIUS, B13_TEXTURE_SPEED
                 hot = self._hot_b13_constants = (B13_REFERENCE_RADIUS, B13_TEXTURE_SPEED)
             B13_REFERENCE_RADIUS = hot[0]
-            age = self.elapsed + self._stream_settle_age
             transit = self._b13_transit
             depth = transit.depth_at(age * transit.lane_factor(0., 1.))
-            return max(y_end - depth * self._R_inner / B13_REFERENCE_RADIUS, self._lower_sand_bot)
+            value = max(y_end - depth * self._R_inner / B13_REFERENCE_RADIUS,
+                        self._lower_sand_bot)
+            self._falling_front_cache = (age, gk, value)
+            return value
         ms = self._particle_motion_scale
         tau = self.elapsed - self._neck_fill_time       # 第一颗沙离口的时刻
         if tau <= 0.0:
@@ -3730,12 +4078,15 @@ class HourglassWidget(Widget):
                                   + 0.15 * math.sin(f * 11.3 + elapsed * 3.1 + phase * 2.3))
             side.append((dx, end_at(dx) - wobble))
 
-    def _neck_sand_side(self):
+    def _neck_sand_side(self, upper_height=None, upper_lvl=None, upper_frac=None):
         """颈部只有一个自由表面; 上球耗尽后从上往下排空。"""
         tp = self._taper
         pts = tp['in_pts']
         y_top, y_end = pts[0][1], 2 * self._neck_y - tp['y_bot']
-        start, _end, reserve = self._transfer_timing()
+        timing = getattr(self, "_sand_timing", None)
+        if timing is None:
+            timing = self._transfer_timing()
+        start, _end, reserve = timing
         elapsed = self._supply_elapsed
         if FLOW_RENDERER == "b13":
             remaining = 1.-self._released_fraction_at(elapsed)
@@ -3749,12 +4100,16 @@ class HourglassWidget(Widget):
             bottom = y_top - (y_top - y_end) * elapsed / start
             top = y_top
         else:
-            upper = self._upper_sand_fraction()
+            upper = (self._upper_sand_fraction() if upper_frac is None
+                     else upper_frac)
             if upper > 0.0:
-                height = self._upper_sand_height_px()
+                height = (self._upper_sand_height_px()
+                          if upper_height is None else upper_height)
                 d, b = self._upper_funnel_params(1.0 - upper, height)
-                center = (self._upper_sand_bot + self._upper_level_for(height)
-                          - self._upper_surface_drop(0.0, d, b)
+                level = (self._upper_level_for(height, upper) if upper_lvl is None
+                         else upper_lvl)
+                drop0 = d if (b > 1e-6 and d > 0.0) else 0.0
+                center = (self._upper_sand_bot + level - drop0
                           + self._upper_rough_at(MOUND_SHAPE_NODES // 2, height))
                 top = min(y_top, center)
             else:
@@ -3768,7 +4123,7 @@ class HourglassWidget(Widget):
         if top <= bottom:
             return []
         side = [(self._neck_width_at(top), top)]
-        side.extend((x, y) for x, y in pts if bottom < y < top)
+        side.extend([p for p in pts if bottom < p[1] < top])
         side.append((self._neck_width_at(bottom), bottom))
         if FLOW_RENDERER == "b13":
             return side
@@ -3798,27 +4153,29 @@ class HourglassWidget(Widget):
         (几何变了、时间没变)会拿到上一套球半径的结果(专家 §2.6)。
         """
         cached = self._mound_shape_cache
-        if cached is not None:
-            ck = cached[0]
-            if ck[0] == self._geom_generation and ck[1] == self.elapsed:
-                return cached[1]
-        key = (self._geom_generation, self.elapsed)
+        if (cached is not None and cached[0] == self._geom_generation
+                and cached[1] == self.elapsed):
+            return cached[2]
         profile = self._mound_profile
-        h = self._mound_height_px()
-        if profile is None or h <= 0.0:
+        if profile is None:
             apex = 0.0
         elif self._sand_active:
-            apex = profile.apex_for_fraction(self._effective_fallen())
-            if FLOW_RENDERER != "b13" and self._first_impact_clock is not None:
-                age = self._mound_flow_clock - self._first_impact_clock
-                if age < .45:
-                    from grain_style import first_pile_height
-                    height = apex + profile.shape_at(0.)
-                    apex += first_pile_height(height, age * self._particle_motion_scale,
-                                              2. * self._taper["t_in"]) - height
+            eff = self._effective_fallen()
+            if eff <= 0.0:
+                apex = 0.0
+            else:
+                apex = profile.apex_for_fraction(eff)
+                if FLOW_RENDERER != "b13" and self._first_impact_clock is not None:
+                    age = self._mound_flow_clock - self._first_impact_clock
+                    if age < .45:
+                        from grain_style import first_pile_height
+                        height = apex + profile.shape_at(0.)
+                        apex += first_pile_height(height, age * self._particle_motion_scale,
+                                                  2. * self._taper["t_in"]) - height
         else:
-            apex = profile.apex_for_height(h)
-        self._mound_shape_cache = (key, apex)
+            h = self._mound_height_px()
+            apex = 0.0 if h <= 0.0 else profile.apex_for_height(h)
+        self._mound_shape_cache = (self._geom_generation, self.elapsed, apex)
         return apex
 
     def _mound_contact_curve(self):
@@ -3831,11 +4188,9 @@ class HourglassWidget(Widget):
         缓存键 = (几何代, elapsed): 同一帧里物理与绘制都要用, 只算一次。
         """
         cached = self._mound_curve_cache
-        if cached is not None:
-            ck = cached[0]
-            if ck[0] == self._geom_generation and ck[1] == self.elapsed:
-                return cached[1]
-        key = (self._geom_generation, self.elapsed)
+        if (cached is not None and cached[0] == self._geom_generation
+                and cached[1] == self.elapsed):
+            return cached[2]
         prof = self._mound_profile
         if prof is None:
             out = ([], [], 0.0, 0.0, 0.0)
@@ -3846,36 +4201,64 @@ class HourglassWidget(Widget):
             base = self._lower_sand_bot
             cx = self._cx
             xs_cache = getattr(self, "_mound_curve_axes", None)
-            xkey = (self._geom_generation, cx, r, n)
-            if xs_cache is not None and xs_cache[0] == xkey:
-                xs, x0, scale = xs_cache[1], xs_cache[2], xs_cache[3]
+            if (xs_cache is not None and xs_cache[0] == self._geom_generation
+                    and xs_cache[1] == cx and xs_cache[2] == r
+                    and xs_cache[3] == n):
+                xs, x0, scale = xs_cache[4], xs_cache[5], xs_cache[6]
             else:
                 xs_list = [cx + (-r + 2.0*r*i/(n-1)) for i in range(n)]
                 xs = _np.asarray(xs_list, dtype=_np.float64) if _np is not None else xs_list
                 x0 = xs_list[0]
                 scale = (n - 1) / (xs_list[-1] - xs_list[0])
-                self._mound_curve_axes = (xkey, xs, x0, scale)
+                self._mound_curve_axes = (
+                    self._geom_generation, cx, r, n, xs, x0, scale)
             if _np is not None:
-                ys = _np.empty(n, dtype=_np.float64)
-                heights = prof.grid_heights(n, apex, base=base, out=ys)
-                if isinstance(heights, _np.ndarray):
-                    ys = heights
+                ys = getattr(self, "_mound_curve_ys", None)
+                if ys is None or ys.size < n:
+                    ys = self._mound_curve_ys = _np.empty(n, dtype=_np.float64)
+                _heap = getattr(prof, "heap", None)
+                _cols = getattr(_heap, "columns", None) if _heap is not None else None
+                if _cols is not None:
+                    heights = _cols.sample_heights(
+                        prof, n, apex, out=ys, base=base)
                 else:
-                    ys = _np.asarray(heights, dtype=_np.float64)
+                    heights = prof.grid_heights(n, apex, base=base, out=ys)
+                if heights is not ys:
+                    if isinstance(heights, _np.ndarray):
+                        ys = heights
+                    else:
+                        ys = _np.asarray(heights, dtype=_np.float64)
             else:
                 heights = prof.grid_heights(n, apex)
                 ys = [base + h for h in heights]
             out = (xs, ys, x0, scale, n - 1)
-        self._mound_curve_cache = (key, out)
+        self._mound_curve_cache = (self._geom_generation, self.elapsed, out)
         return out
 
     def _mound_contact_h(self, dx):
         """给定横向偏移处的**接触高度**(离球内底, 绝对) —— 与绘制同一份定义。"""
         profile = self._mound_profile
-        apex = self._mound_apex()
-        if profile is None or apex <= 0.0:
+        if profile is None:
             return 0.0
-        return profile.contact(dx, apex)
+        cached = self._mound_shape_cache
+        if (cached is not None and cached[0] == self._geom_generation
+                and cached[1] == self.elapsed):
+            apex = cached[2]
+        else:
+            apex = self._mound_apex()
+        if apex <= 0.0:
+            return 0.0
+        if dx == 0.0:
+            gen = self._geom_generation
+            t = self.elapsed
+            c0 = getattr(self, "_contact0_cache", None)
+            if (c0 is not None and c0[0] is profile and c0[1] == apex
+                    and c0[2] == gen and c0[3] == t):
+                return c0[4]
+            value = profile.contact(0.0, apex)
+            self._contact0_cache = (profile, apex, gen, t, value)
+            return value
+        return profile.contact_uncached(dx, apex)
 
     def _settle_covered_cohorts(self):
         """Credit live cohorts covered by this frame's rising local sand surface."""
@@ -4023,10 +4406,27 @@ class HourglassWidget(Widget):
 
     def _mound_top_at(self, x):
         """绝对 y 版的接触高度 —— splash / 尘埃用(它们会跑到平台之外)。"""
-        return self._lower_sand_bot + self._mound_contact_h(x - self._cx)
+        profile = self._mound_profile
+        if profile is None:
+            return self._lower_sand_bot
+        cached = self._mound_shape_cache
+        if (cached is not None and cached[0] == self._geom_generation
+                and cached[1] == self.elapsed):
+            apex = cached[2]
+        else:
+            apex = self._mound_apex()
+        if apex <= 0.0:
+            return self._lower_sand_bot
+        return self._lower_sand_bot + profile.contact_uncached(x - self._cx, apex)
 
     def _contact_flow_diameter(self):
-        return 2.0 * self._taper["t_in"] * FLOW_SHRINK_MIN
+        key = getattr(self, "_geom_generation", 0)
+        cached = getattr(self, "_contact_diameter_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        value = 2.0 * self._taper["t_in"] * FLOW_SHRINK_MIN
+        self._contact_diameter_cache = (key, value)
+        return value
 
     def _mound_flow_strength(self):
         if self._last_impact_clock is None:
@@ -4043,7 +4443,24 @@ class HourglassWidget(Widget):
         ⚠️ 接近满球时圆顶各点高度不同 ⇒ 标量与可见面**不可能全阶段严格重合**,
         这是路线 A 的已知近似(末期误差另有验收, 见 xingzhuang2.md §5.2)。
         """
-        return self._lower_sand_bot + self._mound_contact_h(0.0)
+        prof = self._mound_profile
+        if prof is None:
+            return self._lower_sand_bot
+        cached = self._mound_shape_cache
+        if (cached is not None and cached[0] == self._geom_generation
+                and cached[1] == self.elapsed):
+            apex = cached[2]
+        else:
+            apex = self._mound_apex()
+        gen = self._geom_generation
+        t = self.elapsed
+        c0 = getattr(self, "_top_y_cache", None)
+        if (c0 is not None and c0[0] is prof and c0[1] == apex
+                and c0[2] == gen and c0[3] == t):
+            return c0[4]
+        value = self._lower_sand_bot + prof.contact(0.0, apex)
+        self._top_y_cache = (prof, apex, gen, t, value)
+        return value
 
     def _sand_half_w(self, y, yc):
         Ri = self._R_inner
@@ -4850,6 +5267,9 @@ class HourglassWidget(Widget):
             # ⚠️ 换帧必须在**物理之前** —— 否则同一帧里"粒子撞的轮廓"和"画出来的轮廓"
             #    不是同一个(1.93 那类裂缝的根源)。
             self._sync_mound_frame()
+            _tm = _PROF_MARK
+            if _tm:
+                _tm("sync_done")
             self.update_particles(dt, flow_dt=flow_dt)
             if self.elapsed >= self.duration:
                 self.running = False
@@ -4867,6 +5287,9 @@ class HourglassWidget(Widget):
             if (warm_physics is not None and self._geom_ready
                     and not getattr(self, "_warm_queue", None)):
                 warm_physics()
+            _ui_cache = getattr(self, "_ui_strip_cache", None)
+            if _ui_cache is not None:
+                _ui_cache.idle_tick()
             # 暂停后仍保留计时回调和预热。只复用已绘制的静止画布，
             # 换色要等下一帧生效，设置预览和预热期间仍逐帧更新。
             if (FLOW_RENDERER == "b13" and 0 < self.elapsed < self.duration
@@ -4878,7 +5301,15 @@ class HourglassWidget(Widget):
             self._paused_frame = paused_frame
         app = App.get_running_app()
         if app is not None:
-            app.update_time(max(0.0, self.duration - self.elapsed), self.duration)
+            if self.running:
+                rem = max(0.0, self.duration - self.elapsed)
+                tk = (math.ceil(rem), self.duration, self._opening_requested)
+                if getattr(self, "_time_update_key", None) != tk:
+                    self._time_update_key = tk
+                    app.update_time(rem, self.duration)
+            else:
+                self._time_update_key = None
+                app.update_time(max(0.0, self.duration - self.elapsed), self.duration)
         if completed:
             self._spawn_dust()
             self._play_completion_sound(self.duration)
@@ -4977,6 +5408,8 @@ class HourglassWidget(Widget):
             setattr(self, name, self._newbuf(cap))
         self._splash_native_ctx = None
         self._app_native_ctx = None
+        self._app_direct_ctx = None
+        self._app_packed_ctx = None
 
     def _s_grow(self, need):
         if need <= self._s_cap:
@@ -4993,6 +5426,8 @@ class HourglassWidget(Widget):
         self._s_cap = cap
         self._splash_native_ctx = None
         self._app_native_ctx = None
+        self._app_direct_ctx = None
+        self._app_packed_ctx = None
 
     def _s_append(self, x, y, vx, vy, hw, hh, gd):
         """追加一颗飞溅, 返回它的下标(调用方用它写 `_step_dt`, 与粒子的 `pn` 同法)。
@@ -5097,17 +5532,29 @@ class HourglassWidget(Widget):
         else:
             # 零拷贝切片(数组视图, 不分配): 供纹理渲染器向量化打包。
             # 逐颗粒循环仍用下面的 list 快照 —— 两种读法各有各的便宜处。
-            pv.nx = self.px[:n]
-            pv.ny = self.py[:n]
-            pv.nvy = self.pvy[:n]
-            pv.ntl = self.ptl[:n]
-            pv.nwp = self.pwp[:n]
-            pv.nsz = self.psz[:n]
-            pv.nli = self.pli[:n]
+            if self._gpu_stream_particles():
+                pv.nx = pv.ny = pv.nvy = pv.ntl = None
+                pv.nwp = pv.nsz = pv.nli = None
+            else:
+                pv.nx = self.px[:n]
+                pv.ny = self.py[:n]
+                pv.nvy = self.pvy[:n]
+                pv.ntl = self.ptl[:n]
+                pv.nwp = self.pwp[:n]
+                pv.nsz = self.psz[:n]
+                pv.nli = self.pli[:n]
             # x/y/vy/tl/sz/light/wp 这七份 list **不再在这里建** —— 改成惰性属性
             # (见 `_FlowView` 顶部注释)。读端自己 `pv.x` 就会拿到, 行为逐位不变。
         self._p_dict_cache = None
         return pv
+
+    def _gpu_stream_particles(self):
+        """GPU 沙柱渲染器自己画颗粒层时，CPU 的 _pv 快照与落点投影没人读。"""
+        return (getattr(getattr(self, "_b13_mesh", None), "gpu", None) is not None
+                and getattr(self, "_sand_flow_contexts", None)
+                and getattr(self, "_sand_material", None) is not None
+                and not NECK_GRAINS_IN_MATERIAL
+                and getattr(self, "_neck_grain_group", None) is None)
 
     @property
     def particles(self):
@@ -5237,13 +5684,24 @@ class HourglassWidget(Widget):
         if ordered:
             for amount in self.pmass[hit_idx].tolist():
                 self._sand_landed += amount
+        _nhit = len(hit_idx)
+        _ids = hit_idx.tolist() if _nhit <= 8 else None
         quiet_flags = getattr(self, "pquiet", None)
         if quiet_flags is not None:
-            quiet = quiet_flags[hit_idx] != 0
-            if quiet.any():
+            if _ids is not None:
+                _any_quiet = any(quiet_flags[k] != 0 for k in _ids)
+                quiet = None
+                if _any_quiet:
+                    quiet = quiet_flags[hit_idx] != 0
+            else:
+                quiet = quiet_flags[hit_idx] != 0
+                _any_quiet = bool(quiet.any())
+            if _any_quiet:
                 if not ordered:
                     self._sand_landed += float(_np.sum(self.pmass[hit_idx[quiet]]))
                 hit_idx, hit_dt = hit_idx[~quiet], _np.asarray(hit_dt)[~quiet]
+                _nhit = len(hit_idx)
+                _ids = hit_idx.tolist() if _nhit <= 8 else None
         if not ordered and len(hit_idx) >= 64:
             from splash_emitter import replay
             replay(self, hit_idx, hit_dt, globals())
@@ -5252,7 +5710,10 @@ class HourglassWidget(Widget):
         pvy = self.pvy
         pdt = self.pdt
         if not ordered:
-            self._sand_landed += float(_np.sum(self.pmass[hit_idx]))
+            if _nhit == 1 and _ids is not None:
+                self._sand_landed += float(self.pmass[_ids[0]])
+            else:
+                self._sand_landed += float(_np.sum(self.pmass[hit_idx]))
         rand = random.random
         append_flare = self.flares.append
         # ★ **全部命中的 hy 一次算完**(向量化)。原来每颗现调一次 `_mound_contact_h`,
@@ -5261,7 +5722,9 @@ class HourglassWidget(Widget):
         #   算式与 `_mound_contact_h` 逐字相同(见 `contact_np`), 由金标准轨迹兜底。
         _prof = self._mound_profile
         _apex = self._mound_apex()
-        contact_h = _prof.contact if _prof is not None and _apex > 0.0 else None
+        contact_h = None
+        if _prof is not None and _apex > 0.0:
+            contact_h = getattr(_prof, "contact_uncached", None) or _prof.contact
         # 🔴 **2026-10-07 回退**: 这里曾用 `contact_np` 整批算 `hy`(向量化, 净 −0.05ms)。
         #    但加完之后逐像素比对显示 **30 帧里有 1 帧不同**(同代码两遍是 0 差异 ⇒ 渲染本身
         #    是确定的, 差别来自这次改动)。隔离守卫(`_probe_ctab_equiv` 的 300×62 点)与
@@ -5303,15 +5766,24 @@ class HourglassWidget(Widget):
 
         # Gather exact float64 values once. Avoid crossing NumPy's scalar API
         # for every hit when hundreds of grains reach the pile in one frame.
-        hit_rows = zip(px[hit_idx].tolist(), pvy[hit_idx].tolist(),
-                       pdt[hit_idx].tolist(), _np.asarray(hit_dt).tolist())
+        if _ids is not None:
+            hit_rows = [(float(px[k]), float(pvy[k]), float(pdt[k]),
+                         float(hit_dt[j])) for j, k in enumerate(_ids)]
+        else:
+            hit_rows = zip(px[hit_idx].tolist(), pvy[hit_idx].tolist(),
+                           pdt[hit_idx].tolist(), _np.asarray(hit_dt).tolist())
+        _density = self._splash_density
+        _flare_gate = 0.25 * _density
+        _splash_gate = SPLASH_HIT_CHANCE * _density
+        _flare_end = self._mound_flow_clock + 0.08
+        _record_contact = self._record_contact
         for k, (x, vy, step_dt, contact_dt) in enumerate(hit_rows):
-            first_contact = self._record_contact(x, -vy)
+            first_contact = _record_contact(x, -vy)
             hy = None
-            if rand() < 0.25 * self._splash_density:
+            if rand() < _flare_gate:
                 hy = _hit_hy(k, x)
-                append_flare({"x": x, "y": hy, "end": self._mound_flow_clock + 0.08})
-            selected = rand() < SPLASH_HIT_CHANCE * self._splash_density
+                append_flare({"x": x, "y": hy, "end": _flare_end})
+            selected = rand() < _splash_gate
             if selected or first_contact:
                 if hy is None and not (self._splash_cap and self._sn >= self._splash_cap):
                     hy = _hit_hy(k, x)
@@ -5368,7 +5840,7 @@ class HourglassWidget(Widget):
 
     def _splash_random(self):
         if self._effect_random is None:
-            self._effect_random = random.Random()
+            self._effect_random = _FastEffectRandom()
             self._effect_random.setstate(random.getstate())
         return self._effect_random
 
@@ -5402,7 +5874,6 @@ class HourglassWidget(Widget):
         reference = self._splash_reference_speed or float(v_impact)
         strength = reference * (0.90 + 0.10 * min(1.0, v_impact / reference))
         speed = strength * gain * self._splash_speed_scale
-        # Restore the full 3.3 airborne splash impulse requested by the user.
         vx, vy = side * math.sin(angle) * speed, abs(math.cos(angle)) * speed
         scale = self._particle_motion_scale
         gravity = 450.0 * (scale * scale if SPLASH_G_SCALE >= 1.0
@@ -5474,11 +5945,19 @@ class HourglassWidget(Widget):
             return
         radius = self._R_inner if radius is None else radius
         inv = (CONTACT_TABLE_N - 1) / (2.0 * radius) if inv is None else inv
-        self._splash_limits = (SPLASH_MIN_VX, SPLASH_SLIDE_DAMP, SPLASH_REST_LIFE,
-                               SPLASH_STILL_LIFE, SPLASH_SLOPE_GAIN)
+        limits = (SPLASH_MIN_VX, SPLASH_SLIDE_DAMP, SPLASH_REST_LIFE,
+                  SPLASH_STILL_LIFE, SPLASH_SLOPE_GAIN)
+        if getattr(self, "_splash_limits", None) != limits:
+            self._splash_limits = limits
         if not scalar and _perf_native is not None and _np is not None:
-            high = 2.0 * self._neck_y - self._taper["y_bot"]
-            margin = 0.1 * self._contact_flow_diameter()
+            gk = getattr(self, "_geom_generation", 0)
+            hc = getattr(self, "_splash_high_cache", None)
+            if hc is None or hc[0] != gk:
+                high = 2.0 * self._neck_y - self._taper["y_bot"]
+                margin = 0.1 * self._contact_flow_diameter()
+                hc = self._splash_high_cache = (gk, high, margin)
+            else:
+                high, margin = hc[1], hc[2]
             kept = _perf_native.splash_update_particles(
                 self, n, table, radius, inv, bottom, center, gravity,
                 high, margin)
@@ -5519,40 +5998,50 @@ class HourglassWidget(Widget):
         apex = self._mound_apex()
         if profile is None or v_impact <= 0.0:
             return -1
-        rng = self._splash_random()
+        rng = getattr(self, "_effect_random", None)
+        if rng is None:
+            rng = self._splash_random()
+        _r = rng.random
         diameter = max(6.0, self._contact_flow_diameter())
         # When a visible cone has formed, most churn skips gently down the upper-mid slope;
         # on initial floor contact (including ultra-long fine streams), fan out immediately at the rim.
-        saltate = rng.random() < 0.68 and apex > 14.0
+        saltate = _r() < 0.68 and apex > 14.0
         if saltate:
             slope_reach = min(0.68 * self._R_inner, max(1.6 * diameter, apex * 1.25))
-            offset = side * rng.uniform(0.50 * diameter, slope_reach)
+            _a = 0.50 * diameter
+            offset = side * (_a + (slope_reach - _a) * _r())
         else:
-            offset = side * rng.uniform(0.55, 1.35) * (0.5 * diameter)
+            offset = side * (0.55 + (1.35 - 0.55) * _r()) * (0.5 * diameter)
         x = self._cx + offset
-        height, free, thick = profile.column(offset, apex)
-        # 首落时堆宽可能小于沙柱。让翻腾粒从同侧已有沙的地方起跳。
-        while thick <= 0.0 and abs(offset) > 0.5:
+        while True:
+            height, free, thick = profile.column(offset, apex)
+            if thick > 0.0 or abs(offset) <= 0.5:
+                break
             offset *= 0.5
             x = self._cx + offset
-            height, free, thick = profile.column(offset, apex)
         if thick <= 0.0:
             return -1
         if not free and thick > 0.0:
             return -1
         y_surface = self._lower_sand_bot + height
-        px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
+        pk = getattr(self, "_splash_px_cache", None)
+        gkey = getattr(self, "_geom_generation", 0)
+        if pk is not None and pk[0] == gkey:
+            px = pk[1]
+        else:
+            px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
+            self._splash_px_cache = (gkey, px)
         kw, kh = rng.choice(SPLASH_ROLLER_SIZE_MIX)
         hw, hh = max(0.45, 0.5 * kw * px), max(0.45, 0.5 * kh * px)
-        gd = rng.uniform(SPLASH_GRAV_LO, SPLASH_GRAV_HI)
+        gd = SPLASH_GRAV_LO + (SPLASH_GRAV_HI - SPLASH_GRAV_LO) * _r()
         reference = self._splash_reference_speed or float(v_impact)
         if saltate:
             # Low grazing hop hugging the cone slope so downhill rolling cascade is vivid.
-            speed = reference * rng.uniform(0.22, 0.44) * self._splash_speed_scale
-            angle = rng.uniform(math.radians(68.0), math.radians(85.0))
+            speed = reference * (0.22 + (0.44 - 0.22) * _r()) * self._splash_speed_scale
+            angle = _RAD_68 + (_RAD_85 - _RAD_68) * _r()
         else:
-            speed = reference * rng.uniform(0.18, 0.36) * self._splash_speed_scale
-            angle = rng.uniform(math.radians(52.0), math.radians(78.0))
+            speed = reference * (0.18 + (0.36 - 0.18) * _r()) * self._splash_speed_scale
+            angle = _RAD_52 + (_RAD_78 - _RAD_52) * _r()
         vx = side * math.sin(angle) * speed
         vy = math.cos(angle) * speed
         scale = self._particle_motion_scale
@@ -5576,21 +6065,30 @@ class HourglassWidget(Widget):
         apex = self._mound_apex()
         if profile is None or apex <= 2.5 or v_impact <= 0.0:
             return -1
-        rng = self._splash_random()
+        rng = getattr(self, "_effect_random", None)
+        if rng is None:
+            rng = self._splash_random()
+        _r = rng.random
         diameter = max(6.0, self._contact_flow_diameter())
-        offset = side * rng.uniform(0.40, 1.85) * (0.5 * diameter)
+        offset = side * (0.40 + (1.85 - 0.40) * _r()) * (0.5 * diameter)
         x = self._cx + offset
         height, free, thick = profile.column(offset, apex)
         if height <= 1.5 or (not free and thick > 0.0):
             return -1
         if (abs(offset) + 3.0) ** 2 + (self._lower_sand_bot + height - self._lower_y_c) ** 2 >= self._lower_radius ** 2:
             return -1
-        px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
+        pk = getattr(self, "_splash_px_cache", None)
+        gkey = getattr(self, "_geom_generation", 0)
+        if pk is not None and pk[0] == gkey:
+            px = pk[1]
+        else:
+            px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
+            self._splash_px_cache = (gkey, px)
         kw, kh = rng.choice(SPLASH_ROLLER_SIZE_MIX)
         hw, hh = max(0.45, 0.5 * kw * px), max(0.45, 0.5 * kh * px)
-        gd = rng.uniform(SPLASH_GRAV_LO, SPLASH_GRAV_HI)
+        gd = SPLASH_GRAV_LO + (SPLASH_GRAV_HI - SPLASH_GRAV_LO) * _r()
         reference = self._splash_reference_speed or float(v_impact)
-        vx = side * reference * rng.uniform(0.20, 0.42) * self._splash_speed_scale
+        vx = side * reference * (0.20 + (0.42 - 0.20) * _r()) * self._splash_speed_scale
         y_surface = self._lower_sand_bot + height + 0.35 * hh
         i = self._s_append(x, y_surface, vx, 0.0, hw, hh, gd)
         self.srest[i] = 1e-4
@@ -5611,20 +6109,26 @@ class HourglassWidget(Widget):
         self._bg_splash_acc += dt * rate
         count = min(36, int(self._bg_splash_acc))
         self._bg_splash_acc = min(self._bg_splash_acc - count, rate / 60.0)
-        rng = self._splash_random()
-        samples = tuple(hits)
-        low_mound = self._mound_apex() <= 2.5
+        rng = getattr(self, "_effect_random", None)
+        if rng is None:
+            rng = self._splash_random()
+        low_mound = None
         # 类型每 10 粒一轮，左右每 4 粒一轮。跨帧续排，避免高帧率时
         # 每帧都重复同一批方向，也避免低流量时永远轮不到滚落粒。
         start = self._bg_splash_phase
         self._bg_splash_phase = (start + count) % 20
+        nhits = len(hits)
+        randrange = rng.randrange
+        rnd = rng.random
         for k in range(start, start + count):
-            _, x, speed = samples[rng.randrange(len(samples))]
+            _, x, speed = hits[randrange(nhits)]
             slot = k % 10
             side = 1.0 if (k // 2) % 2 == 0 else -1.0
-            if rng.random() < 0.35:
+            if rnd() < 0.35:
                 side = -side
             if slot in (2, 6, 9):
+                if low_mound is None:
+                    low_mound = self._mound_apex() <= 2.5
                 if low_mound:
                     self._eject_impact_churn(side, speed)
                 else:
@@ -5682,6 +6186,65 @@ class HourglassWidget(Widget):
         self.pvy[j] = velocity
         self.pn = j + 1
 
+    def _filter_flares_batch(self):
+        """Batched contact-height version of the flare retention expression."""
+        _flares = self.flares
+        _clock = self._mound_flow_clock
+        if not _flares:
+            return []
+        _prof = self._mound_profile
+        if _prof is None:
+            return [f for f in _flares
+                    if f["end"] > _clock
+                    and f["y"] + (0.8 + 5.0 * (f["end"] - _clock)) * 0.5
+                    >= min(self._mound_top_at(f["x"]),
+                           self._mound_top_at(f["x"] - 1.0 - 12.5 * (f["end"] - _clock)),
+                           self._mound_top_at(f["x"] + 1.0 + 12.5 * (f["end"] - _clock)))]
+        _apex = self._mound_apex()
+        if _apex <= 0.0:
+            return [f for f in _flares
+                    if f["end"] > _clock
+                    and f["y"] + (0.8 + 5.0 * (f["end"] - _clock)) * 0.5
+                    >= min(self._mound_top_at(f["x"]),
+                           self._mound_top_at(f["x"] - 1.0 - 12.5 * (f["end"] - _clock)),
+                           self._mound_top_at(f["x"] + 1.0 + 12.5 * (f["end"] - _clock)))]
+        _live = []
+        _spans = []
+        _cx = self._cx
+        _bot = self._lower_sand_bot
+        _dxs = []
+        for f in _flares:
+            _span = f["end"] - _clock
+            if _span <= 0.0:
+                continue
+            _live.append(f)
+            _spans.append(_span)
+            _x = f["x"]
+            _dxs.append(_x - _cx)
+            _dxs.append((_x - 1.0 - 12.5 * _span) - _cx)
+            _dxs.append((_x + 1.0 + 12.5 * _span) - _cx)
+        _kept = []
+        if not _live:
+            return _kept
+        _hs = None
+        if _perf_native is not None:
+            _hs = _perf_native.mound_contact_many(_prof, _dxs, _apex, _bot)
+        if _hs is None:
+            _ch = _prof.contact_uncached
+            _hs = [_bot + _ch(_dx, _apex) for _dx in _dxs]
+        _j = 0
+        for _f, _span in zip(_live, _spans):
+            _a = _hs[_j]
+            _b = _hs[_j + 1]
+            _c = _hs[_j + 2]
+            _j += 3
+            _m = _a if _a < _b else _b
+            if _c < _m:
+                _m = _c
+            if _f["y"] + (0.8 + 5.0 * _span) * 0.5 >= _m:
+                _kept.append(_f)
+        return _kept
+
     def update_particles(self, dt, flow_dt=None):
         if not self._geom_ready:
             return
@@ -5694,6 +6257,8 @@ class HourglassWidget(Widget):
             self._sand_active = True
         cx = self._cx
         mound_top = self.get_mound_top_y()
+        if _PROF_MARK:
+            _PROF_MARK("setup_contact")
         now = time.perf_counter()
         neck_w = self.neck_w
         ow = self._ow
@@ -5717,9 +6282,18 @@ class HourglassWidget(Widget):
         glass_scale = self._R_inner / B13_REFERENCE_RADIUS
         flow_clock = self.elapsed + self._stream_settle_age if b13 else self.elapsed
         # For B13 the initial charge already reaches the lip.
-        sprite_pitch=stream_pitch(self._R_inner,SAND_MATERIAL_COARSE,self._taper['t_in'])
+        _spk = (getattr(self, "_geom_generation", 0), SAND_MATERIAL_COARSE)
+        _spc = getattr(self, "_sprite_pitch_cache", None)
+        if _spc is not None and _spc[0] == _spk:
+            sprite_pitch = _spc[1]
+        else:
+            sprite_pitch = stream_pitch(self._R_inner, SAND_MATERIAL_COARSE,
+                                        self._taper['t_in'])
+            self._sprite_pitch_cache = (_spk, sprite_pitch)
         self._spawn_from = self.pn          # 没走 spawn 分支时也不能留旧值
         _pm = _PROF_MARK                    # 区间打点(默认 None ⇒ 一次局部读 + 一次判空)
+        if _pm:
+            _pm("setup_misc")
         if _pm:
             _pm("phys_setup")               # 帧首 → 各 property / 常量就绪
         # ⚠️ 本帧步长必须在这里铺满, **不能**在帧尾存"上一帧的 dt"。
@@ -5738,6 +6312,8 @@ class HourglassWidget(Widget):
             #    (`_spawn_bg_splashes` 在飞溅循环**之后**追加 ⇒ 它们本帧不被积分,
             #     下一帧自然落进这次铺的 `dt`。)
             self.sdt[:self._sn] = effect_dt
+        if _PROF_MARK:
+            _PROF_MARK("setup_dt")
 
         start, end, _reserve = self._transfer_timing()
         previous = max(0.0, flow_clock - dt)
@@ -5782,6 +6358,8 @@ class HourglassWidget(Widget):
             self._spawn_from = self.pn
             # 一次把本帧要生的量预留够, 不在循环里反复扩容。
             self._p_grow(self.pn + spawn_count + 2)
+            if _pm:
+                _pm("spawn_cohorts")
             # 出生带按剩余沙量渐变，保持随机采样次序一致。
             _released_frac = self._released_fraction_at(emit_end)
             _tail = min(1.0, max(0.0, (1.0 - _released_frac) / max(1e-6, FLOW_TAIL_SPAN)))
@@ -5800,10 +6378,11 @@ class HourglassWidget(Widget):
                 _band = min(_band, FLOW_TAIL_GAP_NARROW
                             + (1.0 - FLOW_TAIL_GAP_NARROW) * _tail_gap)
             _tail = min(_tail, _tail_gap)
-            source_clip = source_half_width(self._taper['t_in'],sprite_pitch)*_band
+            _src_half = source_half_width(self._taper['t_in'],sprite_pitch)
+            source_clip = _src_half*_band
             # Keep the previous size/ink decisions and random consumption;
             # only the sprite's final horizontal birth position is remapped.
-            x_clip = max(0.0,(source_half_width(self._taper['t_in'],sprite_pitch)-1.0)*_band)
+            x_clip = max(0.0,(_src_half-1.0)*_band)
             sprite_birth = getattr(self, "_short_flow_context", None) is not None
             exit_boost = self._neck_release[1] - 47.5 if sprite_birth else 0.
             # 🔴 **2026-10-13: 叠一条"覆盖率闸"** —— 见 `_stream_ink_cover_q`。
@@ -5815,6 +6394,12 @@ class HourglassWidget(Widget):
             _taper = 1.0 + (FLOW_TAIL_TAPER - 1.0) * (1.0 - _tail)
             # 出生带向内留出半个绘制线宽，使外缘贴合出口。
             spread_until = transit.age_at(2. * B13_REFERENCE_RADIUS) if getattr(transit, "slip_spread", 0.) else 0.
+            if _pm:
+                _pm("spawn_pre")
+            _rnd = random.random
+            _tau = math.tau
+            _pi = math.pi
+            _t_in = self._taper["t_in"]
             for spawn_index in range(spawn_count):
                 if b13:
                     birth, mass, edge_mass = cohorts[spawn_index]
@@ -5826,21 +6411,21 @@ class HourglassWidget(Widget):
                     else:
                         birth = emit_end - remaining_budget
                     birth = max(emit_start, min(emit_end, birth))
-                x_off = random.uniform(-x_clip, x_clip)
-                vy0 = -random.uniform(35, 60) * motion_scale
+                x_off = -x_clip + (x_clip - (-x_clip)) * _rnd()
+                vy0 = -(35 + (60 - 35) * _rnd()) * motion_scale
                 # 后续字段沿用既有抽取顺序; 窄颈时 size 短路, 不抽额外随机数。
-                phase = random.uniform(0, math.tau)
-                amp = random.uniform(0.4, 1.0)
+                phase = 0.0 + _tau * _rnd()
+                amp = 0.4 + (1.0 - 0.4) * _rnd()
                 if _taper != 1.0:
                     # 逐颗抖动指数(0.7~1.3 倍) ⇒ 收尾不是一条固定曲线, 每次都不一样
                     _p = _taper * (0.7 + 0.6 * amp)
                     _u = x_off / max(1e-9,x_clip)
                     x_off = x_clip * math.copysign(abs(_u) ** _p, _u)
-                is_light = random.random() < 0.10
+                is_light = _rnd() < 0.10
                 # 🔴 **2026-10-12(2.86): 末段压线宽** —— 见 `_stream_ink_q`。
                 #    阈值乘 `_ink_q`(1⇒0.85 = 逐位旧行为; 0⇒恒 1px)。**同一次抽取, 只换阈值**
                 #    ⇒ 随机数流一字不动(本项目的硬规矩)。
-                size = (2 if random.random() < 0.85 * _ink_q else 1) if x_clip >= 3.0 else 1
+                size = (2 if _rnd() < 0.85 * _ink_q else 1) if x_clip >= 3.0 else 1
                 if sprite_birth:
                     # Keep the original two RNG draws, but avoid independent
                     # edge gaps and the large speed spread that scrambles a
@@ -5878,7 +6463,9 @@ class HourglassWidget(Widget):
                     left = transit.tail_distance(birth)
                     if left < transit.tip:
                         x_off *= math.sqrt(.08 + .92 * max(0., left / transit.tip))
-                trail_time = random.uniform(0.018, 0.032)
+                trail_time = 0.018 + (0.032 - 0.018) * _rnd()
+                if _pm:
+                    _pm("spawn_rand")
                 i = self.pn
                 self.px[i] = cx + x_off
                 self.pxo[i] = x_off
@@ -5901,6 +6488,8 @@ class HourglassWidget(Widget):
                 self.pdt[i] = max(0.0, flow_clock - birth)
                 self.pbt[i] = birth
                 self.pbm[i] = motion_scale
+                if _pm:
+                    _pm("spawn_fields")
                 if b13:
                     _lane = x_off / self._taper["t_in"]
                     _jitter = phase / math.pi - 1.
@@ -5914,6 +6503,8 @@ class HourglassWidget(Widget):
                     else:
                         self.py[i], self.pvy[i] = transit.motion(
                             0., _lane, _jitter, gen_y, glass_scale, birth=birth)
+                    if _pm:
+                        _pm("spawn_motion")
                 elif final_emission and spawn_index == spawn_count - 1:
                     self.pvy[i] = -(35.0 + exit_boost) * motion_scale
                 if self._sand_resized and not b13:
@@ -5924,6 +6515,8 @@ class HourglassWidget(Widget):
                 self.pmass[i] = mass
                 self.pquiet[i] = 0.
                 self.pn = i + 1
+                if _pm:
+                    _pm("spawn_tail")
                 if b13 and birth >= transit.tip_start and transit.tail_distance(birth) < 2. * transit.tip:
                     # The final loose slices share one physical lane each.
                     # Sample contact effects on the original clock so splitting
@@ -5941,12 +6534,14 @@ class HourglassWidget(Widget):
                                                 self._sand_released == 0. and spawn_index == 0)
             if b13:
                 self._last_release_time = max(self._last_release_time, emit_end)
-                self._sand_released = self._released_fraction_at(emit_end)
+                self._sand_released = _released_frac
             elif spawn_count:
                 self._sand_released += self._sand_pending
                 self._sand_pending = 0.0
             if final_emission:
                 self.particle_acc = 0.0
+            if _pm:
+                _pm("spawn_loop")
 
         if _pm:
             _pm("phys_spawn")               # `pdt/sdt` 铺满 + 本帧生成循环
@@ -6023,49 +6618,53 @@ class HourglassWidget(Widget):
             # 随机数仍留在 Python, 命中事件按下标升序回放。
             pn = self.pn
             if pn:
-                consts = {
-                    "g": g, "g_abs": g_abs, "mound_top": mound_top,
-                    "contact_ceiling":contact_ceiling,
-                    "kill_inset": KILL_INSET,
-                    "shrink_ramp": shrink_ramp,
-                    "gen_y": gen_y, "lower_cut": lower_cut,
-                    "lower_top": lower_top, "lower_center": lower_center,
-                    "tube_lim": tube_lim, "Ri2": Ri2, "lower_bot": lower_bot,
-                    "source_speed": source_speed,
-                    "shrink_min": shrink_min,
-                    # ★ 把**饱和阈值**也交给向量化路径(2026-10-07)。标量路径早就在
-                    #   `below_tube >= b_sat + SAT_GUARD` 时短路成 `FLOW_SHRINK_MIN`
-                    #   (省两次 sqrt), 而向量化路径**一直在对全部粒子算两次 `np.power`**
-                    #   —— 两条路径对同一件事不一致, 而且 15s 稳态实测 **99.9% 的粒子已在
-                    #   饱和区** ⇒ 那两次 power 几乎全是白算(`np.power` 比逐元素加乘贵一个量级)。
-                    "shrink_sat": b_sat + SAT_GUARD,
-                    "source_speed_squared": source_speed_squared,
-                    "cx": cx, "peak_offset": peak_offset,
-                    "curve": (_cx_arr, _cy_arr, _c_x0, _c_scale, _c_n1),
-                    "sprite_pitch":sprite_pitch,
-                }
+                _curve = (_cx_arr, _cy_arr, _c_x0, _c_scale, _c_n1)
+                _quiet = None
+                _motion = None
                 if b13:
                     if pn < _NUMPY_MIN:
-                        consts["quiet"] = self.pquiet[:pn]
-                    _motion = None
+                        _quiet = self.pquiet[:pn]
                     if _perf_native is not None:
                         _motion = _perf_native.flow_motion(
                             self, transit, flow_clock, self._taper["t_in"],
                             gen_y, glass_scale, pn)
-                    if _motion is not None:
-                        consts["b13_motion"] = _motion
-                    else:
-                        consts["b13_motion"] = transit.motion(
+                    if _motion is None:
+                        _motion = transit.motion(
                             flow_clock - self.pbt[:pn], self.pxo[:pn] / self._taper["t_in"],
                             self.pwp[:pn] / math.pi - 1., gen_y, glass_scale,
                             birth=self.pbt[:pn], bulk=self.pquiet[:pn] == 2.)
                 _stepped = None
                 if _perf_native is not None:
-                    _stepped = _perf_native.particle_step(
-                        self, pn, consts, consts.get("b13_motion"))
+                    _stepped = _perf_native.particle_step_fast(
+                        self, pn, g, g_abs, mound_top, contact_ceiling,
+                        KILL_INSET, shrink_ramp, gen_y, lower_cut, lower_top,
+                        lower_center, tube_lim, Ri2, lower_bot, source_speed,
+                        shrink_min, b_sat + SAT_GUARD, source_speed_squared,
+                        cx, peak_offset, sprite_pitch, _curve, _quiet,
+                        _motion if b13 else None)
                 if _stepped is not None:
                     hit_idx, hit_dt, peak_offset = _stepped
                 else:
+                    consts = {
+                        "g": g, "g_abs": g_abs, "mound_top": mound_top,
+                        "contact_ceiling":contact_ceiling,
+                        "kill_inset": KILL_INSET,
+                        "shrink_ramp": shrink_ramp,
+                        "gen_y": gen_y, "lower_cut": lower_cut,
+                        "lower_top": lower_top, "lower_center": lower_center,
+                        "tube_lim": tube_lim, "Ri2": Ri2, "lower_bot": lower_bot,
+                        "source_speed": source_speed,
+                        "shrink_min": shrink_min,
+                        "shrink_sat": b_sat + SAT_GUARD,
+                        "source_speed_squared": source_speed_squared,
+                        "cx": cx, "peak_offset": peak_offset,
+                        "curve": _curve,
+                        "sprite_pitch":sprite_pitch,
+                    }
+                    if b13:
+                        if _quiet is not None:
+                            consts["quiet"] = _quiet
+                        consts["b13_motion"] = _motion
                     hit_idx, hit_dt, peak_offset = _flow_numpy.step(
                         self.px, self.py, self.pvy, self.pxo, self.pwp, self.pwa,
                         self.psz, self.pdt, pn, consts)
@@ -6238,7 +6837,9 @@ class HourglassWidget(Widget):
             self._mound_shape_cache = self._mound_curve_cache = None
             if not b13:
                 break
-            self._sync_mound_frame()
+            if not (getattr(self, "_mound_sync_saturated", False)
+                    and self._sand_landed <= 0.86):
+                self._sync_mound_frame()
             if not grains_landed or not self._settle_covered_cohorts():
                 break
         # 本帧物理到此结束, 把数组摊成渲染层读的 list 快照(顺带让 dict 缓存失效)。
@@ -6302,15 +6903,19 @@ class HourglassWidget(Widget):
             _pm("phys_splash")
         if self.running or (b13 and self._completion_triggered and self.pn):
             self._spawn_bg_splashes(dt)
+        if _pm:
+            _pm("bg_spawn")
 
         # A fast-growing pile can bury a live flash. Both render paths consume
         # this list; retain only flashes whose actual rectangle still peeks out.
-        self.flares = [f for f in self.flares
-                       if f["end"] > self._mound_flow_clock
-                       and f["y"] + (0.8 + 5.0 * (f["end"] - self._mound_flow_clock)) * 0.5
-                       >= min(self._mound_top_at(f["x"]),
-                              self._mound_top_at(f["x"] - 1.0 - 12.5 * (f["end"] - self._mound_flow_clock)),
-                              self._mound_top_at(f["x"] + 1.0 + 12.5 * (f["end"] - self._mound_flow_clock)))]
+        self.flares = (self._filter_flares_batch()
+                       if getattr(self, "_filter_flares_batch", None) is not None
+                       else [f for f in self.flares
+                             if f["end"] > self._mound_flow_clock
+                             and f["y"] + (0.8 + 5.0 * (f["end"] - self._mound_flow_clock)) * 0.5
+                             >= min(self._mound_top_at(f["x"]),
+                                    self._mound_top_at(f["x"] - 1.0 - 12.5 * (f["end"] - self._mound_flow_clock)),
+                                    self._mound_top_at(f["x"] + 1.0 + 12.5 * (f["end"] - self._mound_flow_clock)))])
 
         new_dusts = []
         for d in self.dusts:
@@ -6324,6 +6929,8 @@ class HourglassWidget(Widget):
                 continue
             new_dusts.append(d)
         self.dusts = new_dusts
+        if _pm:
+            _pm("phys_tail")
 
     # ---------- 点击沙漏球 = 开始/暂停 ----------
 
@@ -6487,6 +7094,7 @@ class HourglassWidget(Widget):
     def _bind_surface_colours(self):
         self._mound_band_color.rgb = self._upper_band_color.rgb = self.sand_light
         self._splash_color.rgb = self._dust_color.rgb = self.sand_light
+        self._splash_white = False
         for (index, _size), (_group, color, _pool) in self._stream_pools.items():
             color.rgb = self._hilite_color if index < 0 else self._flow_table[index]
         self._render_colors = (self.sand_base, self.sand_dark, self.sand_light)
@@ -6722,6 +7330,11 @@ class HourglassWidget(Widget):
         两个限制: d ≤ 0.25×当前沙层厚, b ≤ 0.8×该高度的半弦宽。
         ⚠️ 两端 sstep 包络 ⇒ **满球和空球都自动收敛成平面**(那是正确的: 满球没有自由表面)。
         """
+        gen = getattr(self, "_geom_generation", 0)
+        cached = getattr(self, "_funnel_cache", None)
+        if (cached is not None and cached[0] == gen and cached[1] == p
+                and cached[2] == height):
+            return cached[3]
         D = 2.0 * self._R_inner
         # ⚠️ 半宽基准是 **C = 参考自由面可见全宽 = 2 × 半弦宽**, 不是直径。
         #    dingbu2.md §3 明确: "b 是浅坑半宽; 完整作用宽度是 2b, 不是 b"。
@@ -6737,7 +7350,10 @@ class HourglassWidget(Widget):
         sink = 1.0 / (1.0 + 8.0 * from_mouth * from_mouth)
         d = UPPER_FUNNEL_DEPTH * D * s1 * s2 * (0.75 + 0.25 * sink)
         b = UPPER_FUNNEL_WIDTH * (2.0 * half_chord)
-        return min(d, UPPER_FUNNEL_MAXH * height), min(b, UPPER_FUNNEL_MAXB * half_chord)
+        value = (min(d, UPPER_FUNNEL_MAXH * height),
+                 min(b, UPPER_FUNNEL_MAXB * half_chord))
+        self._funnel_cache = (gen, p, height, value)
+        return value
 
     def _upper_rough_now(self):
         """**本帧**的上球粗糙数组(随时间平滑演化)。每帧只算一次, 全部调用方共用一份。
@@ -6749,6 +7365,7 @@ class HourglassWidget(Widget):
         """
         frames = getattr(self, "_upper_rough_frames", None)
         if not frames:
+            self._upper_rough_peak = None
             return getattr(self, "_upper_rough", None)
         t = self._supply_elapsed
         if getattr(self, "_upper_rough_cache_t", None) == t:
@@ -6756,10 +7373,24 @@ class HourglassWidget(Widget):
         nf = len(frames)
         period = UPPER_ROUGH_PERIOD if UPPER_ROUGH_PERIOD > 0 else 1.0
         ph = (t / period) % 1.0 * nf
+        if _np is not None and _perf_native is not None:
+            f_np = getattr(self, "_upper_rough_frames_np", None)
+            out_np = getattr(self, "_upper_rough_out", None)
+            peak_np = getattr(self, "_upper_rough_peak_arr", None)
+            if peak_np is None:
+                peak_np = self._upper_rough_peak_arr = _np.empty(1, dtype=_np.float64)
+            if (f_np is not None and out_np is not None
+                    and f_np.shape == (nf, len(frames[0]))
+                    and _perf_native.rough_blend_peak(f_np, ph, out_np, peak_np)):
+                self._upper_rough_peak = float(peak_np[0])
+                self._upper_rough_cache = out_np
+                self._upper_rough_cache_t = t
+                return out_np
         k = int(ph) % nf
         f = ph - int(ph)
         a, b = frames[k], frames[(k + 1) % nf]
         out = [a[i] + (b[i] - a[i]) * f for i in range(len(a))]
+        self._upper_rough_peak = max(out) if out else None
         self._upper_rough_cache = out
         self._upper_rough_cache_t = t
         return out
@@ -6779,7 +7410,7 @@ class HourglassWidget(Widget):
         """
         if arr is None:
             arr = self._upper_rough_now()
-        if not arr or index >= len(arr):
+        if arr is None or len(arr) == 0 or index >= len(arr):
             return 0.0
         # 🔴 **包络每帧只算一次**(2026-10-06 性能)。`env` 只跟 `height` 走, 而一帧里
         #    `height` 是同一个值 —— 原来却按**每个节点**各算一遍(实测 `_draw_upper_shape`
@@ -6804,16 +7435,23 @@ class HourglassWidget(Widget):
         换来的是不必在这里重算一遍弦宽(少一处和 `_draw_upper_shape` 走样的机会)。
         """
         arr = self._upper_rough_now()
-        if not arr:
+        if arr is None or len(arr) == 0:
             return 0.0
         Ri = self._R_inner
         if Ri <= 0:
             return 0.0
-        q = min(1.0, max(0.0, height / (2.0 * Ri)))
-        env = _smoothstep(0.0, 0.015, q) * (1.0 - _smoothstep(0.97, 1.0, q))
+        if height != self._upper_env_h:
+            q = min(1.0, max(0.0, height / (2.0 * Ri)))
+            self._upper_env = (_smoothstep(0.0, 0.015, q)
+                               * (1.0 - _smoothstep(0.97, 1.0, q)))
+            self._upper_env_h = height
+        env = self._upper_env
         if env <= 0.0:
             return 0.0
-        return max(0.0, max(arr) * env)
+        peak = getattr(self, "_upper_rough_peak", None)
+        if peak is None:
+            peak = float(arr.max()) if _np is not None and isinstance(arr, _np.ndarray) else max(arr)
+        return max(0.0, peak * env)
 
     def _upper_columns(self):
         # Only layout changes can move these bounds. Keep the original
@@ -6853,7 +7491,7 @@ class HourglassWidget(Widget):
             else:
                 drops = [0.] * len(cols)
         walls = self._upper_wall_weights
-        nr = len(rough) if rough else 0
+        nr = 0 if rough is None else len(rough)
         area = deriv = 0.
         for i, (_, floor, roof, weight) in enumerate(cols):
             y = level - drops[i]
@@ -6911,7 +7549,7 @@ class HourglassWidget(Widget):
                 hi = a
         return 0.5 * (lo + hi)
 
-    def _upper_level_for(self, upper_height):
+    def _upper_level_for(self, upper_height, upper_frac=None):
         """本帧上球沙面的 **level**(绝对, 离球内底) —— 含漏斗的体积补偿。
 
         无漏斗时直接返回平顶高度(`_upper_sand_height_px` 的结果); 有漏斗时解一次面积方程,
@@ -6930,7 +7568,8 @@ class HourglassWidget(Widget):
                 and _old[1] == upper_height and _old[2] == self.duration):
             return self._upper_level_val
         _key = (_elapsed, upper_height, self.duration)
-        p = 1.0 - self._upper_sand_fraction()
+        p = 1.0 - (self._upper_sand_fraction() if upper_frac is None
+                   else upper_frac)
         d, b = self._upper_funnel_params(p, upper_height)
         if d <= 0.0 or upper_height <= 0.0:
             val = upper_height
@@ -6967,7 +7606,35 @@ class HourglassWidget(Widget):
         #    |x|=b 处值 0 且斜率非 0(不再 C1), 但 b 已到或超过可见半弦, 那一点在沙体外或被球壁裁掉。
         return d * u if u > 0.0 else 0.0
 
-    def _draw_surface_markers(self, upper_height, h_mound):
+    def _restore_marker_lines_fallback(self, batch):
+        """Switch back to the per-Line marker pool if the batch path fails."""
+        self._marker_lines_batch = None
+        idx = None
+        try:
+            kids = list(self.canvas.children)
+            idx = kids.index(batch.context)
+            self.canvas.remove(batch.context)
+        except Exception:
+            idx = None
+        group = self._surface_marker_group
+        pool = self._surface_marker_pool
+        if not pool:
+            for _i in range(SURFACE_MARKERS_UP + SURFACE_MARKERS_LOW):
+                _c = Color(*(tuple(self.sand_base) + (0.0,)))
+                _l = Line(points=[], width=1)
+                group.add(_c)
+                group.add(_l)
+                pool.append((_c, _l))
+        try:
+            if idx is not None:
+                self.canvas.insert(idx, group)
+            else:
+                self.canvas.add(group)
+        except Exception:
+            pass
+
+    def _draw_surface_markers(self, upper_height, h_mound, upper_lvl=None,
+                              upper_frac=None):
         """§5 表层滑动标记 —— 让**静态**轮廓读起来像在流沙(专家 dingbu.md §5)。
 
         纯视觉: 不参与计时与沙量统计, **不减少原有下落颗粒**。
@@ -6984,10 +7651,14 @@ class HourglassWidget(Widget):
         #    与 docstring 自相矛盾, 且把用户点名要的"流沙感"在暂停(最高频交互)时整个关掉。
         #    (r7-3号 实测 5/5 次暂停复现; 本地复现: 标记 20→0, 恢复后位置逐点相同 ⇒ 闸门纯多余)
         #    空/满态靠几何自然隐藏: 满球 half_chord=0、漏完 free_surface 全假 —— 不需要它兜。
+        _mbatch = getattr(self, "_marker_lines_batch", None)
         if self._mound_profile is None:
-            for _c, ln in pool:
-                if ln.points:
-                    ln.points = []
+            if _mbatch is not None:
+                _mbatch.clear()
+            else:
+                for _c, ln in pool:
+                    if ln.points:
+                        ln.points = []
             self._surface_marker_n = 0
             return
         Ri = self._R_inner
@@ -7014,7 +7685,8 @@ class HourglassWidget(Widget):
             jits = self._surface_marker_jits = tuple(
                 ((k * 0.6180339887) % 1.0 - 0.5) * SURFACE_MARKER_JITTER
                 for k in range(count))
-        pool_len = len(pool)
+        pool_len = (len(pool) if pool else
+                    SURFACE_MARKERS_UP + SURFACE_MARKERS_LOW)
         cx = self._cx
         sqrt = math.sqrt
         hypot = math.hypot
@@ -7023,11 +7695,55 @@ class HourglassWidget(Widget):
         m_size = SURFACE_MARKER_SIZE
         m_size_big = SURFACE_MARKER_SIZE_BIG
 
+        if _perf_native is not None:
+            if _mbatch is not None:
+                n_used = _perf_native.markers(
+                    self, upper_height, h_mound, color_base, color_light,
+                    phase_base, jits, pool_len,
+                    SURFACE_MARKERS_UP, SURFACE_MARKERS_LOW,
+                    MOUND_SHAPE_NODES, SURFACE_MARKER_UP_START,
+                    SURFACE_MARKER_INSET, SURFACE_MARKER_SIZE,
+                    SURFACE_MARKER_SIZE_BIG, SURFACE_MARKER_ALPHA,
+                    _mbatch.ptr, upper_lvl, upper_frac)
+                if n_used is not None:
+                    _mbatch.flush()
+                    self._surface_marker_n = n_used
+                    return
+                self._restore_marker_lines_fallback(_mbatch)
+                _mbatch = None
+                pool = self._surface_marker_pool
+                pool_len = len(pool)
+            fast_markers = _perf_native.markers(
+                self, upper_height, h_mound, color_base, color_light,
+                phase_base, jits, pool_len,
+                SURFACE_MARKERS_UP, SURFACE_MARKERS_LOW,
+                MOUND_SHAPE_NODES, SURFACE_MARKER_UP_START,
+                SURFACE_MARKER_INSET, SURFACE_MARKER_SIZE,
+                SURFACE_MARKER_SIZE_BIG, SURFACE_MARKER_ALPHA,
+                upper_lvl=upper_lvl, upper_frac=upper_frac)
+            if fast_markers is not None:
+                vals, n_used = fast_markers
+                for i in range(n_used):
+                    k = i * 8
+                    col, ln = pool[i]
+                    col.rgba = (vals[k + 4], vals[k + 5],
+                                vals[k + 6], vals[k + 7])
+                    ln.points = [vals[k], vals[k + 1],
+                                 vals[k + 2], vals[k + 3]]
+                for _c, ln in pool[n_used:]:
+                    if ln.points:
+                        ln.points = []
+                self._surface_marker_n = n_used
+                return
+
         # ---- 上球: 从两侧朝中心滑(漏斗内) ----
         if upper_height > 0.0 and SURFACE_MARKERS_UP > 0:
-            p = 1.0 - self._upper_sand_fraction()
+            _uf = (self._upper_sand_fraction() if upper_frac is None
+                   else upper_frac)
+            p = 1.0 - _uf
             d, b = self._upper_funnel_params(p, upper_height)
-            lvl = self._upper_level_for(upper_height)
+            lvl = (self._upper_level_for(upper_height, _uf) if upper_lvl is None
+                   else upper_lvl)
             level = self._upper_sand_bot + lvl
             # ⚠️ 半弦宽必须按**实际沙面高度 lvl** 算, 不是平顶等效高度 upper_height ——
             #    满球时 lvl = 2R ⇒ 半弦 = 0 ⇒ 标记路径缩成一点。而判据原先是
@@ -7073,7 +7789,8 @@ class HourglassWidget(Widget):
                 else:
                     _drop0 = _dm = _dp = 0.0
                 _rough = (_rough_arr[_ri] * _env * _walls[_ri]
-                          if (_rough_arr and _ri < len(_rough_arr) and _env > 0.0) else 0.0)
+                          if (_rough_arr is not None and len(_rough_arr) > 0
+                              and _ri < len(_rough_arr) and _env > 0.0) else 0.0)
                 y = level - _drop0 + _rough
                 _sl = (_dm - _dp) / (2.0 * _h)
                 if n_used < pool_len:
@@ -7240,7 +7957,7 @@ class HourglassWidget(Widget):
                 ln.points = []
         self._surface_marker_n = n_used
 
-    def _draw_upper_shape(self, upper_height):
+    def _draw_upper_shape(self, upper_height, upper_lvl=None, upper_frac=None):
         """上球沙面的 carve + 亮带 —— 专家 dingbu.md §4 的绘制部分。
 
         节点 = 该高度弦上的 65 个等距 x(与下球控制点同一套口径); 只在该弦范围内出四边形,
@@ -7254,23 +7971,30 @@ class HourglassWidget(Widget):
             band.clear()
             carve.flush()
             band.flush()
-            self._upper_band_color.a = 0.0
+            if getattr(self, "_upper_band_alpha", None) != 0.0:
+                self._upper_band_alpha = 0.0
+                self._upper_band_color.a = 0.0
             return
-        p = 1.0 - self._upper_sand_fraction()
+        _uf = (self._upper_sand_fraction() if upper_frac is None
+               else upper_frac)
+        p = 1.0 - _uf
         d, b = self._upper_funnel_params(p, upper_height)
         cx = self._cx
         Ri = self._R_inner
         # ⚠️ 不是 upper_height 而是**解出来的 level**: 漏斗扣掉的面积要抬回来(体积守恒)
-        level = self._upper_sand_bot + self._upper_level_for(upper_height)
+        level = self._upper_sand_bot + (self._upper_level_for(upper_height, _uf)
+                                        if upper_lvl is None else upper_lvl)
         top = self._upper_sand_bot + 2.0 * Ri + MOUND_CREST_MARGIN
         n = MOUND_SHAPE_NODES - 1
-        step = 2.0 * Ri / n
         half_chord = math.sqrt(max(0.0, Ri * Ri - (Ri - upper_height) ** 2))
         # 与下球亮带同样的"薄→淡出 / 贴顶→收掉"处理
         fade = min(1.0, max(0.0, upper_height / SAND_SURFACE_FADE))
         apex_fade = min(1.0, max(0.0, (upper_height - (2.0 * Ri - SAND_BAND_APEX_FADE))
                                  / SAND_BAND_APEX_FADE))
-        self._upper_band_color.a = SAND_SURFACE_ALPHA * fade * (1.0 - apex_fade)
+        _ua = SAND_SURFACE_ALPHA * fade * (1.0 - apex_fade)
+        if getattr(self, "_upper_band_alpha", None) != _ua:
+            self._upper_band_alpha = _ua
+            self._upper_band_color.a = _ua
         band_w = min(SAND_SURFACE_BAND, upper_height)
         # 🔴 **两端必须补到精确的弦端点**(2026-10-06 用户实测: 「跟容器壁交接的那个地方
         #   经常有**粘滞现象**, 导致有一些**奇怪的形状**」)。
@@ -7281,7 +8005,7 @@ class HourglassWidget(Widget):
         #   补上精确端点后沙面**一路画到壁**; 端点复用相邻节点的粗糙值(它本来就随空间慢变)。
         _rough_arr = self._upper_rough_now()
         _walls = self._upper_wall_weights
-        _nr = len(_rough_arr) if _rough_arr else 0
+        _nr = 0 if _rough_arr is None else len(_rough_arr)
         if Ri > 0.:
             _q = min(1., max(0., upper_height / (2.0 * Ri)))
             _env = _smoothstep(0., .015, _q) * (1. - _smoothstep(.97, 1., _q))
@@ -7294,6 +8018,7 @@ class HourglassWidget(Widget):
                 carve.flush()
                 band.flush()
                 return
+        step = 2.0 * Ri / n
         xs = []
         for i in range(n + 1):
             dx = -Ri + step * i
@@ -7372,8 +8097,16 @@ class HourglassWidget(Widget):
             #    管不到这里 —— 这里要的是"锥顶接近颈部"这个条件。
             _gap = (2.0 * self._neck_y - self._taper["y_bot"]) - (self._lower_sand_bot + apex)
             _mb *= min(1.0, max(0.0, _gap / SAND_BAND_NECK_FADE))
-        self._mound_band_color.a = _mb
-        strength = self._mound_flow_strength() if flow is not None else 0.0
+        if getattr(self, "_mound_band_alpha", None) != _mb:
+            self._mound_band_alpha = _mb
+            self._mound_band_color.a = _mb
+        if flow is not None and self._last_impact_clock is not None:
+            _cfc = self._mound_flow_clock
+            _on = _smoothstep(0.0, 0.08, _cfc - self._first_impact_clock)
+            _tl = 1.0 - _smoothstep(0.0, 0.2, _cfc - self._last_impact_clock)
+            strength = _on * _tl
+        else:
+            strength = 0.0
         flow_diameter = self._contact_flow_diameter()
         if _perf_native is not None:
             _fixed = self._mound_knots_fixed()
@@ -7566,7 +8299,7 @@ class HourglassWidget(Widget):
             # 颈部每段轮廓用一个带独立 UV 的四边形。
             self._neck_quads = _QuadBand(
                 self._neck_quad_capacity(),
-                texture=neck_tex)
+                texture=neck_tex, packed=True)
             self._neck_solid_color = Color(1, 1, 1, 1) if material else Color(*self.sand_base)
             self._neck_solid_rect = Rectangle(size=(0, 0), texture=neck_tex)
             # 沙柱下段(孔口往上 transition 那段): 直接画不透明的沙色矩形。
@@ -7587,7 +8320,7 @@ class HourglassWidget(Widget):
                                          else Color(*self.sand_base))
                 self._neck_free_band = _QuadBand(
                     NECK_TAPER_SEGS + NECK_FREE_EXTRA_SEGS + NECK_FRONT_SEGS + 1,
-                    texture=neck_tex)
+                    texture=neck_tex, explicit_bind=True)
             if NECK_FREE_ONTOP:
                 # 提到最上层: 先摘下来, 再按序追加到画布末尾。
                 # ⚠️ **不能吞异常** —— 第一版就是 try/except pass, 结果 `remove` 全失败、
@@ -7618,13 +8351,26 @@ class HourglassWidget(Widget):
         self._surface_marker_n = 0
         self._surface_marker_pool = []
         self._surface_marker_group = InstructionGroup()
-        self.canvas.add(self._surface_marker_group)
-        for _i in range(SURFACE_MARKERS_UP + SURFACE_MARKERS_LOW):
-            _c = Color(*(tuple(self.sand_base) + (0.0,)))
-            _l = Line(points=[], width=1)
-            self._surface_marker_group.add(_c)
-            self._surface_marker_group.add(_l)
-            self._surface_marker_pool.append((_c, _l))
+        self._marker_lines_batch = None
+        if (os.environ.get("HG_MARKER_LINES", "1") != "0"
+                and _perf_native is not None
+                and getattr(_perf_native, "marker_vertices_ready", lambda: False)()):
+            try:
+                batch = _MarkerLinesBatch(
+                    SURFACE_MARKERS_UP + SURFACE_MARKERS_LOW)
+                self.canvas.add(batch.context)
+                self._marker_lines_batch = batch
+            except Exception as exc:
+                print("marker line batch unavailable (%s); keeping Line pool" % exc)
+                self._marker_lines_batch = None
+        if self._marker_lines_batch is None:
+            self.canvas.add(self._surface_marker_group)
+            for _i in range(SURFACE_MARKERS_UP + SURFACE_MARKERS_LOW):
+                _c = Color(*(tuple(self.sand_base) + (0.0,)))
+                _l = Line(points=[], width=1)
+                self._surface_marker_group.add(_c)
+                self._surface_marker_group.add(_l)
+                self._surface_marker_pool.append((_c, _l))
         # 平色或着色器回退时仍需颈部颗粒池，材质路径可以跳过分配。
         self._neck_grain_pool = []
         self._neck_grain_count = 0
@@ -7649,21 +8395,28 @@ class HourglassWidget(Widget):
         # 新生散粒可被主沙流遮挡; 离开流束后自然显露, 不在接触核心直接剔除。
         self._splash_group = InstructionGroup()
         self._splash_color = Color(*self.sand_light)
+        self._splash_white = False
+        self._upper_band_alpha = None
+        self._mound_band_alpha = None
+        self._contact_grain_rgb = None
         self._splash_group.add(self._splash_color)
         self.canvas.add(self._splash_group)
         self._splash_rects = []
 
         # 同色同线宽共用一条 Color 指令,且不再排序/改变物理粒子列表。
+        # b13 Mesh 渲染器接管时这些空组什么都不画,却仍被每帧遍历; 仅在
+        # 回退到 line_pool 时由 b13_stream 按原位置补建。
         self._stream_pools = {}
-        # 高光在普通粒子之后绘制,避免被密集的主体完全盖住。
-        for index in list(range(len(self._color_table))) + [-1]:
-            for size in (1, 2):
-                group = InstructionGroup()
-                color = Color(*(self._hilite_color if index < 0
-                                else self._flow_table[index]))
-                group.add(color)
-                self.canvas.add(group)
-                self._stream_pools[index, size] = (group, color, [])
+        if not getattr(self, "_stream_gpu_build", False):
+            # 高光在普通粒子之后绘制,避免被密集的主体完全盖住。
+            for index in list(range(len(self._color_table))) + [-1]:
+                for size in (1, 2):
+                    group = InstructionGroup()
+                    color = Color(*(self._hilite_color if index < 0
+                                    else self._flow_table[index]))
+                    group.add(color)
+                    self.canvas.add(group)
+                    self._stream_pools[index, size] = (group, color, [])
         self._stream_buckets = {key: [] for key in self._stream_pools}
         # ★ 纹理渲染器在跑时只建**下标数组**桶(见 `_stream_np_only`), 省掉
         #   `tolist()` -> 渲染器再 `np.asarray()` 的往返(峰值 2750 个整数)。
@@ -7818,6 +8571,9 @@ class HourglassWidget(Widget):
             self._redraw_scene(False)
 
     def _redraw_scene(self, early_stream):
+        _pm = _PROF_MARK
+        if _pm:
+            _pm("rd_start")
         remaining = self.get_remaining()
         # 材质缓存键覆盖沙体的三个颜色。
         colors = (self.sand_base, self.sand_dark, self.sand_light)
@@ -7846,6 +8602,8 @@ class HourglassWidget(Widget):
                 self._neck_solid_color.rgb = self._neck_fade_color.rgb = self.sand_base
             self._bind_surface_colours()
 
+        if _pm:
+            _pm("rd_colors")
         h_mound = self._mound_height_px()
         if early_stream:
             # Rasterization needs the current contact surface. Canvas order
@@ -7853,13 +8611,15 @@ class HourglassWidget(Widget):
             self._draw_mound_shape(h_mound)
             self._draw_stream()
         upper_height = self._upper_sand_height_px()
+        _upper_frac = self._upper_sand_fraction()
         # ⚠️ 高度每帧在变, **UV 不能跟着归一化**: 基准永远是完整纹理的四角,
         # 只按 h/直径 截取 —— 否则沙越少纹理越扁, 读起来像橡皮(见 crop_tex_coords)。
         diameter = 2 * self._R_inner
         full_uv = None if self._sand_material is None else self._sand_material.tex_coords
         # ⚠️ 沙面被面积求解**抬高**了 `lift`(最多 ~1.4px) ⇒ 矩形顶必须跟着抬,
         #    否则抬起来那一条露在矩形外面, 成一条玻璃缝(2026-10-05 自查出的回归)。
-        _up_lift = max(0.0, self._upper_level_for(upper_height) - upper_height)
+        _upper_lvl = self._upper_level_for(upper_height, _upper_frac)
+        _up_lift = max(0.0, _upper_lvl - upper_height)
         # ⚠️ **同一个坑的第二处, 2026-10-06 补**: 画出来的沙面是
         #    `level − drop(dx) + rough(i)`(`_draw_upper_shape`), 而矩形顶只到 `level`
         #    ⇒ 凡 `rough(i) > drop(dx)` 的节点, 沙面线**连同它那条 3px 亮带**一起跑到
@@ -7877,17 +8637,30 @@ class HourglassWidget(Widget):
         mound_draw = (self._mound_draw_top() - self._lower_sand_bot) if h_mound > 0 else 0.0
         if NECK_MOUND_OFF:      # 消融: 判"行468以下那一列"是不是下球沙体矩形画的
             mound_draw = 0.0
+        if _pm:
+            _pm("rd_rectprep")
+        _lower_key = None
         for index, ((_color, rect), height) in enumerate(
                 zip(self._sand_chords, (up_draw, mound_draw))):
-            rect.size = (2. * self._lower_radius if index == 1 else diameter, height)
-            if full_uv is not None:
-                # 上球: 高度会变 ⇒ 按高度截 UV(颗粒尺度恒定)
-                # 下球: 固定 D×D ⇒ 整张 UV(专家 §2.5 的"固定完整 UV")
-                rect.tex_coords = (full_uv if index == 1
-                                   else crop_tex_coords(full_uv, height / diameter))
+            if index == 1:
+                size = (2. * self._lower_radius, height)
+                _lower_key = (rect, size, full_uv)
+                if getattr(self, "_lower_rect_key", None) != _lower_key:
+                    rect.size = size
+                    if full_uv is not None:
+                        rect.tex_coords = full_uv
+                    self._lower_rect_key = _lower_key
+            else:
+                rect.size = (diameter, height)
+                if full_uv is not None:
+                    # 上球: 高度会变 ⇒ 按高度截 UV(颗粒尺度恒定)
+                    # 下球: 固定 D×D ⇒ 整张 UV(专家 §2.5 的"固定完整 UV")
+                    rect.tex_coords = crop_tex_coords(full_uv, height / diameter)
         # 亮带分别沿上下沙面的实际轮廓绘制。
+        if _pm:
+            _pm("rd_rects")
         if not NECK_MISC_OFF:                               # 消融: 行466-523 到底谁画的
-            self._draw_surface_markers(upper_height, h_mound)   # §5 表层滑动标记
+            self._draw_surface_markers(upper_height, h_mound, _upper_lvl, _upper_frac)   # §5 表层滑动标记
         if NECK_ABL5_OFF:
             # 🔴 干净消融(五项一起): 上球沙体矩形 / 上球 carve+band / contact grains /
             #    splash+dust+flare 三组 / 表层标记。**只跳过更新是空转, 必须清图形。**
@@ -7915,7 +8688,11 @@ class HourglassWidget(Widget):
             for _c, _ln in self._surface_marker_pool:
                 if _ln.points:
                     _ln.points = []
-        self._draw_upper_shape(upper_height)     # §4 上球漏斗(纯减去: 矩形/UV 不动)
+        if _pm:
+            _pm("rd_markers")
+        self._draw_upper_shape(upper_height, _upper_lvl, _upper_frac)     # §4 上球漏斗(纯减去: 矩形/UV 不动)
+        if _pm:
+            _pm("rd_upper")
         if NECK_MOUNDSHAPE_OFF:
             # 真清空(不是跳过): 跳过会让指令留在画布上继续画上一帧
             for _b in (self._mound_carve, self._mound_band):
@@ -7923,8 +8700,12 @@ class HourglassWidget(Widget):
                     _b.clear(); _b.flush()
         elif not early_stream:
             self._draw_mound_shape(h_mound)
+        if _pm:
+            _pm("rd_mound")
         # The shared surface, not an independent completion timer, owns the neck.
-        side = self._neck_sand_side()
+        side = self._neck_sand_side(upper_height, _upper_lvl, _upper_frac)
+        if _pm:
+            _pm("rd_side")
         # 🔴 **消融(2026-10-10)**: 标记文件 `<app>/neckquads` ⇒ 把颈部沙柱四边形整条清空。
         #    目的只有一个 —— **判出"颈部可见的那一列到底是谁画的"**。这轮在这一点上错过两回:
         #    先按"它走着色器"去调 `lighting`/`uv`, 量到"没反应"; 又按"它在 context 里"去解释
@@ -7977,10 +8758,7 @@ class HourglassWidget(Widget):
         #    tex_coords 就是按沙体高度截纹理 ⇒ 图案随沙体伸缩、随沙往下流)。
         #    `直径/沙体高` ≥ 1: 满球时 =1(与旧观感一致), 越空越大(图案越压向颈口)。
         #    上限 3.0 防退化(沙体高→0 时不必无限压缩; 那时上球本来也快空了)。
-        try:
-            _up_h = float(self._upper_sand_height_px())
-        except Exception:
-            _up_h = 0.0
+        _up_h = float(upper_height)
         # ⚠️ **2026-10-12(2.91): 这一项现在只服务"冻钟"那条 A/B 臂。**
         #    出货默认 `HG_UP_SCROLL = −1`(钟在跑 = 1.244 的路) ⇒ `up_static = 0`
         #    ⇒ 着色器**根本不读** `sand_up_scale` ⇒ 运动改由 `−velocity·fract(sand_clock)`
@@ -8014,7 +8792,7 @@ class HourglassWidget(Widget):
                 free_ramp = 0.0
         transition = min(inlet - outlet, max(8, self._taper["t_in"] * 0.7))
         draining_tip = bool(FLOW_RENDERER == "b13" and side and side[0][0] < self._taper["t_in"]
-                            and self._upper_sand_fraction() <= 0.)
+                            and _upper_frac <= 0.)
         connected = bool(side and not draining_tip and side[-1][1] <= outlet + 1e-6)
         if connected:
             transition = min(transition, max(0.0, side[0][1] - outlet))
@@ -8028,66 +8806,80 @@ class HourglassWidget(Widget):
         # 🔴 **2026-10-10: 默认不分流** —— 出口以下跟着主带一起走同一个 GPU 着色器
         #    (`NECK_OUT_SPLIT` 见 `_build_dynamic_canvas` 的注释)。
         fband = (getattr(self, "_neck_free_band", None) if NECK_OUT_SPLIT else None)
+        if _pm:
+            _pm("rd_neckprep")
 
         fn = len(fband) if fband is not None else 0
         fi = 0
 
-        def _emit(band, idx, x0, y0, x1, y1):
-            pts = [self._cx - x0, y0, self._cx + x0, y0,
-                   self._cx + x1, y1, self._cx - x1, y1]
-            if neck_uv_scale is not None:
-                su = neck_uv_scale
-                vb = NECK_UV_ANCHOR + (self._upper_sand_bot - y0) * su
-                vt = NECK_UV_ANCHOR + (self._upper_sand_bot - y1) * su
-                band.set_uv(idx, pts, (0.5 - x0 * su, vb, 0.5 + x0 * su, vb,
-                                       0.5 + x1 * su, vt, 0.5 - x1 * su, vt))
-            else:
-                band.set(idx, pts)
+        quads_done = False
+        if (_perf_native is not None and fband is None and not NECK_QUADS_OFF
+                and not (connected and not NECK_JOIN)):
+            if _perf_native.neck_quads(self, quads, side, self._cx,
+                                       neck_uv_scale, NECK_UV_ANCHOR,
+                                       self._upper_sand_bot):
+                quads.flush()
+                quads_done = True
 
-        for i in range(len(quads)):
-            if i < len(side) - 1:
-                (x0, y0), (x1, y1) = side[i], side[i + 1]
-                if connected and not NECK_JOIN:
-                    # 🔴 2026-10-09: 这段 clip 的管辖区**只有 `[outlet, fade_top]`**
-                    #    (那一段由两片**不透明**矩形画, 且矩形建在四边形**之后**、
-                    #    画在它上面 ⇒ 放开这里不会双重曝光, 面板 1号 已实测)。
-                    #    开了 `NECK_JOIN` 之后沙柱要往下延伸, 而延伸段正好落在
-                    #    `y0 <= fade_top` 那一侧 —— 第一版没放开这里, 画面上**一点没变**。
-                    #    (这条 clip 的来历见 `NECK_REDESIGN.md`: 当年"出口硬线"的产物。)
-                    if y0 <= fade_top:
-                        quads.zero(i)
+        if not quads_done:
+            def _emit(band, idx, x0, y0, x1, y1):
+                pts = [self._cx - x0, y0, self._cx + x0, y0,
+                       self._cx + x1, y1, self._cx - x1, y1]
+                if neck_uv_scale is not None:
+                    su = neck_uv_scale
+                    vb = NECK_UV_ANCHOR + (self._upper_sand_bot - y0) * su
+                    vt = NECK_UV_ANCHOR + (self._upper_sand_bot - y1) * su
+                    band.set_uv(idx, pts, (0.5 - x0 * su, vb, 0.5 + x0 * su, vb,
+                                           0.5 + x1 * su, vt, 0.5 - x1 * su, vt))
+                else:
+                    band.set(idx, pts)
+
+            for i in range(len(quads)):
+                if i < len(side) - 1:
+                    (x0, y0), (x1, y1) = side[i], side[i + 1]
+                    if connected and not NECK_JOIN:
+                        # 🔴 2026-10-09: 这段 clip 的管辖区**只有 `[outlet, fade_top]`**
+                        #    (那一段由两片**不透明**矩形画, 且矩形建在四边形**之后**、
+                        #    画在它上面 ⇒ 放开这里不会双重曝光, 面板 1号 已实测)。
+                        #    开了 `NECK_JOIN` 之后沙柱要往下延伸, 而延伸段正好落在
+                        #    `y0 <= fade_top` 那一侧 —— 第一版没放开这里, 画面上**一点没变**。
+                        #    (这条 clip 的来历见 `NECK_REDESIGN.md`: 当年"出口硬线"的产物。)
+                        if y0 <= fade_top:
+                            quads.zero(i)
+                            continue
+                        if y1 < fade_top:
+                            y1 = fade_top
+                            x1 = self._neck_width_at(y1)
+                    if fband is not None and y1 < outlet - 1e-6:
+                        # 这条落在出口以下(或跨过出口) ⇒ 归 `fband`。
+                        if y0 > outlet + 1e-6:
+                            _xc = (x0 + (x1 - x0) * (y0 - outlet) / (y0 - y1) if draining_tip
+                                   else self._neck_width_at(outlet))
+                            _emit(quads, i, x0, y0, _xc, outlet)
+                            _emit(fband, fi, _xc, outlet, x1, y1)
+                        else:
+                            quads.zero(i)
+                            _emit(fband, fi, x0, y0, x1, y1)
+                        fi += 1
                         continue
-                    if y1 < fade_top:
-                        y1 = fade_top
-                        x1 = self._neck_width_at(y1)
-                if fband is not None and y1 < outlet - 1e-6:
-                    # 这条落在出口以下(或跨过出口) ⇒ 归 `fband`。
-                    if y0 > outlet + 1e-6:
-                        _xc = (x0 + (x1 - x0) * (y0 - outlet) / (y0 - y1) if draining_tip
-                               else self._neck_width_at(outlet))
-                        _emit(quads, i, x0, y0, _xc, outlet)
-                        _emit(fband, fi, _xc, outlet, x1, y1)
-                    else:
-                        quads.zero(i)
-                        _emit(fband, fi, x0, y0, x1, y1)
-                    fi += 1
-                    continue
-                _emit(quads, i, x0, y0, x1, y1)
-            else:
-                quads.zero(i)
-        if NECK_FREE_OFF and fband is not None:
-            # 消融: 只清"自由段带"(真清空, 不是把段挪回主带)
-            # ⚠️ `fband` 在不分流(默认)或材质关的路径上是 `None` ⇒ 必须短路,
-            #    否则 `fband.clear()` 直接 AttributeError(2026-10-10 查出的潜在崩溃)。
-            for _k in range(fn):
+                    _emit(quads, i, x0, y0, x1, y1)
+                else:
+                    quads.zero(i)
+            if NECK_FREE_OFF and fband is not None:
+                # 消融: 只清"自由段带"(真清空, 不是把段挪回主带)
+                # ⚠️ `fband` 在不分流(默认)或材质关的路径上是 `None` ⇒ 必须短路,
+                #    否则 `fband.clear()` 直接 AttributeError(2026-10-10 查出的潜在崩溃)。
+                for _k in range(fn):
+                    fband.zero(_k)
+                fi = fn
+                fband.clear(); fband.flush()
+            for _k in range(fi, fn):
                 fband.zero(_k)
-            fi = fn
-            fband.clear(); fband.flush()
-        for _k in range(fi, fn):
-            fband.zero(_k)
-        if fband is not None:
-            fband.flush()
-        quads.flush()
+            if fband is not None:
+                fband.flush()
+            quads.flush()
+        if _pm:
+            _pm("rd_quadsfill")
         if connected:
             pos = (self._cx - self._taper["t_in"], outlet)
             size = (2 * self._taper["t_in"], transition)
@@ -8108,11 +8900,18 @@ class HourglassWidget(Widget):
         else:
             self._neck_solid_rect.size = self._neck_fade_rect.size = (0, 0)
 
+        if _pm:
+            _pm("rd_quads")
         if not NECK_MISC_OFF:
-            self._project_stream_contact()
+            if not self._gpu_stream_particles():
+                self._project_stream_contact()
             self._draw_contact_grains()
+        if _pm:
+            _pm("rd_contact")
         if not early_stream:
             self._draw_stream()
+        if _pm:
+            _pm("rd_stream")
         if (self._mat_over_rect is None and NECK_MAT_OVER
                 and self._sand_material is not None):
             # 🔴 **惰性创建**: 必须在**画布建完之后**再加, 否则会被 `_stream_pools`
@@ -8175,7 +8974,7 @@ class HourglassWidget(Widget):
                     from grain_style import B13_REFERENCE_RADIUS, B13_TEXTURE_SPEED
                     hot = self._hot_b13_constants = (B13_REFERENCE_RADIUS, B13_TEXTURE_SPEED)
                 B13_REFERENCE_RADIUS, B13_TEXTURE_SPEED = hot
-                reservoir, transport = self._reservoir_flow_state(upper_height)
+                reservoir, transport = self._reservoir_flow_state(upper_height, _upper_lvl, _upper_frac)
                 # The legacy material controls use 50 canvas pixels per clock second.
                 material_speed = B13_TEXTURE_SPEED * self._R_inner / (50. * B13_REFERENCE_RADIUS)
             flow_caches = getattr(self, "_sand_flow_uniform_cache", None)
@@ -8234,11 +9033,17 @@ class HourglassWidget(Widget):
                 and self._sand_flow_contexts and self._sand_material is not None):
             # 材质路径下把提亮层也画上 —— 见 `NECK_GRAINS_IN_MATERIAL` 的注释与消融数据。
             self._draw_neck_grains(side)
+        if _pm:
+            _pm("rd_material")
         self._draw_splashes()
+        if _pm:
+            _pm("rd_splashes")
         self._draw_flares(self._mound_flow_clock)
         self._sync_rects(self._dust_group, self._dust_rects, self.dusts, dp(1.2))
         self._bore_color.a = 1 if remaining <= 0.001 else 0
         self._update_pause_overlay()
+        if _pm:
+            _pm("rd_tail")
 
     def _draw_splashes(self):
         # Preserve the physical grains and hide only their buried drawing area.
@@ -8257,6 +9062,16 @@ class HourglassWidget(Widget):
         if self._sn and self._mound_carve is not None and getattr(self, '_taper', None):
             outlet = 2*self._neck_y-self._taper['y_bot']
             contact = (self._cx,self._taper['t_in'],outlet-self.get_mound_top_y())
+
+        _batch = getattr(self, "_splash_batch", None)
+        if (_batch is not None and self._sn > 0 and self._mound_carve is not None
+                and getattr(getattr(self, "_b13_mesh", None), "native_splashes", False)):
+            if not getattr(self, "_splash_white", False):
+                self._splash_color.rgba = (1.0, 1.0, 1.0, 1.0)
+                self._splash_white = True
+            if _batch.update_direct(self, self._mound_carve._v, draw_scale,
+                                    SAND_MATERIAL_GRAIN, contact):
+                return
 
         # Keep the original painter order and upload contract, including hidden slots.
         prepared = None
@@ -8282,7 +9097,9 @@ class HourglassWidget(Widget):
                 self.sgd,self.shh,self._mound_carve._v if self._mound_carve is not None else [],
                 self._lower_sand_bot,self.sand_base,self.sand_light,SAND_MATERIAL_GRAIN,
                 contact=contact,svxs=getattr(self,'svx',None),surface=surface)
-        self._splash_color.rgba=(1.0,1.0,1.0,1.0)
+        if not getattr(self, "_splash_white", False):
+            self._splash_color.rgba=(1.0,1.0,1.0,1.0)
+            self._splash_white=True
         _batch = getattr(self, "_splash_batch", None)
         if _batch is None:
             if getattr(self,"_splash_tint_group",None) is not self._splash_group:
@@ -8316,8 +9133,13 @@ class HourglassWidget(Widget):
         if not hasattr(self, "_pause_color"):
             return
         paused = not self.running and 0 < self.elapsed < self.duration
-        self._pause_color.a = 0.55 if paused and not self._settings_preview else 0
-        self._pause_rect.size = self.size if self._pause_color.a else (0, 0)
+        a = 0.55 if paused and not self._settings_preview else 0
+        size = self.size if a else (0, 0)
+        key = (a, size, self._pause_color, self._pause_rect)
+        if getattr(self, "_pause_overlay_key", None) != key:
+            self._pause_overlay_key = key
+            self._pause_color.a = a
+            self._pause_rect.size = size
 
     def _draw_flares(self, now):
         """触底闪光 —— **原路: 每颗一条 `Color` + 一条 `Rectangle`**。
@@ -8587,7 +9409,10 @@ class HourglassWidget(Widget):
         outlet = 2.0 * self._neck_y - self._taper["y_bot"]
         diameter = 2.0 * getattr(self, "_lower_radius", self._R_inner)
         uv_height = self._mound_draw_top() - self._lower_sand_bot
-        self._contact_grain_color.rgb = (1, 1, 1) if self._sand_material else self.sand_base
+        _cg_rgb = (1, 1, 1) if self._sand_material else self.sand_base
+        if getattr(self, "_contact_grain_rgb", None) != _cg_rgb:
+            self._contact_grain_color.rgb = _cg_rgb
+            self._contact_grain_rgb = _cg_rgb
         _native = globals().get("_perf_native")
         if _native is not None:
             if _native.contact_quads(
@@ -9424,6 +10249,13 @@ class HourglassApp(App):
         global _LAYER
         _LAYER = layer
         layer.apply_orientation()
+        if os.environ.get("HG_UI_CACHE", "1") != "0":
+            try:
+                from ui_strip_cache import UIStripCache
+                self._ui_strip_cache = UIStripCache(self, self.hourglass)
+                self.hourglass._ui_strip_cache = self._ui_strip_cache
+            except Exception as exc:
+                print("ui strip cache init failed: %r" % (exc,))
 
         # 运行时方向守卫(只 android): 启动 1s 抢一次 + 常驻 0.7s 重申; 窗口变化由 _frame 立即跟手
         if platform == "android":
@@ -10306,9 +11138,15 @@ class HourglassApp(App):
 
     def update_time(self, remaining_sec, duration):
         if self.hourglass._opening_requested and self._benchmark_active():
-            self.time_label.text = f"正在准备{_fmt_duration(duration)}档"
+            text = f"正在准备{_fmt_duration(duration)}档"
         else:
-            self.time_label.text = _fmt_countdown_pair(remaining_sec, duration)
+            text = _fmt_countdown_pair(remaining_sec, duration)
+        label = self.time_label
+        if (getattr(self, "_last_time_text", None) != text
+                or getattr(self, "_last_time_label", None) is not label):
+            self._last_time_text = text
+            self._last_time_label = label
+            label.text = text
 
     def completion_popup_allowed(self, duration):
         """完成提示弹不弹: 基准测试期间不弹; 周期 < COMPLETION_POPUP_MIN 也不弹。"""

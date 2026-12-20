@@ -12,6 +12,8 @@ extern double sqrt(double);
 extern double log1p(double);
 extern double expm1(double);
 
+#include "shaloufast_math.h"
+
 static double ribbon_ramp_integral(double x)
 {
     double x2 = x * x;
@@ -36,11 +38,17 @@ static double volume_scalar(double depth, const double *depth_tab,
         return length_tab[n - 1] + (depth - max_depth) * area_last;
     double x = depth > 0.0 ? depth : 0.0;
     if (x >= max_depth) return length_tab[n - 1];
-    int lo = 0, hi = n - 1;
-    while (lo + 1 < hi) {
-        int mid = (lo + hi) >> 1;
-        if (depth_tab[mid] <= x) lo = mid;
-        else hi = mid;
+    int lo;
+    if (n >= 3) {
+        double step = (depth_tab[n - 1] - depth_tab[0]) / (double)(n - 1);
+        double q = (x - depth_tab[0]) / step;
+        lo = (int)q;
+        if (lo < 0) lo = 0;
+        else if (lo > n - 2) lo = n - 2;
+        while (lo + 1 < n - 1 && depth_tab[lo + 1] <= x) ++lo;
+        while (lo > 0 && depth_tab[lo] > x) --lo;
+    } else {
+        lo = 0;
     }
     if (lo >= n - 1) return length_tab[n - 1];
     double a = depth_tab[lo], b = depth_tab[lo + 1];
@@ -136,7 +144,7 @@ static inline double ribbon_core_width(double depth)
 {
     double z = depth > 0. ? depth : 0.;
     double vr = 88.0 / sqrt(88.0 * 88.0 + 2.0 * 380.0 * z);
-    return 0.64 + 0.36 * pow(vr, 0.58);
+    return 0.64 + 0.36 * sf_pow_pos(vr, 0.58);
 }
 
 static inline double ribbon_clamp(double x, double lo, double hi)
@@ -268,4 +276,24 @@ EXPORT int shalou_ribbon_profile(
         out_lip_u[i] = lip_u;
     }
     return 1;
+}
+
+
+/* Two-argument packed entry: d[0..9] scalars, p[0..10] pointers. */
+EXPORT int shalou_ribbon_profile_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_ribbon_profile(
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1],
+        (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (const double *)(unsigned long long)p[4],
+        (int)d[8], d[9],
+        (double *)(unsigned long long)p[5],
+        (double *)(unsigned long long)p[6],
+        (double *)(unsigned long long)p[7],
+        (double *)(unsigned long long)p[8],
+        (double *)(unsigned long long)p[9],
+        (double *)(unsigned long long)p[10]);
 }

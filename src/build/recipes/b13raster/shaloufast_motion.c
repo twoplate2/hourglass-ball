@@ -11,6 +11,14 @@ extern double sqrt(double);
 extern double log1p(double);
 extern double expm1(double);
 
+#include "shaloufast_math.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SF_INLINE static inline __attribute__((always_inline))
+#else
+#define SF_INLINE static inline
+#endif
+
 typedef struct {
     double flow_end, fd_a, fd_b;
     double total, taper, tip, tip_scale, stretch;
@@ -33,31 +41,31 @@ static void motion_unpack(const double *in, FlowParams *p)
     p->v_end = in[26]; p->tv0 = in[27]; p->tg = in[28]; p->lane_factor = in[29];
 }
 
-static double ramp(double x) { return x * x * (3.0 - 2.0 * x); }
+SF_INLINE double ramp(double x) { return x * x * (3.0 - 2.0 * x); }
 
-static double ramp_integral(double x)
+SF_INLINE double ramp_integral(double x)
 {
-    return pow(x, 3.0) * (1.0 - 0.5 * x);
+    return (x * x * x) * (1.0 - 0.5 * x);
 }
 
 static double head_charge(double z)
 {
     const double k = 760.0 / (88.0 * 88.0);
     double u = log1p(k * z);
-    double kz = pow(0.64, 2.0) * z;
+    double kz = (0.64 * 0.64) * z;
     double t1 = 0.4608 * expm1(0.71 * u) / (0.71 * k);
     double t2 = 0.1296 * expm1(0.42 * u) / (0.42 * k);
     return kz + t1 + t2;
 }
 
-static double core_width(double depth)
+SF_INLINE double core_width(double depth)
 {
     double z = depth > 0. ? depth : 0.;
     double vr = 88.0 / sqrt(88.0 * 88.0 + 2.0 * 380.0 * z);
-    return 0.64 + 0.36 * pow(vr, 0.58);
+    return 0.64 + 0.36 * sf_pow_pos(vr, 0.58);
 }
 
-static double interp_tab(double x, const double *src, const double *dst, int n)
+SF_INLINE double interp_tab(double x, const double *src, const double *dst, int n)
 {
     if (x <= src[0]) return dst[0];
     if (x >= src[n - 1]) return dst[n - 1];
@@ -71,7 +79,7 @@ static double interp_tab(double x, const double *src, const double *dst, int n)
     return dst[lo] + (dst[lo + 1] - dst[lo]) * ((x - a) / (b - a));
 }
 
-static double volume_vec(double depth, const double *depth_tab,
+SF_INLINE double volume_vec(double depth, const double *depth_tab,
                          const double *length_tab, int n, double area_last)
 {
     double x = depth > 0. ? depth : 0.;
@@ -81,21 +89,64 @@ static double volume_vec(double depth, const double *depth_tab,
     return v;
 }
 
-static double position_vec(double length, const double *volume_tab,
+#define SF_LUT_BINS 4096
+static const double *sf_lut_src = 0;
+static int sf_lut_n = 0;
+static double sf_lut_lo = 0.0, sf_lut_hi = 0.0, sf_lut_scale = 0.0;
+static int sf_lut[SF_LUT_BINS + 1];
+
+static void sf_lut_build(const double *src, int n)
+{
+    if (sf_lut_src == src && sf_lut_n == n
+            && sf_lut_lo == src[0] && sf_lut_hi == src[n - 1])
+        return;
+    double lo = src[0], hi = src[n - 1];
+    double step = (hi - lo) / (double)SF_LUT_BINS;
+    int i = 0;
+    for (int k = 0; k <= SF_LUT_BINS; ++k) {
+        double target = lo + step * (double)k;
+        while (i + 1 < n && src[i + 1] <= target) ++i;
+        sf_lut[k] = i;
+    }
+    sf_lut_src = src;
+    sf_lut_n = n;
+    sf_lut_lo = lo;
+    sf_lut_hi = hi;
+    sf_lut_scale = hi > lo ? (double)SF_LUT_BINS / (hi - lo) : 0.0;
+}
+
+SF_INLINE double interp_tab_lut(double x, const double *src, const double *dst, int n)
+{
+    if (x <= src[0]) return dst[0];
+    if (x >= src[n - 1]) return dst[n - 1];
+    if (sf_lut_src != src || sf_lut_n != n
+            || sf_lut_hi != src[n - 1] || sf_lut_lo != src[0])
+        sf_lut_build(src, n);
+    double bx = (x - sf_lut_lo) * sf_lut_scale;
+    int b = (int)bx;
+    if (b < 0) b = 0;
+    else if (b >= SF_LUT_BINS) b = SF_LUT_BINS - 1;
+    int lo = sf_lut[b];
+    while (lo + 1 < n && src[lo + 1] <= x) ++lo;
+    double a = src[lo], c = src[lo + 1];
+    return dst[lo] + (dst[lo + 1] - dst[lo]) * ((x - a) / (c - a));
+}
+
+SF_INLINE double position_vec(double length, const double *volume_tab,
                            const double *depth_tab, int n, double area_last)
 {
-    double v = interp_tab(length > 0. ? length : 0., volume_tab, depth_tab, n);
+    double v = interp_tab_lut(length > 0. ? length : 0., volume_tab, depth_tab, n);
     if (length > volume_tab[n - 1])
         v = depth_tab[n - 1] + (length - volume_tab[n - 1]) / area_last;
     return v;
 }
 
-static double free_depth(const FlowParams *p, double age)
+SF_INLINE double free_depth(const FlowParams *p, double age)
 {
     return age * (p->fd_a + .5 * p->fd_b * age);
 }
 
-static double coordinate(const FlowParams *p, double t,
+SF_INLINE double coordinate(const FlowParams *p, double t,
     const double *depth_tab, const double *length_tab, int n, double area_last)
 {
     if (t < p->start) {
@@ -121,7 +172,7 @@ static double coordinate(const FlowParams *p, double t,
         if (p->reserve_length) {
             double phase = 1. - (p->tip_start - t) / p->drain_span;
             double u = phase < 0. ? 0. : (phase > 1. ? 1. : phase);
-            length += p->reserve_length * pow(u, 3.0) * (10. + u * (6. * u - 15.));
+            length += p->reserve_length * (u * u * u) * (10. + u * (6. * u - 15.));
         }
         return length;
     }
@@ -135,7 +186,7 @@ static double coordinate(const FlowParams *p, double t,
                                  depth_tab, length_tab, n, area_last) / p->stretch;
 }
 
-static double tail_distance(const FlowParams *p, double t,
+static inline double tail_distance(const FlowParams *p, double t,
     const double *depth_tab, const double *length_tab, int n, double area_last)
 {
     if (t >= p->flow_end)
@@ -155,13 +206,14 @@ static double rate_at(const FlowParams *p, double t,
         double depth = age * (p->tv0 + 0.5 * p->tg * age);
         double speed = p->tv0 + p->tg * age;
         double w = core_width(depth);
-        return speed * pow(w, 2.0) / p->stretch;
+        return speed * (w * w) / p->stretch;
     }
     if (t <= p->flat_end) {
         double u = (t - p->start) / p->rise;
         if (u > 1.) u = 1.;
+        double q = 1. - u;
         return p->v_start + (p->peak - p->v_start) * ramp(u)
-               + p->acc * p->rise * u * pow(1. - u, 2.0);
+               + p->acc * p->rise * u * (q * q);
     }
     if (t >= p->flow_end) return p->v_end;
     double speed;
@@ -178,7 +230,7 @@ static double rate_at(const FlowParams *p, double t,
         double phase = 1. - (p->tip_start - t) / p->drain_span;
         double u = phase < 0. ? 0. : (phase > 1. ? 1. : phase);
         double q = u * (1. - u);
-        speed += 30. * p->reserve_length / p->drain_span * pow(q, 2.0);
+        speed += 30. * p->reserve_length / p->drain_span * (q * q);
     }
     return speed;
 }
@@ -190,7 +242,7 @@ static double full_tip_rate(const FlowParams *p, double t, double tail_gravity,
         double age = t - p->flow_end;
         double speed = p->v_end * p->tip_scale * p->stretch + tail_gravity * age;
         double w = core_width(free_depth(p, age));
-        return speed * pow(w, 2.0) / p->stretch;
+        return speed * (w * w) / p->stretch;
     }
     double dist = tail_distance(p, t, depth_tab, length_tab, n, area_last);
     double min_dist = p->tip / p->tip_scale;
@@ -199,7 +251,7 @@ static double full_tip_rate(const FlowParams *p, double t, double tail_gravity,
     return r * (factor > 1. ? factor : 1.);
 }
 
-static void travel(double length, double lane, double jitter, const FlowParams *p,
+SF_INLINE void travel(double length, double lane, double jitter, const FlowParams *p,
     const double *volume_tab, const double *depth_tab, int n, double area_last,
     double *depth, double *factor)
 {
@@ -208,7 +260,7 @@ static void travel(double length, double lane, double jitter, const FlowParams *
     *factor = f;
 }
 
-static int is_bulk_of(const FlowParams *p, int orig_bulk, double birth, int tail_mode,
+SF_INLINE int is_bulk_of(const FlowParams *p, int orig_bulk, double birth, int tail_mode,
     const double *depth_tab, const double *length_tab, int n, double area_last)
 {
     int bulk = orig_bulk != 0;
@@ -220,7 +272,7 @@ static int is_bulk_of(const FlowParams *p, int orig_bulk, double birth, int tail
     return bulk;
 }
 
-static void motion_core(const FlowParams *par, double tail_gravity, int is_bulk,
+SF_INLINE void motion_core(const FlowParams *par, double tail_gravity, int is_bulk,
     double age, double lane, double jitter, double birth,
     int const_now, double now0, int scalar_fast,
     double coord_now0, double rate_now0,
@@ -253,13 +305,13 @@ static void motion_core(const FlowParams *par, double tail_gravity, int is_bulk,
         double loose = 1. - remaining / par->tip;
         if (loose < 0.) loose = 0.;
         if (loose > 1.) loose = 1.;
-        double spread = 1. + .14 * loose * pow(jitter, 2.0);
+        double spread = 1. + .14 * loose * (jitter * jitter);
         travel(distance * spread, lane, jitter, par, length_tab, depth_tab, tab_n,
                area_last, &depth, &factor);
         factor = factor * spread;
     }
     double w = core_width(depth);
-    double speed = speed_now * factor / pow(w, 2.0);
+    double speed = speed_now * factor / (w * w);
     *oy = outlet - scale * depth;
     *ov = -scale * speed;
 }
@@ -278,6 +330,7 @@ EXPORT void shalou_flow_motion(
     (void)inv_area_last;
     FlowParams par;
     motion_unpack(p_raw, &par);
+    sf_lut_build(length_tab, tab_n);
     double tail_gravity = p_raw[30];
     double max_birth = birth[0];
     for (int i = 1; i < n; ++i)
@@ -317,18 +370,20 @@ EXPORT void shalou_flow_motion(
 
 /* Direct raw particle arrays; removes the Python argument preparation too. */
 EXPORT void shalou_flow_motion_particles(
-    int n, const double *pxo, const double *pwp, const double *pbt,
-    const double *pquiet, double flow_clock, double t_in,
-    double outlet, double scale, const double *p_raw,
-    const double *depth_tab, const double *length_tab, int tab_n,
-    double area_last, double inv_area_last,
-    double *out_y, double *out_v)
+    int n, const double * restrict pxo, const double * restrict pwp,
+    const double * restrict pbt,
+    const double * restrict pquiet, double flow_clock, double t_in,
+    double outlet, double scale, const double * restrict p_raw,
+    const double * restrict depth_tab, const double * restrict length_tab,
+    int tab_n, double area_last, double inv_area_last,
+    double * restrict out_y, double * restrict out_v)
 {
     if (n <= 0) return;
     (void)inv_area_last;
     const double PI = 3.14159265358979323846;
     FlowParams par;
     motion_unpack(p_raw, &par);
+    sf_lut_build(length_tab, tab_n);
     double tail_gravity = p_raw[30];
     double max_birth = pbt[0];
     for (int i = 1; i < n; ++i)
@@ -380,6 +435,7 @@ EXPORT void shalou_flow_motion_one(
     (void)inv_area_last;
     FlowParams par;
     motion_unpack(p_raw, &par);
+    sf_lut_build(length_tab, tab_n);
     double tail_gravity = p_raw[30];
     int is_bulk = orig_bulk != 0;
     if (birth >= par.tip_start) is_bulk = 1;
@@ -397,4 +453,62 @@ EXPORT void shalou_flow_motion_one(
                 1, now, scalar_fast, coord_now, rate_now,
                 depth_tab, length_tab, tab_n, area_last, outlet, scale,
                 &out2[0], &out2[1]);
+}
+
+/* Batch material distances for _tail_packet_grains: mirrors
+ * GentleFlow.tail_distance(birth_array) with the same scalar branch per point. */
+EXPORT int shalou_tail_distance_array(
+    int n, const double *p_raw, const double *t,
+    const double *depth_tab, const double *length_tab, int tab_n,
+    double area_last, double *out)
+{
+    if (n < 0 || (n > 0 && (!p_raw || !t || !depth_tab || !length_tab || !out)))
+        return -1;
+    FlowParams par;
+    motion_unpack(p_raw, &par);
+    int after = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!(t[i] < par.flow_end)) {
+            out[i] = 0.0;
+            after = 1;
+            continue;
+        }
+        out[i] = tail_distance(&par, t[i], depth_tab, length_tab,
+                               tab_n, area_last);
+    }
+    return after;
+}
+
+
+/* Two-argument packed entry: d[0..7] scalars, p[0..8] pointers. */
+EXPORT void shalou_flow_motion_particles_packed(const double *d,
+                                                const unsigned long long *p)
+{
+    shalou_flow_motion_particles(
+        (int)d[0],
+        (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1],
+        (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        d[1], d[2], d[3], d[4],
+        (const double *)(unsigned long long)p[4],
+        (const double *)(unsigned long long)p[5],
+        (const double *)(unsigned long long)p[6],
+        (int)d[5], d[6], d[7],
+        (double *)(unsigned long long)p[7],
+        (double *)(unsigned long long)p[8]);
+}
+
+/* Two-argument packed entry: d[0..9] scalars, p[0..3] pointers. */
+EXPORT void shalou_flow_motion_one_packed(const double *d,
+                                          const unsigned long long *p)
+{
+    shalou_flow_motion_one(
+        d[0], d[1], d[2], d[3], (int)d[4],
+        (const double *)(unsigned long long)p[0],
+        d[5], d[6],
+        (const double *)(unsigned long long)p[1],
+        (const double *)(unsigned long long)p[2],
+        (int)d[7], d[8], d[9],
+        (double *)(unsigned long long)p[3]);
 }

@@ -89,10 +89,13 @@ enum { GLASS, SETTLED, REENTERED, EXPIRED };
  * Returns the number of kept splashes. */
 EXPORT int shalou_splash_update(
     int n,
-    double *sx, double *sy, double *svx, double *svy, double *sgd,
-    double *shw, double *shh, double *srest, double *sstill, double *shas,
-    double *sdt, double *stag, double *saway, double *srw, double *srh,
-    int size, const double *heights,
+    double * restrict sx, double * restrict sy, double * restrict svx,
+    double * restrict svy, double * restrict sgd,
+    double * restrict shw, double * restrict shh, double * restrict srest,
+    double * restrict sstill, double * restrict shas,
+    double * restrict sdt, double * restrict stag, double * restrict saway,
+    double * restrict srw, double * restrict srh,
+    int size, const double * restrict heights,
     double cx, double radius, double radius_squared, double inv, double bottom,
     double center, double gravity,
     double min_vx, double damp, double rest_life, double still_life,
@@ -275,9 +278,9 @@ EXPORT int shalou_splash_update(
                 sgd[j] = sgd[i]; shw[j] = hw_i; shh[j] = hh_i;
                 srest[j] = srest[i]; sstill[j] = sstill[i]; shas[j] = shas[i];
                 sdt[j] = sdt[i]; stag[j] = stag[i]; saway[j] = saway[i];
+                srw[j] = hw_i;
+                srh[j] = hh_i;
             }
-            srw[j] = hw_i;
-            srh[j] = hh_i;
             ++j;
         }
     }
@@ -285,8 +288,9 @@ EXPORT int shalou_splash_update(
 }
 
 /* 32-bin min/max x extents per y row; low/inv returned through out[0..1]. */
-EXPORT void shalou_jet_rows(int pn, const double *px, const double *py, const double *psz,
-    double high, double *left, double *right, double *out)
+EXPORT void shalou_jet_rows(int pn, const double * restrict px,
+    const double * restrict py, const double * restrict psz,
+    double high, double * restrict left, double * restrict right, double * restrict out)
 {
     if (pn <= 0) {
         out[0] = out[1] = 0.;
@@ -322,16 +326,20 @@ EXPORT void shalou_jet_rows(int pn, const double *px, const double *py, const do
  * the live particle arrays instead of taking a precomputed Jet table. */
 EXPORT int shalou_splash_update_particles(
     int n,
-    double *sx, double *sy, double *svx, double *svy, double *sgd,
-    double *shw, double *shh, double *srest, double *sstill, double *shas,
-    double *sdt, double *stag, double *saway, double *srw, double *srh,
-    int size, const double *heights,
+    double * restrict sx, double * restrict sy, double * restrict svx,
+    double * restrict svy, double * restrict sgd,
+    double * restrict shw, double * restrict shh, double * restrict srest,
+    double * restrict sstill, double * restrict shas,
+    double * restrict sdt, double * restrict stag, double * restrict saway,
+    double * restrict srw, double * restrict srh,
+    int size, const double * restrict heights,
     double cx, double radius, double radius_squared, double inv, double bottom,
     double center, double gravity,
     double min_vx, double damp, double rest_life, double still_life,
     double slope_gain,
-    int pn, const double *px, const double *py, const double *psz,
-    double high, double margin, int32_t *stats)
+    int pn, const double * restrict px, const double * restrict py,
+    const double * restrict psz,
+    double high, double margin, int32_t * restrict stats)
 {
     double left[32], right[32], out[2];
     int rows = 0;
@@ -349,4 +357,28 @@ EXPORT int shalou_splash_update_particles(
         min_vx, damp, rest_life, still_life, slope_gain,
         rows, left, right, rows ? out[0] : 0., rows ? high : 0.,
         rows ? out[1] : 0., margin, stats);
+}
+
+
+/* Two-argument packed entry: d[0..16] scalars, p[0..19] pointers. */
+EXPORT int shalou_splash_update_particles_packed(const double *d,
+                                                 const unsigned long long *p)
+{
+    return shalou_splash_update_particles(
+        (int)d[0],
+        (double *)(unsigned long long)p[0], (double *)(unsigned long long)p[1],
+        (double *)(unsigned long long)p[2], (double *)(unsigned long long)p[3],
+        (double *)(unsigned long long)p[4], (double *)(unsigned long long)p[5],
+        (double *)(unsigned long long)p[6], (double *)(unsigned long long)p[7],
+        (double *)(unsigned long long)p[8], (double *)(unsigned long long)p[9],
+        (double *)(unsigned long long)p[10], (double *)(unsigned long long)p[11],
+        (double *)(unsigned long long)p[12], (double *)(unsigned long long)p[13],
+        (double *)(unsigned long long)p[14],
+        (int)d[1], (const double *)(unsigned long long)p[15],
+        d[2], d[3], d[4], d[5], d[6], d[7], d[8],
+        d[9], d[10], d[11], d[12], d[13],
+        (int)d[14], (const double *)(unsigned long long)p[16],
+        (const double *)(unsigned long long)p[17],
+        (const double *)(unsigned long long)p[18],
+        d[15], d[16], (int32_t *)(unsigned long long)p[19]);
 }

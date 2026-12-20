@@ -11,26 +11,57 @@ extern double sqrt(double);
 extern double pow(double, double);
 extern double sin(double);
 
+/* Range-reduced odd polynomial: matches libm sin to ~1e-14 on the grain
+ * wobble arguments (|x| < 100) without a translated libm call per grain. */
+static inline double fast_sin(double x)
+{
+    const double inv_2pi = 0.15915494309189533577;
+    double k = x * inv_2pi;
+    k = (double)(long long)(k + (k >= 0.0 ? 0.5 : -0.5));
+    double r = x - k * 6.283185307179586476925286766559;
+    double sgn = 1.0;
+    if (r > 1.57079632679489661923) {
+        r = 3.14159265358979323846 - r;
+    } else if (r < -1.57079632679489661923) {
+        r = 3.14159265358979323846 + r;
+        sgn = -1.0;
+    }
+    double t = r * 0.63661977236758134308;
+    double u = t * t;
+    double g = 5.4626939528305865e-08;
+    g = -3.595710157490657e-06 + u * g;
+    g = 0.00016043905711290955 + u * g;
+    g = -0.004681753392847032 + u * g;
+    g = 0.07969262612277553 + u * g;
+    g = -0.6459640974985611 + u * g;
+    g = 1.5707963267948188 + u * g;
+    return sgn * t * g;
+}
+
 static inline double p_sub_abs(double x) { return x < 0. ? -x : x; }
 
 /* Returns the number of hits; writes hit_idx int64, hit_dt double, out[0]=peak_offset.
  * motion_y/motion_v may be null to use integrated ballistic motion. */
 EXPORT int shalou_particle_step(
     int n,
-    double *px, double *py, double *pvy,
-    const double *pxo, const double *pwp, const double *pwa,
-    const double *psz, const double *pdt,
-    int has_motion, const double *motion_y, const double *motion_v,
+    double * restrict px, double * restrict py, double * restrict pvy,
+    const double * restrict pxo, const double * restrict pwp,
+    const double * restrict pwa,
+    const double * restrict psz, const double * restrict pdt,
+    int has_motion, const double * restrict motion_y,
+    const double * restrict motion_v,
     double g, double g_abs, double mound_top, double contact_ceiling,
     double kill_inset, double shrink_ramp, double gen_y, double lower_cut,
     double lower_top, double lower_center, double tube_lim, double Ri2,
     double lower_bot, double source_speed, double shrink_min, double shrink_sat,
     double source_speed_squared, double cx, double peak_offset_in,
     double sprite_pitch,
-    int has_curve, int curve_n, const double *curve_x, const double *curve_y,
+    int has_curve, int curve_n, const double * restrict curve_x,
+    const double * restrict curve_y,
     double curve_x0, double curve_scale, double curve_n1,
-    int has_quiet, const double *quiet,
-    int64_t *hit_idx, double *hit_dt, double *out)
+    int has_quiet, const double * restrict quiet,
+    int64_t * restrict hit_idx, double * restrict hit_dt,
+    double * restrict out)
 {
     double peak_offset = peak_offset_in;
     int nhit = 0;
@@ -105,8 +136,8 @@ EXPORT int shalou_particle_step(
         } else {
             double base = source_speed_squared + 2.0 * g_abs * below;
             if (base < 1.0) base = 1.0;
-            double v_at = pow(base, 0.5);
-            target = pow(source_speed / v_at, 0.5);
+            double v_at = sqrt(base);
+            target = sqrt(source_speed / v_at);
             if (target <= shrink_min) target = shrink_min;
         }
         double body;
@@ -117,11 +148,11 @@ EXPORT int shalou_particle_step(
         }
         double shrink = y > lower_cut ? 1.0 : body;
         double x = cx + pxo[i] * shrink;
-        double wave = sin(fallen * 0.07 + pwp[i]) * pwa[i] * (1.0 - shrink * 0.4);
+        double wave = fast_sin(fallen * 0.07 + pwp[i]) * pwa[i] * (1.0 - shrink * 0.4);
         x = x + wave;
         double dy = y - lower_center;
         double r = Ri2 - dy * dy;
-        double raw_ball = r > 0.0 ? sqrt(r > 0.0 ? r : 0.0) : 0.0;
+        double raw_ball = r > 0.0 ? sqrt(r) : 0.0;
         double t = (lower_top - y) / 30.0;
         if (t > 1.0) t = 1.0;
         double lim_ball = tube_lim + (raw_ball - tube_lim) * t;
@@ -151,4 +182,35 @@ EXPORT int shalou_particle_step(
     }
     out[0] = peak_offset;
     return nhit;
+}
+
+
+/* Two-argument packed entry: d[0..27] scalars, p[0..15] pointers. */
+EXPORT int shalou_particle_step_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_particle_step(
+        (int)d[0],
+        (double *)(unsigned long long)p[0],
+        (double *)(unsigned long long)p[1],
+        (double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (const double *)(unsigned long long)p[4],
+        (const double *)(unsigned long long)p[5],
+        (const double *)(unsigned long long)p[6],
+        (const double *)(unsigned long long)p[7],
+        (int)d[21],
+        (const double *)(unsigned long long)p[8],
+        (const double *)(unsigned long long)p[9],
+        d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8],
+        d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16],
+        d[17], d[18], d[19], d[20],
+        (int)d[22], (int)d[23],
+        (const double *)(unsigned long long)p[10],
+        (const double *)(unsigned long long)p[11],
+        d[24], d[25], d[26],
+        (int)d[27],
+        (const double *)(unsigned long long)p[12],
+        (int64_t *)(unsigned long long)p[13],
+        (double *)(unsigned long long)p[14],
+        (double *)(unsigned long long)p[15]);
 }

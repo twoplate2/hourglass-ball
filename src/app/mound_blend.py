@@ -103,6 +103,7 @@ class VolumeColumns:
                                zip(self.inner, [0.]+residual, residual+[0.]))
             if np is not None:
                 self.extra = np.asarray(self.extra)
+        self._blend_lift = (1., shoulder.at) if shoulder else None
         self.bottom=bottom;self.top=top;self.weights=weights
         if np is not None:
             self.bottom=np.asarray(bottom);self.top=np.asarray(top);self.weights=np.asarray(weights)
@@ -162,6 +163,28 @@ class VolumeColumns:
                 self._contact_axes.clear()
             self._contact_axes[key] = axes
         if _perf_native is not None:
+            if out is not None:
+                shape = getattr(profile, "_shape_np", None)
+                bn = base is None
+                st = getattr(self, "_sample_last_state", None)
+                if (st is not None and st[0] is axes and st[1] is out
+                        and st[2] is shape and st[3] == bn and st[4] == n):
+                    dd = st[5]
+                    dd[1] = apex
+                    if st[6](st[7], st[8]):
+                        return st[9]
+                    return None
+                states = getattr(self, "_sample_fast", None)
+                if states is not None:
+                    for st in states:
+                        if (st[0] is axes and st[1] is out and st[2] is shape
+                                and st[3] == bn and st[4] == n):
+                            self._sample_last_state = st
+                            dd = st[5]
+                            dd[1] = apex
+                            if st[6](st[7], st[8]):
+                                return st[9]
+                            return None
             got = _perf_native.sample_heights(profile, n, apex, axes, out, base, self)
             if got is not None:
                 return got
@@ -239,6 +262,11 @@ class BlendedArea:
     def height_at(self,area):
         if area<=0.:return self.minimum
         if area>=self.capacity:return self.maximum
+        if np is not None and _perf_native is not None:
+            got=_perf_native.blend_apex(self,area)
+            if got is not None:
+                self.iterations=got[1]
+                return got[0]
         a=self.low.height_at(area);b=self.high.height_at(area)
         height=a+(b-a)*self.weight
         lo,hi=self.minimum,self.maximum
@@ -261,37 +289,79 @@ class BlendedArea:
         raise ArithmeticError('Continuous mound volume inverse did not converge')
 
 
-def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.):
+def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.,reuse=False):
     if inclination == 1. and not closing and not columns.shoulder:
         if weight<=0.:return low
         if weight>=1.:return high
-    # The original profile methods continue to own every contact/render path.
-    result=object.__new__(type(low))
-    result.radius=low.radius
     # The usable flare is part of the glass. Its capacity does not depend
     # on how much has landed or the shape of this frame's free surface.
-    lift = (1., columns.shoulder.at) if columns.shoulder else None
+    lift = getattr(columns, "_blend_lift", None)
+    if lift is None and columns.shoulder:
+        lift = (1., columns.shoulder.at)
     if np is not None and _perf_native is not None:
         got = _perf_native.blend_profile_fast(low, high, weight, inclination,
-                                              columns, lift, closing, landed)
+                                              columns, lift, closing, landed,
+                                              reuse=reuse)
         if got is not None:
             shape_arr, starts, ends, capacity, minimum, maximum = got
-            result.shape = tuple(shape_arr.tolist())
+            if reuse:
+                cached = getattr(columns, "_reuse_blend", None)
+            else:
+                cached = None
+            if cached is not None:
+                result, heap = cached
+                result._geom_cache.clear()
+                shape = tuple(shape_arr.tolist())
+                result.shape = shape
+                if result._shape_np is not shape_arr:
+                    result._shape_np = shape_arr
+                    result._shape_ptr = shape_arr.ctypes.data
+                radius = result.radius
+                result.slope_l = abs(shape[0]) / radius
+                result.slope_r = abs(shape[-1]) / radius
+                heap.low = low.heap
+                heap.high = high.heap
+                heap.weight = weight
+                heap.capacity = capacity
+                heap.starts = starts
+                heap.ends = ends
+                heap.minimum = minimum
+                heap.maximum = maximum
+                heap.iterations = 0
+                result._ctab_axes = None
+                return result
+            result = object.__new__(type(low))
+            result.radius = low.radius
+            heap = object.__new__(BlendedArea)
+            result._geom_cache = {}
             result._shape_np = shape_arr
             result._shape_ptr = shape_arr.ctypes.data
-            result.xs = low.xs; result.flat = low.flat
-            result.slope_l = abs(result.shape[0]) / result.radius
-            result.slope_r = abs(result.shape[-1]) / result.radius
-            heap = object.__new__(BlendedArea)
-            heap.low = low.heap; heap.high = high.heap; heap.weight = weight
-            heap.capacity = capacity; heap.columns = columns
-            heap.weights = columns.weights
-            heap.starts = starts; heap.ends = ends
-            heap.minimum = minimum; heap.maximum = maximum
-            heap.lift = lift; heap.iterations = 0
+            result.xs = low.xs
+            result.flat = low.flat
+            result._lift_last = None
             result.heap = heap
-            result._ctab_axes = None; result._geom_cache = {}
+            heap.columns = columns
+            heap.weights = columns.weights
+            heap.lift = lift
+            if reuse:
+                columns._reuse_blend = (result, heap)
+            shape = tuple(shape_arr.tolist())
+            result.shape = shape
+            result.slope_l = abs(shape[0]) / result.radius
+            result.slope_r = abs(shape[-1]) / result.radius
+            heap.low = low.heap
+            heap.high = high.heap
+            heap.weight = weight
+            heap.capacity = capacity
+            heap.starts = starts
+            heap.ends = ends
+            heap.minimum = minimum
+            heap.maximum = maximum
+            heap.iterations = 0
+            result._ctab_axes = None
             return result
+    result=object.__new__(type(low))
+    result.radius=low.radius
     if np is not None:
         lo=np.asarray(low.shape,dtype=np.float64)
         hi=np.asarray(high.shape,dtype=np.float64)
@@ -322,6 +392,7 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.):
         else:
             result.shape = tuple(a + closing*(b-a) for a,b in zip(result.shape, target))
     result.xs=low.xs;result.flat=low.flat
+    result._lift_last=None
     result.slope_l=abs(result.shape[0])/result.radius
     result.slope_r=abs(result.shape[-1])/result.radius
     if np is not None:

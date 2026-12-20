@@ -180,6 +180,8 @@ class _BirthWindow:
 
     CAPACITY = 8192
     CHUNK = 512
+    _FIELD_DTYPES = (np.int64, np.int64, np.float64, np.float64, np.float64,
+                     np.float64, np.bool_, np.float64, np.float64)
 
     def __init__(self, end, transit, rate, seed_shift, first_exit):
         self.end, self.rate = end, rate
@@ -191,7 +193,7 @@ class _BirthWindow:
         self.start = self.stop = 0
         self.fields = None
 
-    def _generate(self, start, stop):
+    def _generate_py(self, start, stop):
         _, lanes, jitter, _, _, _, _, _, arch_u, widths, sways = _birth_material()
         serial = np.arange(start, stop, dtype=np.int64)
         ids, radial, birth = _birth_samples(serial, self.rate, self.seed_shift, self.arch)
@@ -207,22 +209,89 @@ class _BirthWindow:
         width, sway = _cohort_waves(phase, widths, sways)
         return serial, ids, birth, lane, factor, drift, birth <= cutoff, narrow, width + np.sign(lane) * sway
 
+    def _generate_into(self, start, stop, dests):
+        if _perf_native is not None:
+            gen = getattr(_perf_native, "birth_generate_into", None)
+            if gen is not None and gen(self, start, stop, dests):
+                return
+        chunk = self._generate_py(start, stop)
+        for dst, values in zip(dests, chunk):
+            dst[...] = values
+
+    def _generate(self, start, stop):
+        n = max(0, stop - start)
+        outs = tuple(np.empty(n, dtype=dt) for dt in self._FIELD_DTYPES)
+        if n:
+            self._generate_into(start, stop, outs)
+        return outs
+
+    def _ensure_fields(self):
+        if self.fields is None:
+            self.fields = tuple(np.empty(self.CAPACITY, dtype=dt)
+                                for dt in self._FIELD_DTYPES)
+        return self.fields
+
+    def store(self, start, stop, table=None):
+        """Generate [start, stop) into the sliding cache and return the views."""
+        fields = self._ensure_fields()
+        n = stop - start
+        if n <= 0:
+            return tuple(x[:0] for x in fields)
+        if n > self.CAPACITY:
+            start = stop - self.CAPACITY
+            n = self.CAPACITY
+        if start == self.stop and self.stop > self.start:
+            off = self.stop - self.start
+            if off + n > self.CAPACITY:
+                drop = off + n - self.CAPACITY
+                keep = off - drop
+                if keep > 0:
+                    for values in fields:
+                        values[:keep] = values[drop:off]
+                self.start += drop
+                off = keep
+        else:
+            self.start = start
+            off = 0
+        dests = tuple(values[off:off+n] for values in fields)
+        self._generate_into(start, stop, dests)
+        if table is not None:
+            filled = False
+            if _perf_native is not None:
+                fillfn = getattr(_perf_native, "birth_table_fill", None)
+                if fillfn is not None:
+                    filled = fillfn(self, start, stop, dests, table)
+            if not filled:
+                serial, ids, birth, lane, factor, _, allowed, narrow, waves = dests
+                _, _, _, tones, radii, shift, fringe, wobble, *_ = _birth_material()
+                table[:, 0] = np.where(allowed, birth - serial / self.rate, 1.e6)
+                table[:, 1], table[:, 2] = lane, factor
+                table[:, 3], table[:, 4] = narrow, waves
+                for col, values in enumerate((shift, fringe, wobble, radii, tones), 5):
+                    table[:, col] = values[ids]
+        self.stop = stop
+        return tuple(values[off:off+n] for values in fields)
+
     def read(self, first, last):
-        if first < self.start or first > self.stop:
+        if self.fields is None and self.start == self.stop:
+            self.start = self.stop = first
+        elif first < self.start or first > self.stop:
             self.start = self.stop = first
         if last > self.stop:
-            if last - self.start > self.CAPACITY:
+            if (self.fields is not None and self.stop > self.start
+                    and last - self.start > self.CAPACITY):
                 left, right = first - self.start, self.stop - self.start
                 for values in self.fields:
                     values[:right-left] = values[left:right]
                 self.start = first
             stop = min(self.start + self.CAPACITY, max(last, self.stop + self.CHUNK))
-            chunk = self._generate(self.stop, stop)
-            if self.fields is None:
-                self.fields = [np.empty(self.CAPACITY, dtype=x.dtype) for x in chunk]
-            for values, new in zip(self.fields, chunk):
-                values[self.stop-self.start:stop-self.start] = new
-            self.stop = stop
+            fields = self._ensure_fields()
+            off = self.stop - self.start
+            n = stop - self.stop
+            if n > 0:
+                dests = tuple(values[off:off+n] for values in fields)
+                self._generate_into(self.stop, stop, dests)
+                self.stop = stop
         return (x[first-self.start:last-self.start] for x in self.fields)
 
 
@@ -1026,6 +1095,7 @@ class _GpuPackets:
         self.row = np.zeros(1024, dtype='<f4')
         self.table = np.zeros((self.capacity, 16), dtype='<f4')
         self.row_bytes = self.row.view(np.uint8).ravel()
+        self._height_bytes = self.row_bytes[:self.n * 4]
         self.table_bytes = self.table.view(np.uint8).ravel()
         self.height = Texture.create(size=(1024, 1), colorfmt='rgba')
         self.birth = Texture.create(size=(1024, self.capacity // self.row_size), colorfmt='rgba')
@@ -1041,6 +1111,7 @@ class _GpuPackets:
         self._key_tr = None
         self._key_rate = None
         self._key_shift = None
+        self._prep_st = None
 
     def reload(self, texture):
         data = self.row_bytes if texture is self.height else self.table_bytes
@@ -1064,28 +1135,47 @@ class _GpuPackets:
         tr = flow.base
         if t <= 0. or t >= min(flow.tip_start, tr.packing_start):
             return None
-        floor_key = max(20., float(floor))
-        rate_key = (end, half, floor_key, scale)
-        if (self._rate_key is None or self._rate_key != rate_key
-                or self._rate_tr is not tr):
-            self._rate_key = rate_key
-            self._rate_tr = tr
-            self._rate = _target_grain_rate(end, half, floor_key, scale, tr)
-        rate = self._rate
+        st = self._prep_st
+        if (st is None or st[0] != end or st[1] is not tr or st[2] != scale
+                or st[3] != half or st[4] != floor or st[5] != seed):
+            floor_key = max(20., float(floor))
+            rate_key = (end, half, floor_key, scale)
+            if (self._rate_key is None or self._rate_key != rate_key
+                    or self._rate_tr is not tr):
+                self._rate_key = rate_key
+                self._rate_tr = tr
+                self._rate = _target_grain_rate(end, half, floor_key, scale, tr)
+            if self._arch_key != end or self._arch_tr is not tr:
+                self._arch_key = end
+                self._arch_tr = tr
+                self._arch = _arch_span(end, tr)
+            lane_f = getattr(self, "_lane_factor_base", None)
+            if lane_f is None or getattr(self, "_lane_tr", None) is not tr:
+                lane_f = self._lane_factor_base = max(.25, tr.lane_factor(1., -1.))
+                self._lane_tr = tr
+            ts = getattr(self, "_time_scale_end", None)
+            if ts is None or ts[0] != end:
+                ts = self._time_scale_end = (end, float(time_scale_for_duration(end)))
+            shift = int(seed)*6364136223846793005 & (BLOCK-1)
+            st = self._prep_st = (end, tr, scale, half, floor, seed, self._rate,
+                                  self._arch, lane_f, ts[1], shift,
+                                  float(tr.v0), float(tr.gravity))
+        rate, arch, lane_f, tscale = st[6], st[7], st[8], st[9]
+        shift, v0, gravity = st[10], st[11], st[12]
         limit = max(0., deep) + 2.*scale
-        if self._arch_key != end or self._arch_tr is not tr:
-            self._arch_key = end
-            self._arch_tr = tr
-            self._arch = _arch_span(end, tr)
-        span = (tr.age_at(limit + 8.*scale) / max(.25, tr.lane_factor(1., -1.))
-                + self._arch + .03)
-        first = max(0, math.floor(max(0., t-span)*rate) - 2)
+        span = tr.age_at(limit + 8.*scale) / lane_f + arch + .03
+        low = t - span
+        if low < 0.:
+            low = 0.
+        first = math.floor(low*rate) - 2
+        if first < 0:
+            first = 0
         last = math.ceil(t*rate) + 2
-        begin = first // self.row_size * self.row_size
-        stop = (last+self.row_size-1) // self.row_size * self.row_size
-        if stop-begin > self.capacity or first >= last:
+        rs = self.row_size
+        begin = first // rs * rs
+        stop = (last + rs - 1) // rs * rs
+        if stop - begin > self.capacity or first >= last:
             return None
-        shift = int(seed)*6364136223846793005 & (BLOCK-1)
         if (end != self._key_end or tr is not self._key_tr
                 or rate != self._key_rate or shift != self._key_shift
                 or begin < self.start or begin > self.stop):
@@ -1093,67 +1183,79 @@ class _GpuPackets:
             self._key_tr = tr
             self._key_rate = rate
             self._key_shift = shift
-            self.key = (end, tr, rate, shift)
             self.stop = begin
         self.start = begin
         if self.stop < stop:
             # Prefetch whole rows without overwriting the oldest live record.
-            new_stop = min(begin+self.capacity, max(stop, self.stop+256))
+            new_stop = begin + self.capacity
+            cand = self.stop + 256
+            if stop > cand:
+                cand = stop
+            if new_stop > cand:
+                new_stop = cand
             self._fill(_birth_window(end, tr, rate, shift, 0.), new_stop)
-        return _BirthRange(first, last, t, rate, float(tr.v0), float(tr.gravity),
-                           float(limit), float(scale), float(time_scale_for_duration(end)))
+        return _BirthRange(first, last, t, rate, v0, gravity, float(limit),
+                           float(scale), tscale)
 
     def _fill(self, window, stop):
-        _, _, _, tones, radii, shift, fringe, wobble, *_ = _birth_material()
         while self.stop < stop:
             offset = self.stop % self.capacity
             count = min(self.capacity-offset, stop-self.stop)
-            serial, ids, birth, lane, factor, _, allowed, narrow, wave = window._generate(
-                self.stop, self.stop+count)
             data = self.table[offset:offset+count]
-            # Store only the residual delay. Long clocks stay in CPU float64.
-            data[:, 0] = np.where(allowed, birth-serial/window.rate, 1.e6)
-            data[:, 1], data[:, 2] = lane, factor
-            data[:, 3], data[:, 4] = narrow, wave
-            for col, values in enumerate((shift, fringe, wobble, radii, tones), 5):
-                data[:, col] = values[ids]
+            window.store(self.stop, self.stop+count, data)
             self.birth.blit_buffer(data.view(np.uint8).ravel(), colorfmt='rgba', bufferfmt='ubyte',
                                    size=(1024, count//self.row_size), pos=(0, offset//self.row_size))
             self.stop += count
 
     def emit(self, stream, packet, surface_y, pigment):
-        self.row[:self.n] = surface_y
-        self.reload(self.height)
-        while packet.last-packet.first > len(stream.batches)*stream.chunk:
+        nrow = self.n
+        self.row[:nrow] = surface_y
+        self.height.blit_buffer(self._height_bytes, size=(nrow, 1),
+                                colorfmt='rgba', bufferfmt='ubyte')
+        batches = stream.batches
+        chunk = stream.chunk
+        need = packet.last - packet.first
+        while need > len(batches) * chunk:
             stream._add_batch()
-        flight = (float(packet.time), float(1./packet.rate),
-                  packet.v0, packet.gravity)
-        glass = tuple(float(v) for v in stream.jet)
+            batches = stream.batches
+        inv_rate = float(1. / packet.rate)
+        ptime = float(packet.time)
+        v0 = packet.v0
+        gravity = packet.gravity
+        glass = getattr(stream, "_b13_glass", None)
+        if glass is None:
+            glass = stream._b13_glass = tuple(float(v) for v in stream.jet)
         movement = (packet.limit, packet.scale, packet.speed, 0.)
-        for i, batch in enumerate(stream.batches):
-            base = packet.first + i*stream.chunk
-            n = max(0, min(packet.last-base, stream.chunk))
+        first = packet.first
+        last = packet.last
+        cap = self.capacity
+        for i, batch in enumerate(batches):
+            base = first + i * chunk
+            n = last - base
+            if n > chunk:
+                n = chunk
+            elif n < 0:
+                n = 0
             if n:
-                origin = float(base % self.capacity)
-                flight0 = (float(packet.time-base/packet.rate),
-                           flight[1], flight[2], flight[3])
-                cache = batch._emit_cache
-                if cache.get('origin') != origin:
-                    batch.ctx['origin'] = origin
-                    cache['origin'] = origin
-                if cache.get('flight') != flight0:
-                    batch.ctx['flight'] = flight0
-                    cache['flight'] = flight0
-                if cache.get('glass') != glass:
-                    batch.ctx['glass'] = glass
-                    cache['glass'] = glass
-                if cache.get('movement') != movement:
-                    batch.ctx['movement'] = movement
-                    cache['movement'] = movement
-                if cache.get('pigment') != pigment:
-                    batch.ctx['pigment'] = pigment
-                    cache['pigment'] = pigment
-                batch.ctx.flag_update()
+                origin = float(base % cap)
+                flight0 = (float(ptime - base / packet.rate), inv_rate, v0, gravity)
+                ctx = batch.ctx
+                if batch._em_origin != origin:
+                    ctx['origin'] = origin
+                    batch._em_origin = origin
+                if batch._em_flight != flight0:
+                    ctx['flight'] = flight0
+                    batch._em_flight = flight0
+                if batch._em_glass != glass:
+                    ctx['glass'] = glass
+                    batch._em_glass = glass
+                if batch._em_movement != movement:
+                    ctx['movement'] = movement
+                    batch._em_movement = movement
+                if batch._em_pigment != pigment:
+                    ctx['pigment'] = pigment
+                    batch._em_pigment = pigment
+                ctx.flag_update()
             if batch.count != n:
                 batch.ctx['live_count'] = float(n)
                 batch.count = n
@@ -1167,6 +1269,11 @@ class _FixedBatch:
         self.count = 0
         self._emit_cache = {}
         self._publish_pigment = None
+        self._em_origin = None
+        self._em_flight = None
+        self._em_glass = None
+        self._em_movement = None
+        self._em_pigment = None
         height = (slots + 127) // 128
         self.data = np.zeros((height * 128, 8), dtype='<f4')
         self.raw = self.data.view(np.uint8).ravel()
@@ -1198,17 +1305,25 @@ class _FixedBatch:
 
     def publish(self, n, pigment):
         if n:
-            rows = (n + 127) // 128
-            self.texture.blit_buffer(self.raw[:rows * 4096], size=(1024,rows),
-                                     colorfmt='rgba', bufferfmt='ubyte')
+            raw = self.raw
+            if n <= 128:
+                self.texture.blit_buffer(raw[:n * 32], size=(n * 8, 1),
+                                         colorfmt='rgba', bufferfmt='ubyte')
+            else:
+                rows = (n + 127) // 128
+                self.texture.blit_buffer(raw[:rows * 4096], size=(1024, rows),
+                                         colorfmt='rgba', bufferfmt='ubyte')
+            ctx = self.ctx
             if self._publish_pigment != pigment:
-                self.ctx['pigment'] = pigment
+                ctx['pigment'] = pigment
                 self._publish_pigment = pigment
-        if self.count != n:
+            if self.count != n:
+                ctx['live_count'] = float(n)
+                self.count = n
+            ctx.flag_update()
+        elif self.count != n:
             self.ctx['live_count'] = float(n)
             self.count = n
-        if n:
-            self.ctx.flag_update()
 
 
 class FixedGpuStream(HybridStream):
@@ -1227,8 +1342,19 @@ class FixedGpuStream(HybridStream):
         self.grain_ctx = InstructionGroup()
         self.batches = []
         self._add_batch()
+        if self.gpu is not None:
+            # A short timer's birth window can span two 4096-slot batches.
+            # Build both at stream setup so a mid-run batch never stalls a frame.
+            self._add_batch()
         self.context.add(self.ribbon.ctx)
         self.context.add(self.grain_ctx)
+        if _perf_native is not None:
+            warm = getattr(_perf_native, "warm_stream_native", None)
+            if warm is not None:
+                try:
+                    warm()
+                except Exception:
+                    pass
 
     def _add_batch(self):
         batch = _FixedBatch(self.chunk, gpu=self.gpu)
@@ -1263,13 +1389,13 @@ class FixedGpuStream(HybridStream):
                     r[:,index,2] = side
                     r[:,index,6] = np.interp(x, self.surface_x, surface_y)
             self.ribbon.publish(2*len(z), pigment)
-
         if isinstance(grains, _BirthRange):
             return self.gpu.emit(self, grains, surface_y, pigment)
         if self.gpu:
             for batch in self.batches:
-                batch.ctx['origin'] = -1.
-                batch._emit_cache['origin'] = -1.
+                if batch._em_origin != -1.:
+                    batch.ctx['origin'] = -1.
+                    batch._em_origin = -1.
         count = len(grains.x)
         while count > len(self.batches)*self.chunk:
             self._add_batch()
@@ -1295,7 +1421,9 @@ class FixedGpuStream(HybridStream):
                     data[:,4] = grains.tone[block]
                     data[:,5] = np.interp(px, self.surface_x, surface_y)
                     data[:,6] = grains.depth[block]
-            batch.publish(n, pigment)
+                batch.publish(n, pigment)
+            elif batch.count:
+                batch.publish(0, pigment)
 
     def clear(self):
         self.ribbon.publish(0, None)
@@ -1510,6 +1638,36 @@ def install(widget_class):
             use_lines(w)
             old_draw(w)
 
+    def _ensure_stream_pools(w):
+        pools = getattr(w, "_stream_pools", None)
+        if pools is None or pools:
+            return
+        from kivy.graphics import Color, InstructionGroup
+        anchor = (getattr(w, "_flare_context", None)
+                  or getattr(w, "_flare_group", None))
+        pos = None
+        if anchor is not None:
+            try:
+                pos = w.canvas.children.index(anchor)
+            except ValueError:
+                pos = None
+        for index in list(range(len(w._color_table))) + [-1]:
+            for size in (1, 2):
+                group = InstructionGroup()
+                color = Color(*(w._hilite_color if index < 0
+                                else w._flow_table[index]))
+                group.add(color)
+                if pos is None:
+                    w.canvas.add(group)
+                else:
+                    w.canvas.insert(pos, group)
+                    pos += 1
+                w._stream_pools[index, size] = (group, color, [])
+        w._stream_buckets = {key: [] for key in w._stream_pools}
+        w._stream_np = {}
+        w._stream_np_only = False
+        w._stream_counts = {key: 0 for key in w._stream_pools}
+
     def use_lines(w):
         if getattr(w, "use_fixed_grid", False):
             w.use_gpu_grains = False
@@ -1521,6 +1679,7 @@ def install(widget_class):
         w._b13_mesh = w._short_flow_context = None
         w._short_material_mode = None
         w._short_flow_state = {}
+        _ensure_stream_pools(w)
         w._reserve_stream_lines()
         w.flow_renderer = "line_pool"
 
@@ -1529,10 +1688,12 @@ def install(widget_class):
         w._b13_lines = None
         w._b13_lines_failed = False
         w._stream_batched = True
+        w._stream_gpu_build = True
         try:
             old_build(w)
         finally:
             w._stream_batched = False
+            w._stream_gpu_build = False
         w._b13_mesh = w._short_flow_context = None
         w._short_material_mode = None
         if getattr(w, "_b13_draw_failed", False):
@@ -1557,16 +1718,16 @@ def install(widget_class):
         w.flow_renderer = "b13_grains"
 
     def draw_grains(w, stream):
-        game = sys.modules[widget_class.__module__]
         radius = w._R_inner
         scale = radius / REFERENCE_RADIUS
         half = w._taper["t_in"] / scale
         outlet = 2.0 * w._neck_y - w._taper["y_bot"]
-        gap = (outlet - w.get_mound_top_y()) / scale
+        gap = None
         time = w.elapsed + w._stream_settle_age
         end = w.duration
         grain_scale = getattr(w, "_b13_grain_scale", None)
         if grain_scale is None:
+            game = sys.modules[widget_class.__module__]
             grain_scale = (game.SAND_MATERIAL_COARSE / 1.8) ** 0.5
             w._b13_grain_scale = grain_scale
         opened = w._sand_active and time > 0.0
@@ -1591,7 +1752,11 @@ def install(widget_class):
             surface_y = np.maximum(
                 stream.bowl, mound_surface_at(surface_x, w._mound_carve._v, w._lower_sand_bot)
             )
-        deepest = (outlet - surface_y.min()) / scale
+            stream._native_surface_min = None
+            _smin = None
+        else:
+            _smin = getattr(stream, "_native_surface_min", None)
+        deepest = (outlet - (_smin if _smin is not None else surface_y.min())) / scale
         floor_depth = (outlet - w._lower_sand_bot) / scale
         seed = w._opening_seed or 0
 
@@ -1608,10 +1773,13 @@ def install(widget_class):
         tail_left = flow.tail_distance(time) if tail_active else None
         need_base = not (tail_active and tail_left < flow.tip)
         if need_base:
-            if isinstance(stream, GpuGrainStream):
-                grains = stream.gpu.prepare(time, end, half, grain_scale, deepest,
-                                            floor_depth, seed, flow)
+            gpu = getattr(stream, "gpu", None)
+            if gpu is not None:
+                grains = gpu.prepare(time, end, half, grain_scale, deepest,
+                                     floor_depth, seed, flow)
             if grains is None:
+                if gap is None:
+                    gap = (outlet - w.get_mound_top_y()) / scale
                 grains = sample_grains(
                     time,
                     end,
@@ -1630,7 +1798,8 @@ def install(widget_class):
         if tail_active:
             grains = _tail_packet_grains(w, grains, time, flow, scale, grain_scale, seed)
         ribbon = _ribbon_profile(
-            time, end, half, gap, grain_scale, deepest, 0.0, seed, flow
+            time, end, half, 0.0 if gap is None else gap,
+            grain_scale, deepest, 0.0, seed, flow
         )
         if time >= flow.end and not w.pn:
             ribbon = None
@@ -1639,6 +1808,8 @@ def install(widget_class):
             if hasattr(stream, "clear"):
                 stream.clear()
             else:
+                if gap is None:
+                    gap = (outlet - w.get_mound_top_y()) / scale
                 stream.update(grains, surface_y, (0.0, 0.0, 0.0), gap)
             w._short_flow_state = dict(
                 active=False,
@@ -1666,28 +1837,28 @@ def install(widget_class):
             w._b13_seed_offset = (seed, seed_offset)
         else:
             seed_offset = seed_cache[1]
-        stream.update(
-            grains,
-            surface_y,
-            pigment,
-            gap,
-            ribbon_data=ribbon,
-            seed_offset=seed_offset,
-            grain_scale=grain_scale,
-        )
-        w._short_flow_state = dict(
-            active=True,
-            particles=w.pn,
-            # The GPU clips inactive candidates. Do not count them as visible grains.
-            rendered_particles=None if gpu_range else len(grains.x),
-            material_mode="b13",
-            pitch=scale * grain_scale,
-            position_style="b13_hybrid",
-        )
-
+        if gap is None:
+            if isinstance(stream, FixedGpuStream):
+                gap = 0.0
+            else:
+                gap = (outlet - w.get_mound_top_y()) / scale
+        stream.update(grains, surface_y, pigment, gap, ribbon,
+                      seed_offset, grain_scale)
+        state = getattr(w, "_short_flow_state_obj", None)
+        if state is None:
+            state = w._short_flow_state_obj = {}
+        state["active"] = True
+        state["particles"] = w.pn
+        # The GPU clips inactive candidates. Do not count them as visible grains.
+        state["rendered_particles"] = None if gpu_range else len(grains.x)
+        state["material_mode"] = "b13"
+        state["pitch"] = scale * grain_scale
+        state["position_style"] = "gpu_grains" if gpu_range else "b13_hybrid"
         if gpu_range:
-            w._short_flow_state.update(position_style="gpu_grains",
-                                       candidate_slots=grains.last-grains.first)
+            state["candidate_slots"] = grains.last - grains.first
+        else:
+            state.pop("candidate_slots", None)
+        w._short_flow_state = state
 
     def draw(w):
         if w._b13_mesh is not None:

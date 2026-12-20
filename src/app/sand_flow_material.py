@@ -909,6 +909,7 @@ class SandFlowContext(RenderContext):
     def __init__(self, geometry, vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER,
                  tag=0.0):
         super().__init__(use_parent_projection=True, use_parent_modelview=True)
+        self._clock_uniforms = True
         self["sand_ctx_tag"] = float(tag)
         self.shader.vs = vertex_shader
         _set_fragment(self.shader, fragment_shader, tag)
@@ -1054,18 +1055,33 @@ class SandFlowContext(RenderContext):
     def update_flow(self, elapsed, speed_scale, material, palette,
                     tail=(0.0, 0.0, 1.0), free=(0.0, 0.0, 1.0, 0.0),
                     mix_override=None):
-        key = (material, palette)
-        if key != self._material_key:
-            self._material_key = key
+        key = self._material_key
+        if key is None or key[0] != material or key[1] != palette:
+            self._material_key = (material, palette)
             self["sand_base"], self["sand_dark"], self["sand_light"] = palette
             self["sand_lighting"] = (
                 (material.flow_shade, material.flow_grad) if material else (0.0, 0.0))
-        clock = (elapsed * speed_scale) % 16.0
-        blend = min(1.0, max(0.0, elapsed / 0.3)) if material else 0.0
-        blend = blend * blend * (3.0 - 2.0 * blend)
-        if (clock, blend) != self._clock_key:
-            self._clock_key = (clock, blend)
-            self["sand_clock"] = float(clock)
+        if material:
+            blend = elapsed / 0.3
+            if blend >= 1.0:
+                blend = 1.0
+            elif blend <= 0.0:
+                blend = 0.0
+            else:
+                blend = blend * blend * (3.0 - 2.0 * blend)
+        else:
+            blend = 0.0
+        _clock_on = getattr(self, "_clock_uniforms", True)
+        if _clock_on:
+            clock = (elapsed * speed_scale) % 16.0
+            ck = self._clock_key
+            if ck is None or ck[0] != clock or ck[1] != blend:
+                if ck is None:
+                    self._clock_key = [clock, blend]
+                else:
+                    ck[0] = clock
+                    ck[1] = blend
+                self["sand_clock"] = float(clock)
             # 🔴 **2026-10-11 修: 材料坐标的钟必须是**真实时间**, 不许再乘 `speed_scale`。**
             #    病(用户最早那类「**2 个速度差异大的层**」; 对抗面板查出 + 本机实测确证):
             #      图案速度 = `Ṫ / τ'(d) = Ṫ · v_scaled(d)`, 而 `v_scaled(d) = √(v0p²+2·gp·d)`
@@ -1078,7 +1094,7 @@ class SandFlowContext(RenderContext):
             #    **静态帧金标准结构性看不见它** —— 判据是 `tools/_probe_speed_ratio.py`
             #    (材料图案速度 ÷ 粒子速度律)。实测(3s 档 ms=2.086, 清粒子 + 关细颗粒):
             #      修前 **2100 px/s**(比值 **2.54**) ⇒ 修后回到 ≈1.2(带内偏置, 与 15s 档同)。
-        if elapsed != self._time_key:
+        if _clock_on and elapsed != self._time_key:
             self._time_key = elapsed
             self["sand_time"] = float(elapsed)
         if speed_scale != self._mat_key:
@@ -1162,6 +1178,8 @@ class MoundSurfaceFlowContext(SandFlowContext):
 
     def __init__(self, geometry, max_nodes, texture):
         super().__init__(geometry, MOUND_VERTEX_SHADER, MOUND_FRAGMENT_SHADER)
+        # MOUND_FRAGMENT_SHADER reads neither sand_clock nor sand_time.
+        self._clock_uniforms = False
         self["surface_phase"] = 0.0
         self._max_nodes = max_nodes
         self._vertices = [0.0] * (max_nodes * 2 * 7)
@@ -1170,6 +1188,8 @@ class MoundSurfaceFlowContext(SandFlowContext):
             k = i * 2
             self._indices.extend((k, k + 1, k + 2, k + 2, k + 1, k + 3))
         self._node_count = 0
+        self._bound_texture = texture
+        self._native_mv = None
         with self:
             Color(1, 1, 1, 1)
             self._mesh = Mesh(
@@ -1190,7 +1210,9 @@ class MoundSurfaceFlowContext(SandFlowContext):
                 self._mesh.indices = []
                 self._node_count = 0
             return
-        self._mesh.texture = material.texture
+        if self._bound_texture is not material.texture:
+            self._mesh.texture = material.texture
+            self._bound_texture = material.texture
         cx, radius, base, _ = self["sand_geometry"]
         reach = 2.0 * diameter
         vertices = self._vertices
@@ -1273,11 +1295,15 @@ class MoundSurfaceFlowContext(SandFlowContext):
                 self._mesh.indices = []
                 self._node_count = 0
             return
-        self._mesh.texture = material.texture
+        if self._bound_texture is not material.texture:
+            self._mesh.texture = material.texture
+            self._bound_texture = material.texture
         if not visible:
             self._mesh.indices = []
             self._node_count = 0
             return
+        # The index buffer limits drawing to count-1 quads; assign the packed
+        # array directly so Kivy uploads its float32 buffer without a slice copy.
         self._mesh.vertices = self._native_v
         if count != self._node_count:
             self._mesh.indices = self._indices[:max(0, count - 1) * 6]

@@ -281,6 +281,8 @@ class VolumeFlow:
         """
         left = self.total - self.coordinate(t)
         if getattr(t, "ndim", 0):
+            if t.size and t.max() < self.end and bool((left < self.taper).all()):
+                return left * self.tip_scale
             q = np.maximum(0., left - .5 * self.taper)
             x = np.where(q < .5 * self.tip, np.sqrt(2. * self.tip * q), q + .5 * self.tip)
             x = np.where(left < self.taper, left * self.tip_scale, x)
@@ -534,6 +536,7 @@ class GentleFlow(VolumeFlow):
         self.tip = self.taper * self.tip_scale**2
         speed = self.v_end * self.tip_scale * self.stretch
         self.tail_gravity = max(self.base.gravity, 2.*(1.32*clearance - speed*flight)/flight**2)
+        self._mass_cache = {}
 
     def _rising(self, t):
         u = (t - self.start) / self.rise
@@ -574,6 +577,24 @@ class GentleFlow(VolumeFlow):
             # Most frames have every live birth inside the flat cruise span.
             if t.size and t.min() >= self.flat_start and t.max() <= self.flat_end:
                 return self.at_flat + self.peak * (t - self.flat_start)
+            if t.size and t.min() >= self.tip_start and t.max() < self.end:
+                return self._last(t)
+            if t.size and t.min() >= self.flat_end + self.recovery:
+                if t.max() < self.tip_start:
+                    return self._steady(t)
+                if t.max() < self.end:
+                    return np.where(t >= self.tip_start, self._last(t),
+                                    self._steady(t))
+                if t.min() >= self.tip_start:
+                    if t.min() >= self.end:
+                        return (self.total + volume(self.free_depth(t - self.end))
+                                / self.stretch)
+                    return np.where(
+                        t >= self.end,
+                        self.total + volume(
+                            self.free_depth(np.maximum(0., t - self.end)))
+                        / self.stretch,
+                        self._last(t))
             c = self.at_flat + self.peak * (t - self.flat_start)
             for mask, law in [
                 (t < self.start, lambda x: _head_charge(self.base.depth_at(x))/self.stretch),
@@ -625,12 +646,21 @@ class GentleFlow(VolumeFlow):
             return 0.
         if t >= self.end:
             return 1.
+        cache = self._mass_cache
+        value = cache.get(t)
+        if value is not None:
+            return value
         s = self.coordinate(t)
         x = (self.total-s)/self.taper
         # The release and both derivatives meet the packed portion and zero.
         if x < 1.:
-            return 1.-self.taper*ramp_integral(x)/self.charge
-        return s / self.charge
+            value = 1.-self.taper*ramp_integral(x)/self.charge
+        else:
+            value = s / self.charge
+        if len(cache) >= 12:
+            cache.clear()
+        cache[t] = value
+        return value
 
     def boundary_mass(self, t):
         return self.edge_share * self.mass(t)

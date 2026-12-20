@@ -91,3 +91,16 @@ EXPORT int shalou_upper_quads(
     }
     return 1;
 }
+
+
+/* Two-argument packed entry: d[0..13] scalars, p[0..3] pointers. */
+EXPORT int shalou_upper_quads_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_upper_quads(
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        (const double *)(unsigned long long)p[0], (int)d[8], d[9],
+        (const double *)(unsigned long long)p[1], (int)d[10],
+        (int)d[11],
+        (float *)(unsigned long long)p[2], (int)d[12],
+        (float *)(unsigned long long)p[3], (int)d[13]);
+}

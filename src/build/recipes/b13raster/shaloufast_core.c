@@ -25,28 +25,77 @@ static inline double smoothstep(double lo, double hi, double v)
 
 /* Mirrors VolumeColumns._sample_surface: clamp(max(floor, apex + lo + (hi-lo)*t), roof).
  * NaN propagation follows numpy maximum/minimum (NaN in any operand -> NaN). */
+static int sample_heights_impl(
+    int nshape, const double *shape, double apex, int n,
+    const int64_t *left, const int64_t *right, const double *t,
+    const double *floor, const double *roof, double *out,
+    double offset, int add_offset, int validate)
+{
+    if (nshape < 2 || n <= 0) return 0;
+    if (validate) {
+        for (int i = 0; i < n; ++i) {
+            int64_t l = left[i], r = right[i];
+            if (l < 0 || r < 0 || l >= nshape || r >= nshape) return 0;
+        }
+    }
+    if (add_offset) {
+        for (int i = 0; i < n; ++i) {
+            const double *sh = shape;
+            int64_t l = left[i], r = right[i];
+            double lo = sh[l];
+            double raw = apex + (lo + (sh[r] - lo) * t[i]);
+            double fl = floor[i], rf = roof[i];
+            double a;
+            if (raw > fl) a = raw;
+            else if (raw == raw && fl == fl) a = fl;
+            else a = raw + fl;
+            double v;
+            if (a < rf) v = a;
+            else if (a == a && rf == rf) v = rf;
+            else v = a + rf;
+            out[i] = offset + v;
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const double *sh = shape;
+            int64_t l = left[i], r = right[i];
+            double lo = sh[l];
+            double raw = apex + (lo + (sh[r] - lo) * t[i]);
+            double fl = floor[i], rf = roof[i];
+            double a;
+            if (raw > fl) a = raw;
+            else if (raw == raw && fl == fl) a = fl;
+            else a = raw + fl;
+            double v;
+            if (a < rf) v = a;
+            else if (a == a && rf == rf) v = rf;
+            else v = a + rf;
+            out[i] = v;
+        }
+    }
+    return 1;
+}
+
 EXPORT int shalou_sample_heights(
     int nshape, const double *shape, double apex, int n,
     const int64_t *left, const int64_t *right, const double *t,
     const double *floor, const double *roof, double *out,
     double offset, int add_offset)
 {
-    if (nshape < 2 || n <= 0) return 0;
-    for (int i = 0; i < n; ++i) {
-        int64_t l = left[i], r = right[i];
-        if (l < 0 || r < 0 || l >= nshape || r >= nshape) return 0;
-        double lo = shape[l];
-        double raw = apex + (lo + (shape[r] - lo) * t[i]);
-        double fl = floor[i], rf = roof[i];
-        double a;
-        if (raw != raw || fl != fl) a = raw + fl;
-        else a = raw > fl ? raw : fl;
-        double v;
-        if (a != a || rf != rf) v = a + rf;
-        else v = a < rf ? a : rf;
-        out[i] = add_offset ? offset + v : v;
-    }
-    return 1;
+    return sample_heights_impl(nshape, shape, apex, n, left, right, t,
+                               floor, roof, out, offset, add_offset, 1);
+}
+
+EXPORT int shalou_sample_heights_packed(const double *d, const unsigned long long *p)
+{
+    return sample_heights_impl(
+        (int)d[0], (const double *)(unsigned long long)p[0], d[1], (int)d[2],
+        (const int64_t *)(unsigned long long)p[1],
+        (const int64_t *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (const double *)(unsigned long long)p[4],
+        (const double *)(unsigned long long)p[5],
+        (double *)(unsigned long long)p[6], d[3], (int)d[4], 0);
 }
 
 /* Builds blend_profile's shape and BlendedArea's starts/ends/capacity/limits
@@ -108,6 +157,25 @@ EXPORT int shalou_blend_profile(
     return 1;
 }
 
+EXPORT int shalou_blend_profile_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_blend_profile(
+        (int)d[0], (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1], d[1], d[2],
+        (int)d[3], (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (int)d[4], d[5], d[6],
+        (const double *)(unsigned long long)p[4],
+        d[7], d[8], d[9], d[10], (int)d[11],
+        (const double *)(unsigned long long)p[5],
+        (const double *)(unsigned long long)p[6],
+        (const double *)(unsigned long long)p[7],
+        (double *)(unsigned long long)p[8],
+        (double *)(unsigned long long)p[9],
+        (double *)(unsigned long long)p[10],
+        (double *)(unsigned long long)p[11]);
+}
+
 /* In-place stable compaction skipping sorted ascending hits. */
 EXPORT int shalou_compact_fields(
     int n, int nhits, const int64_t *hits,
@@ -117,19 +185,24 @@ EXPORT int shalou_compact_fields(
     for (int i = 1; i < nhits; ++i)
         if (hits[i] <= hits[i - 1]) return 0;
     if (nhits && (hits[0] < 0 || hits[nhits - 1] >= n)) return 0;
+    if (nhits == 0) return 1;
+    const int first_hit = (int)hits[0];
     for (int f = 0; f < nfields; ++f) {
         unsigned long long addr = ptrs[f];
         double *a = (double *)addr;
-        int h = 0, k = 0;
-        for (int j = 0; j < n; ++j) {
-            if (h < nhits && hits[h] == j) { ++h; continue; }
-            a[k++] = a[j];
+        int j = first_hit + 1, k = first_hit, h = 1;
+        while (h < nhits) {
+            int hit = (int)hits[h];
+            while (j < hit) a[k++] = a[j++];
+            ++j;
+            ++h;
         }
+        while (j < n) a[k++] = a[j++];
     }
     return 1;
 }
 
-static double interp_sorted(double x, const double *px, const double *py, int n);
+static double interp_sorted(double x, const double *px, const double *py, int n, double inv_step);
 
 /* Credit covered cohorts: keep px/py survivors where py > surface - inset.
  * Compacts all particle fields in place when any are dropped; returns the
@@ -142,9 +215,12 @@ EXPORT int shalou_settle_cohorts(
 {
     if (n <= 0) return n;
     int count = 0;
+    double inv_step = 0.0;
+    if (nx >= 3 && xs[nx - 1] > xs[0])
+        inv_step = (double)(nx - 1) / (xs[nx - 1] - xs[0]);
     for (int i = 0; i < n; ++i) {
         double surface;
-        if (nx >= 2) surface = interp_sorted(px[i], xs, ys, nx);
+        if (nx >= 2) surface = interp_sorted(px[i], xs, ys, nx, inv_step);
         else if (nx == 1) surface = ys[0];
         else surface = fallback;
         if (py[i] > surface - inset) keep_idx[count++] = i;
@@ -168,12 +244,13 @@ EXPORT int shalou_blend_height(
 {
     if (n <= 0 || starts == 0 || ends == 0 || weights == 0) return 0;
     for (int iteration = 0; iteration < 48; ++iteration) {
-        double value = 0.0;
+        double value = 0.0, slope = 0.0;
         for (int i = 0; i < n; ++i) {
             double h = height < ends[i] ? height : ends[i];
             double d = h - starts[i];
             if (d < 0.0) d = 0.0;
             value += weights[i] * d;
+            if (height > starts[i] && height < ends[i]) slope += weights[i];
         }
         if (out_iter) *out_iter = iteration + 1;
         double error = value - area;
@@ -182,9 +259,6 @@ EXPORT int shalou_blend_height(
             *out_height = height;
             return 1;
         }
-        double slope = 0.0;
-        for (int i = 0; i < n; ++i)
-            if (height > starts[i] && height < ends[i]) slope += weights[i];
         if (error > 0.0) hi = height;
         else lo = height;
         double candidate = slope > 0.0 ? height - error / slope : 0.5 * (lo + hi);
@@ -329,15 +403,25 @@ EXPORT int shalou_splash_bounds_all(
     return 1;
 }
 
-static double interp_sorted(double x, const double *px, const double *py, int n)
+static double interp_sorted(double x, const double *px, const double *py, int n, double inv_step)
 {
     if (x < px[0]) return py[0];
     if (x > px[n - 1]) return py[n - 1];
-    int lo = 0, hi = n;
-    while (lo + 1 < hi) {
-        int mid = (lo + hi) >> 1;
-        if (px[mid] <= x) lo = mid;
-        else hi = mid;
+    int lo = 0;
+    if (inv_step > 0.0) {
+        int q = (int)((x - px[0]) * inv_step);
+        if (q < 0) q = 0;
+        else if (q > n - 2) q = n - 2;
+        lo = q;
+        while (lo + 1 < n && px[lo + 1] <= x) ++lo;
+        while (lo > 0 && px[lo] > x) --lo;
+    } else {
+        int hi = n;
+        while (lo + 1 < hi) {
+            int mid = (lo + hi) >> 1;
+            if (px[mid] <= x) lo = mid;
+            else hi = mid;
+        }
     }
     if (lo == n - 1 || x == px[lo]) return py[lo];
     double slope = (py[lo + 1] - py[lo]) / (px[lo + 1] - px[lo]);
@@ -358,11 +442,14 @@ EXPORT int shalou_project_contact(
         for (int i = 0; i < n; ++i) out[i] = py[i];
         return 0;
     }
+    double inv_step = 0.0;
+    if (nx >= 3 && xs[nx - 1] > xs[0])
+        inv_step = (double)(nx - 1) / (xs[nx - 1] - xs[0]);
     for (int i = 0; i < n; ++i) {
         double y = py[i];
         out[i] = y;
         if (y <= ceiling) {
-            double surface = interp_sorted(px[i], xs, ys, nx);
+            double surface = interp_sorted(px[i], xs, ys, nx, inv_step);
             double gap = y - surface;
             if (gap > 0.0 && gap <= band) {
                 out[i] = surface - overlap;
@@ -386,6 +473,9 @@ EXPORT int shalou_pack_grains(
     if (n > 0 && (!gx || !gd || !gr || !gt || (has_stretch && !gs)
                   || !sx || !sy || !data))
         return 0;
+    double inv_step = 0.0;
+    if (nsx >= 3 && sx[nsx - 1] > sx[0])
+        inv_step = (double)(nsx - 1) / (sx[nsx - 1] - sx[0]);
     for (int i = 0; i < n; ++i) {
         double r = scale * (gr[i] + 0.45);
         if (r < 1.05) r = 1.05;
@@ -400,7 +490,7 @@ EXPORT int shalou_pack_grains(
         p[2] = (float)((double)px + (double)rx);
         p[3] = (float)((double)py + (double)ry);
         p[4] = (float)gt[i];
-        double syv = interp_sorted((double)px, sx, sy, nsx);
+        double syv = interp_sorted((double)px, sx, sy, nsx, inv_step);
         p[5] = (float)syv;
         p[6] = (float)gd[i];
     }
@@ -522,16 +612,22 @@ static inline double core_width_ratio(double z)
  * kept count or -1 on unsupported input. */
 EXPORT int shalou_sample_grains_core(
     int nwin,
-    const long long *serial, const long long *ids, const double *birth,
-    const double *lane_in, const double *factor, const double *packed,
-    const unsigned char *allowed, const double *narrow, const double *waves,
+    const long long * restrict serial, const long long * restrict ids,
+    const double * restrict birth,
+    const double * restrict lane_in, const double * restrict factor,
+    const double * restrict packed,
+    const unsigned char * restrict allowed, const double * restrict narrow,
+    const double * restrict waves,
     double time, double half, double grain_scale, double limit,
     double inlet_lift, double t_scale, double v0, double gravity,
     double packing_start, double release_speed,
-    const double *lip_shift, const double *fringe_amp,
-    const double *fringe_wobble, const double *tones, const double *radii,
-    long long *out_serial, double *out_x, double *out_depth,
-    double *out_size, double *out_tone, double *out_stretch)
+    const double * restrict lip_shift, const double * restrict fringe_amp,
+    const double * restrict fringe_wobble, const double * restrict tones,
+    const double * restrict radii,
+    long long * restrict out_serial, double * restrict out_x,
+    double * restrict out_depth,
+    double * restrict out_size, double * restrict out_tone,
+    double * restrict out_stretch)
 {
     if (nwin < 0) return -1;
     if (nwin > 0 && (!serial || !ids || !birth || !lane_in || !factor
@@ -744,4 +840,170 @@ EXPORT int shalou_tail_packet(
     }
     if (out_needed) *out_needed = k;
     return 0;
+}
+
+/* Frame interpolation for _upper_rough_now (per-entry exact order). */
+EXPORT int shalou_rough_blend(int nf, int n, double phase,
+                              const double *frames, double *out)
+{
+    if (nf < 1 || n < 1 || frames == 0 || out == 0) return 0;
+    int ki = (int)phase;
+    int k = ki % nf;
+    if (k < 0) k += nf;
+    double f = phase - (double)ki;
+    int k1 = (k + 1) % nf;
+    const double *a = frames + (long long)k * n;
+    const double *b = frames + (long long)k1 * n;
+    for (int i = 0; i < n; ++i)
+        out[i] = a[i] + (b[i] - a[i]) * f;
+    return 1;
+}
+
+EXPORT int shalou_rough_blend_peak(int nf, int n, double phase,
+                                   const double *frames, double *out, double *peak)
+{
+    if (nf < 1 || n < 1 || frames == 0 || out == 0 || peak == 0) return 0;
+    int ki = (int)phase;
+    int k = ki % nf;
+    if (k < 0) k += nf;
+    double f = phase - (double)ki;
+    int k1 = (k + 1) % nf;
+    const double *a = frames + (long long)k * n;
+    const double *b = frames + (long long)k1 * n;
+    double mx = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double v = a[i] + (b[i] - a[i]) * f;
+        out[i] = v;
+        if (i == 0 || v > mx) mx = v;
+    }
+    *peak = mx;
+    return 1;
+}
+
+/* Packed-argument entry for upper_level: d[0..8] scalars, p[0..7] pointers. */
+EXPORT int shalou_upper_level_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_upper_level(
+        d[0], d[1], d[2], d[3], (int)d[4], d[5], (int)d[6],
+        (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1],
+        (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (int)d[7],
+        (const double *)(unsigned long long)p[4],
+        (int)d[8],
+        (const double *)(unsigned long long)p[5],
+        (int *)(unsigned long long)p[6],
+        (double *)(unsigned long long)p[7]);
+}
+
+/* Frame height_at(area): low/high exact table inverse + blended Newton. */
+static double mound_area_inv(double area, const double *heights,
+                             const double *areas, int n, double cap)
+{
+    if (area <= 0.0) return heights[0];
+    if (area >= cap) return heights[n - 1];
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (area < areas[mid]) hi = mid;
+        else lo = mid + 1;
+    }
+    int i = lo - 1;
+    if (i < 0) i = 0;
+    if (i > n - 2) i = n - 2;
+    double f = (area - areas[i]) / (areas[i + 1] - areas[i]);
+    return heights[i] + f * (heights[i + 1] - heights[i]);
+}
+
+EXPORT int shalou_blend_apex(
+    double area, double weight, double capacity, double minimum, double maximum,
+    double tolerance,
+    int nlow, const double *lh, const double *la, double lcap,
+    int nhigh, const double *hh, const double *ha, double hcap,
+    int n, const double *starts, const double *ends, const double *weights,
+    double *out_height, int *out_iter)
+{
+    if (area <= 0.0) { *out_height = minimum; *out_iter = 0; return 1; }
+    if (area >= capacity) { *out_height = maximum; *out_iter = 0; return 1; }
+    double a = mound_area_inv(area, lh, la, nlow, lcap);
+    double b = mound_area_inv(area, hh, ha, nhigh, hcap);
+    double height = a + (b - a) * weight;
+    double lo = minimum, hi = maximum;
+    for (int iteration = 0; iteration < 48; ++iteration) {
+        double value = 0.0, slope = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double h = height < ends[i] ? height : ends[i];
+            double d = h - starts[i];
+            if (d < 0.0) d = 0.0;
+            value += weights[i] * d;
+            if (height > starts[i] && height < ends[i]) slope += weights[i];
+        }
+        double error = value - area;
+        double ae = error < 0.0 ? -error : error;
+        if (ae <= tolerance) { *out_height = height; *out_iter = iteration + 1; return 1; }
+        if (error > 0.0) hi = height; else lo = height;
+        double candidate = slope > 0.0 ? height - error / slope : 0.5 * (lo + hi);
+        height = (candidate > lo && candidate < hi) ? candidate : 0.5 * (lo + hi);
+    }
+    *out_height = height;
+    *out_iter = 48;
+    return 0;
+}
+
+EXPORT int shalou_blend_apex_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_blend_apex(
+        d[0], d[1], d[2], d[3], d[4], d[5],
+        (int)d[6], (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1], d[8],
+        (int)d[7], (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3], d[9],
+        (int)d[10], (const double *)(unsigned long long)p[4],
+        (const double *)(unsigned long long)p[5],
+        (const double *)(unsigned long long)p[6],
+        (double *)(unsigned long long)p[7],
+        (int *)(unsigned long long)p[8]);
+}
+
+
+/* Two-argument packed entry: d[0..15] scalars, p[0..3] pointers. */
+EXPORT int shalou_contact_quads_packed(const double *d,
+                                       const unsigned long long *p)
+{
+    return shalou_contact_quads(
+        (int)d[0], d[1], d[2], (int)d[3],
+        (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1],
+        (int)d[4],
+        (const double *)(unsigned long long)p[2],
+        d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
+        (int)d[14], (float *)(unsigned long long)p[3], (int)d[15]);
+}
+
+/* Two-argument packed entry: d[0..4] scalars, p[0..5] pointers. */
+EXPORT int shalou_settle_cohorts_packed(const double *d,
+                                        const unsigned long long *p)
+{
+    return shalou_settle_cohorts(
+        (int)d[0], (int)d[1],
+        (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1],
+        d[2], d[3],
+        (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (int)d[4],
+        (const unsigned long long *)(unsigned long long)p[4],
+        (int *)(unsigned long long)p[5]);
+}
+
+/* Two-argument packed entry: d[0..2] scalars, p[0..2] pointers. */
+EXPORT int shalou_rough_blend_peak_packed(const double *d,
+                                          const unsigned long long *p)
+{
+    return shalou_rough_blend_peak(
+        (int)d[0], (int)d[1], d[2],
+        (const double *)(unsigned long long)p[0],
+        (double *)(unsigned long long)p[1],
+        (double *)(unsigned long long)p[2]);
 }

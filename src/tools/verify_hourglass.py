@@ -777,7 +777,8 @@ def main():
                         #       与背景的 0.55 混合, 正是 `SAND_SURFACE_ALPHA`。)
                         #      负对照: 把 `_upper_rough_crest` 改成 `return 0.0`, 本式实测
                         #      最差 **+1.90px(档6) / +0.52px(档4)** ⇒ 立刻红。**已跑过**。
-                        _arr = widget._upper_rough_now() or []
+                        _arr = widget._upper_rough_now()
+                        _arr = [] if _arr is None else _arr
                         _Ri = widget._R_inner
                         _n = len(_arr) - 1
                         _worst = -1e9

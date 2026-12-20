@@ -9,6 +9,11 @@
 
 extern double sqrt(double);
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MF_INLINE static inline __attribute__((always_inline))
+#else
+#define MF_INLINE static inline
+#endif
 static inline double m_abs(double x) { return x < 0. ? -x : x; }
 static inline double m_min(double a, double b) { return a < b ? a : b; }
 static inline double m_max(double a, double b) { return a > b ? a : b; }
@@ -20,7 +25,7 @@ typedef struct {
     int n;
 } Shoulder;
 
-static double shoulder_at(const Shoulder *sh, double x)
+MF_INLINE double shoulder_at(const Shoulder *sh, double x)
 {
     x = m_abs(x);
     if (x >= sh->width) return 0.;
@@ -40,17 +45,17 @@ static double shoulder_at(const Shoulder *sh, double x)
     return a0 + (b0 - a0) * fraction;
 }
 
-static double shape_at(const double *shape, int nshape, double r, double dx)
+MF_INLINE double shape_at(const double *shape, int nshape, double r, double dx)
 {
     int sn = nshape - 1;
     double z = (dx + r) / (2.0 * r) * (double)sn;
-    if (z <= 0.0) return shape[0];
+    if (!(z > 0.0)) return shape[0];
     if (z >= (double)sn) return shape[sn];
     int i = (int)z;
     return shape[i] + (shape[i + 1] - shape[i]) * (z - i);
 }
 
-static void geom_at(const double *shape, int nshape, double r,
+MF_INLINE void geom_at(const double *shape, int nshape, double r,
     int has_lift, double lift_scale, const Shoulder *sh,
     double dx, double *floor_v, double *roof_v, double *off_v)
 {
@@ -64,8 +69,93 @@ static void geom_at(const double *shape, int nshape, double r,
     *off_v = shape_at(shape, nshape, r, dx);
 }
 
+/* Scalar contact/column queries mirroring _MoundProfile.contact/column. */
+EXPORT double shalou_mound_contact(
+    double dx, double apex, double radius, const double *shape, int nshape,
+    int has_lift, double lift_scale, double sh_width,
+    const double *sh_xs, const double *sh_vals, int nsh)
+{
+    if (!shape || nshape < 2 || radius <= 0.0) return 0.0;
+    Shoulder sh;
+    sh.width = sh_width; sh.xs = sh_xs; sh.vals = sh_vals; sh.n = has_lift ? nsh : 0;
+    double fl, rf, off;
+    geom_at(shape, nshape, radius, has_lift, lift_scale, &sh, dx, &fl, &rf, &off);
+    double p = apex + off;
+    return p < fl ? fl : (p > rf ? rf : p);
+}
+
+EXPORT int shalou_mound_contact_many(
+    int n, const double *dxs, double apex,
+    double radius, const double *shape, int nshape,
+    int has_lift, double lift_scale, double sh_width,
+    const double *sh_xs, const double *sh_vals, int nsh,
+    double *out)
+{
+    if (n <= 0) return 1;
+    if (!dxs || !out || !shape || nshape < 2 || radius <= 0.0) return 0;
+    Shoulder sh;
+    sh.width = sh_width; sh.xs = sh_xs; sh.vals = sh_vals;
+    sh.n = has_lift ? nsh : 0;
+    for (int i = 0; i < n; ++i) {
+        double fl, rf, off;
+        geom_at(shape, nshape, radius, has_lift, lift_scale, &sh, dxs[i],
+                &fl, &rf, &off);
+        double p = apex + off;
+        out[i] = p < fl ? fl : (p > rf ? rf : p);
+    }
+    return 1;
+}
+
+EXPORT int shalou_mound_contact_many_packed(const double *d, const unsigned long long *p)
+{
+    int n = (int)d[0];
+    double apex = d[1], radius = d[2];
+    int has_lift = (int)d[3];
+    double lift_scale = d[4], sh_width = d[5], offset = d[6];
+    int nshape = (int)d[7], nsh = (int)d[8];
+    const double *dxs = (const double *)(unsigned long long)p[0];
+    const double *shape = (const double *)(unsigned long long)p[1];
+    const double *sh_xs = (const double *)(unsigned long long)p[2];
+    const double *sh_vals = (const double *)(unsigned long long)p[3];
+    double *out = (double *)(unsigned long long)p[4];
+    if (n <= 0) return 1;
+    if (!dxs || !out || !shape || nshape < 2 || radius <= 0.0) return 0;
+    Shoulder sh;
+    sh.width = sh_width; sh.xs = sh_xs; sh.vals = sh_vals;
+    sh.n = has_lift ? nsh : 0;
+    for (int i = 0; i < n; ++i) {
+        double fl, rf, off;
+        geom_at(shape, nshape, radius, has_lift, lift_scale, &sh, dxs[i],
+                &fl, &rf, &off);
+        double pv = apex + off;
+        double yc = pv < fl ? fl : (pv > rf ? rf : pv);
+        out[i] = offset + yc;
+    }
+    return 1;
+}
+
+EXPORT int shalou_mound_column(
+    double dx, double apex, double radius, const double *shape, int nshape,
+    int has_lift, double lift_scale, double sh_width,
+    const double *sh_xs, const double *sh_vals, int nsh, double *out)
+{
+    if (!shape || nshape < 2 || radius <= 0.0 || !out) return 0;
+    Shoulder sh;
+    sh.width = sh_width; sh.xs = sh_xs; sh.vals = sh_vals; sh.n = has_lift ? nsh : 0;
+    double fl, rf, off;
+    geom_at(shape, nshape, radius, has_lift, lift_scale, &sh, dx, &fl, &rf, &off);
+    double p = apex + off;
+    double yc = p < fl ? fl : (p > rf ? rf : p);
+    out[0] = yc;
+    out[1] = (fl < p && p < rf) ? 1.0 : 0.0;
+    out[2] = yc - fl;
+    out[3] = fl;
+    out[4] = rf;
+    return 1;
+}
+
 /* Mirrors _mound_wall_cross(apex). Returns up to 2 crossings. */
-static int wall_cross(const double *shape, int nshape, double r, double apex,
+MF_INLINE int wall_cross(const double *shape, int nshape, double r, double apex,
     int has_lift, double lift_scale, const Shoulder *sh, double *out)
 {
     if (apex <= 0.0) return 0;
@@ -94,7 +184,7 @@ static int wall_cross(const double *shape, int nshape, double r, double apex,
     return nout;
 }
 
-static int lower_bound(const double *a, int n, double x)
+MF_INLINE int lower_bound(const double *a, int n, double x)
 {
     int lo = 0, hi = n;
     while (lo < hi) {
@@ -286,4 +376,62 @@ EXPORT int shalou_mound_draw(
     out_counts[0] = count;
     out_counts[1] = visible;
     return 1;
+}
+
+/* Batch column/bounds query mirroring _MoundProfile.column and bounds. */
+EXPORT int shalou_launch_columns(
+    int n, const double *dx, const double *shape, int nshape, double radius,
+    double apex, int has_lift, double lift_scale, double sh_width,
+    const double *sh_xs, const double *sh_vals, int nsh,
+    double *out_y, double *out_roof, unsigned char *out_keep)
+{
+    if (n < 0 || nshape < 2 || radius <= 0.0) return 0;
+    if (n > 0 && (!dx || !shape || !out_y || !out_roof || !out_keep)) return 0;
+    Shoulder sh;
+    sh.width = sh_width; sh.xs = sh_xs; sh.vals = sh_vals; sh.n = nsh;
+    double r = radius;
+    for (int i = 0; i < n; ++i) {
+        double d = dx[i];
+        double x = d > -r ? d : -r;
+        if (x > r) x = r;
+        double d2 = r * r - x * x;
+        double half = d2 > 0.0 ? sqrt(d2) : 0.0;
+        double floor_v = r - half;
+        double roof = r + half;
+        if (has_lift) roof += lift_scale * shoulder_at(&sh, x);
+        double off = shape_at(shape, nshape, r, d);
+        double p = apex + off;
+        double y = p < floor_v ? floor_v : (p > roof ? roof : p);
+        int free = floor_v < p && p < roof;
+        double thick = y - floor_v;
+        out_y[i] = y;
+        out_keep[i] = (unsigned char)(free || !(thick > 0.0));
+        double xb = d < -r ? -r : d;
+        if (xb > r) xb = r;
+        double d2b = r * r - xb * xb;
+        if (d2b < 0.0) d2b = 0.0;
+        double halfb = sqrt(d2b);
+        double rooff = r + halfb;
+        if (has_lift) rooff += lift_scale * shoulder_at(&sh, xb);
+        out_roof[i] = rooff;
+    }
+    return 1;
+}
+
+
+/* Two-argument packed entry: d[0..20] scalars, p[0..7] pointers. */
+EXPORT int shalou_mound_draw_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_mound_draw(
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8],
+        (const double *)(unsigned long long)p[0], (int)d[9],
+        (const double *)(unsigned long long)p[1], (int)d[10],
+        (int)d[11], d[12], d[13],
+        (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3], (int)d[14],
+        (float *)(unsigned long long)p[4], (int)d[15],
+        (float *)(unsigned long long)p[5], (int)d[16],
+        d[17], d[18], d[19],
+        (float *)(unsigned long long)p[6], (int)d[20],
+        (int *)(unsigned long long)p[7]);
 }

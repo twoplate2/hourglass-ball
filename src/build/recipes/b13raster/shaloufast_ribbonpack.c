@@ -58,3 +58,22 @@ EXPORT int shalou_ribbon_pack(
     }
     return 1;
 }
+
+
+/* Two-argument packed entry: d[0..5] scalars, p[0..8] pointers. */
+EXPORT int shalou_ribbon_pack_packed(const double *d, const unsigned long long *p)
+{
+    return shalou_ribbon_pack(
+        (int)d[0],
+        (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1],
+        (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (const double *)(unsigned long long)p[4],
+        (const double *)(unsigned long long)p[5],
+        d[1], d[2], d[3],
+        (int)d[4],
+        (const double *)(unsigned long long)p[6],
+        (const double *)(unsigned long long)p[7],
+        (float *)(unsigned long long)p[8], (int)d[5]);
+}

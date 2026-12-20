@@ -23,10 +23,10 @@ static double surf_interp(double x, const float *px, const float *py, int n)
 }
 
 /* Writes max(bowl[i], float32(interp(xs[i], polyline))) to out[i]. */
-EXPORT int shalou_surface_from_carve(
+static int surface_from_carve_impl(
     int vertex_floats, const float *vertices,
     int n, const double *xs, const double *bowl, double floor,
-    double *out)
+    double *out, double *min_out)
 {
     if (vertex_floats < 0 || vertex_floats % 16 != 0) return 0;
     int nq = vertex_floats / 16;
@@ -44,6 +44,7 @@ EXPORT int shalou_surface_from_carve(
             ++npts;
         }
     }
+    double mn = 0.0;
     for (int i = 0; i < n; ++i) {
         double v;
         if (npts == 0) v = floor;
@@ -51,7 +52,41 @@ EXPORT int shalou_surface_from_carve(
         /* np.interp(...).astype(float32) then np.maximum(float64 bowl, float32) */
         float vf = (float)v;
         double vd = (double)vf;
-        out[i] = bowl[i] > vd ? bowl[i] : vd;
+        double r = bowl[i] > vd ? bowl[i] : vd;
+        out[i] = r;
+        if (min_out && (i == 0 || r < mn)) mn = r;
     }
+    if (min_out) *min_out = n > 0 ? mn : 0.0;
     return 1;
+}
+
+EXPORT int shalou_surface_from_carve(
+    int vertex_floats, const float *vertices,
+    int n, const double *xs, const double *bowl, double floor,
+    double *out)
+{
+    return surface_from_carve_impl(vertex_floats, vertices, n, xs, bowl,
+                                   floor, out, 0);
+}
+
+EXPORT int shalou_surface_from_carve_min(
+    int vertex_floats, const float *vertices,
+    int n, const double *xs, const double *bowl, double floor,
+    double *out, double *min_out)
+{
+    return surface_from_carve_impl(vertex_floats, vertices, n, xs, bowl,
+                                   floor, out, min_out);
+}
+
+
+/* Two-argument packed entry: d[0..2] scalars, p[0..4] pointers. */
+EXPORT int shalou_surface_from_carve_min_packed(const double *d,
+                                                const unsigned long long *p)
+{
+    return shalou_surface_from_carve_min(
+        (int)d[0], (const float *)(unsigned long long)p[0], (int)d[1],
+        (const double *)(unsigned long long)p[1],
+        (const double *)(unsigned long long)p[2], d[2],
+        (double *)(unsigned long long)p[3],
+        (double *)(unsigned long long)p[4]);
 }
