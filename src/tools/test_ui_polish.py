@@ -146,6 +146,13 @@ class StartupScreenTests(unittest.TestCase):
         self.assertTrue(pick({"duration": 60}))
         self.assertTrue(pick({"fixed_grid": True}))
         self.assertFalse(pick({"fixed_grid": False}))
+        gpu = method('HourglassApp', '_initial_gpu_grains')
+        self.assertTrue(gpu({}, True))
+        self.assertTrue(gpu({"duration": 60}, True))
+        self.assertTrue(gpu({"fixed_grid": True}, True))
+        self.assertTrue(gpu({"fixed_grid": True, "gpu_grains": True}, True))
+        self.assertFalse(gpu({"fixed_grid": True, "gpu_grains": False}, True))
+        self.assertFalse(gpu({"fixed_grid": False}, False))
 
 
 class SettingsHoldTests(unittest.TestCase):

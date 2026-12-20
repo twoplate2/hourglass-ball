@@ -9191,6 +9191,11 @@ class HourglassApp(App):
     def _initial_grid(cfg):
         return cfg.get("fixed_grid") is not False
 
+    @staticmethod
+    def _initial_gpu_grains(cfg, fixed_grid=True):
+        # 新安装/旧配置缺项时默认勾选 GPU 沙柱；用户主动保存的 false 仍生效。
+        return bool(fixed_grid and cfg.get("gpu_grains") is not False)
+
     def build(self):
         self._sound_popup = None
         self._dev_popup = None
@@ -9241,8 +9246,8 @@ class HourglassApp(App):
         cfg = self.hourglass.load_config()
         self.hourglass.set_fps_cap(cfg.get("fps_cap"))
         self.hourglass.use_fixed_grid = self._initial_grid(cfg)
-        self.hourglass.use_gpu_grains = (self.hourglass.use_fixed_grid
-                                         and cfg.get("gpu_grains") is True)
+        self.hourglass.use_gpu_grains = self._initial_gpu_grains(
+            cfg, self.hourglass.use_fixed_grid)
         if isinstance(cfg.get('duration'), (int, float)) and cfg['duration'] > 0:
             self.hourglass.duration = cfg['duration']
             # ⚠️ **尺寸还没出来就别建** —— `build()` 跑的时候布局还没跑, Widget 还是 Kivy 的
