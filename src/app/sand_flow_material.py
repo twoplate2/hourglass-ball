@@ -1052,7 +1052,8 @@ class SandFlowContext(RenderContext):
         self._mix_key = None
 
     def update_flow(self, elapsed, speed_scale, material, palette,
-                    tail=(0.0, 0.0, 1.0), free=(0.0, 0.0, 1.0, 0.0)):
+                    tail=(0.0, 0.0, 1.0), free=(0.0, 0.0, 1.0, 0.0),
+                    mix_override=None):
         key = (material, palette)
         if key != self._material_key:
             self._material_key = key
@@ -1098,9 +1099,10 @@ class SandFlowContext(RenderContext):
         #        (`hn`/`n`/`n2`, 它们走 `adv` = `sand_clock`, **不受 `sand_mix` 管**)
         #        ⇒ **动的不是颗粒, 是洞和边** —— 颗粒层从头到尾是死的, 而量具看不见。
         #    ⇒ 判据只能直接读那个 uniform: `tools/_probe_sandmix.py`(期望 ≥0.99)。
-        if blend != self._mix_key:
-            self._mix_key = blend
-            self["sand_mix"] = float(blend)
+        target_mix = blend if mix_override is None else mix_override
+        if target_mix != self._mix_key:
+            self._mix_key = target_mix
+            self["sand_mix"] = float(target_mix)
         # 诊断档: 钉住 ⇒ 用于做**确定的** A/B(见 `sand_mix_pin` 的注释)。
         _pin = self["sand_mix_pin"]
         if _pin >= 0.0:
@@ -1176,8 +1178,12 @@ class MoundSurfaceFlowContext(SandFlowContext):
                      (b"vFlow", 2, "float"), (b"vCoverage", 1, "float")])
 
     def update_surface(self, clock, speed_scale, material, palette, cols, diameter, strength):
-        self.update_flow(clock, speed_scale, material, palette)
-        self["sand_mix"] = float(strength)
+        self.update_flow(clock, speed_scale, material, palette,
+                         mix_override=float(strength))
+        if self["sand_mix_pin"] >= 0.0:
+            # Preserve the old update_surface contract: its explicit strength
+            # always wins over the diagnostic pin after update_flow().
+            self["sand_mix"] = float(strength)
         self["surface_phase"] = float((clock * 0.8) % 1.0)
         if strength <= 0.0 or not cols:
             if self._node_count:
@@ -1201,21 +1207,45 @@ class MoundSurfaceFlowContext(SandFlowContext):
             last = min(len(cols)-1, last+1)
         else:
             last = first-1
+        _sqrt = math.sqrt
+        _d = max(2.0, diameter)
+        _clear_den = max(1e-6, 0.35 * diameter)
         for i in range(first, last+1):
             x, y, free, thick = cols[i]
             before = cols[max(0, i - 1)]
             after = cols[min(len(cols) - 1, i + 1)]
             slope = (after[1] - before[1]) / max(1e-6, after[0] - before[0])
-            sphere_roof = radius + math.sqrt(max(0.0, radius*radius - (x-cx)**2))
+            sphere_roof = radius + _sqrt(max(0.0, radius*radius - (x-cx)**2))
             roof = base + sphere_roof
-            depth, dx, dy = receiving_surface_profile(
-                x - cx, diameter, thick, slope, max(0.0,roof-y))
+            off = x - cx
+            u = abs(off) / (2.0 * _d)
+            if thick <= 0.0 or u >= 1.0:
+                depth = dx = dy = 0.0
+            else:
+                weight = 1.0 - u * u * (3.0 - 2.0 * u)
+                depth = min(thick, 0.16 * _d * weight)
+                direction = max(-1.0, min(1.0, off / (0.3 * _d)))
+                direction = direction * (1.5 - 0.5 * direction * direction)
+                distance = 0.28 * _d * weight
+                dx = direction * distance / _sqrt(1.0 + slope * slope)
+                dy = slope * dx
+                cl = roof - y
+                if cl < 0.0:
+                    cl = 0.0
+                t = cl / _clear_den
+                if t > 1.0:
+                    t = 1.0
+                t = t * t * (3.0 - 2.0 * t)
+                f = 0.5 + 0.5 * t
+                depth *= f
+                dx *= f
+                dy *= f
             coverage = 1.0 if depth > 0.0 else 0.0
             visible = visible or coverage > 0.0
             k = count * 14
             vertices[k:k + 14] = (
-                x, y, (x - cx) / diameter, 0.0, dx, dy, coverage,
-                x, y - depth, (x - cx) / diameter, 1.0, dx, dy, coverage)
+                x, y, off / diameter, 0.0, dx, dy, coverage,
+                x, y - depth, off / diameter, 1.0, dx, dy, coverage)
             count += 1
         if count > self._max_nodes:
             raise ValueError("mound flow mesh capacity exceeded")
@@ -1224,6 +1254,31 @@ class MoundSurfaceFlowContext(SandFlowContext):
             self._node_count = 0
             return
         self._mesh.vertices = vertices
+        if count != self._node_count:
+            self._mesh.indices = self._indices[:max(0, count - 1) * 6]
+            self._node_count = count
+
+    def apply_native_surface(self, clock, speed_scale, material, palette,
+                             count, visible, strength):
+        """Finish an update_surface whose vertices were written natively."""
+        self.update_flow(clock, speed_scale, material, palette,
+                         mix_override=float(strength))
+        if self["sand_mix_pin"] >= 0.0:
+            # Preserve the old update_surface contract: its explicit strength
+            # always wins over the diagnostic pin after update_flow().
+            self["sand_mix"] = float(strength)
+        self["surface_phase"] = float((clock * 0.8) % 1.0)
+        if strength <= 0.0 or count <= 0:
+            if self._node_count:
+                self._mesh.indices = []
+                self._node_count = 0
+            return
+        self._mesh.texture = material.texture
+        if not visible:
+            self._mesh.indices = []
+            self._node_count = 0
+            return
+        self._mesh.vertices = self._native_v
         if count != self._node_count:
             self._mesh.indices = self._indices[:max(0, count - 1) * 6]
             self._node_count = count

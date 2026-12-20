@@ -14,6 +14,11 @@ try:
 except ImportError:                      # 兜底: 逐颗 pack_into
     _np = None
 
+try:
+    import perf_native as _perf_native
+except Exception:
+    _perf_native = None
+
 import flow_batch_experiment
 from kivy.graphics import BindTexture, Color, InstructionGroup, Mesh, RenderContext
 from kivy.graphics.opengl import glGetIntegerv, GL_MAX_TEXTURE_SIZE
@@ -23,6 +28,7 @@ CHUNK = 512                 # 每块的槽位数(与沙流一致)
 TEXELS_PER_SPLASH = 4       # left / bottom / right / top
 _FLOAT4 = "<4f"
 _FLT = __import__("struct").Struct(_FLOAT4)
+_FLARE_PACK = __import__("struct").Struct("<5f")
 TEXEL_STEP = 1.0 / (CHUNK * TEXELS_PER_SPLASH)
 TEXEL_STEP_UNIFORM = "texel_step"
 
@@ -128,11 +134,14 @@ _INDICES = (0, 1, 2, 0, 2, 3)
 class SplashBatch:
     """一块 = 最多 `CHUNK` 颗飞溅。多块自动扩展。"""
 
-    __slots__ = ("group", "parts")
+    __slots__ = ("group", "parts", "_data_views", "_data_ptrs_arr")
 
     def __init__(self, group):
         self.group = group
         self.parts = []
+        self._data_views = []
+        self._data_ptrs_arr = (_np.zeros(8, dtype=_np.uint64)
+                               if _np is not None else None)
 
     def _ensure_part(self, chunk):
         if chunk < len(self.parts):
@@ -166,6 +175,18 @@ class SplashBatch:
         part = [mesh, vertices, indices, texture, data, 0]
         mesh.vertices = vertices
         self.parts.append(part)
+        if _np is not None:
+            view = _np.frombuffer(data, dtype=_np.uint8)
+            self._data_views.append(view)
+            idx = len(self.parts) - 1
+            arr = self._data_ptrs_arr
+            if arr is None or arr.size <= idx:
+                size = max(8, (idx + 1) * 2)
+                grown = _np.zeros(size, dtype=_np.uint64)
+                if arr is not None:
+                    grown[:arr.size] = arr
+                arr = self._data_ptrs_arr = grown
+            arr[idx] = view.ctypes.data
         return part
 
     def warm(self, chunk=0):
@@ -252,26 +273,39 @@ class SplashBatch:
         chunks = -(-total // CHUNK) if total else 0
         pack = _FLT.pack_into
         use_np = _np is not None and hasattr(xs, "dtype")
+        ensure = self._ensure_part
+        parts = self.parts
+        blit = flow_batch_experiment.blit_texture
+        native_bounds = False
+        if use_np and total:
+            npfn = globals().get("_perf_native")
+            if npfn is not None and self._data_ptrs_arr is not None:
+                for chunk in range(chunks):
+                    ensure(chunk)
+                native_bounds = npfn.splash_bounds_all(
+                    total, xs, ys, hws, hhs, CHUNK,
+                    self._data_ptrs_arr, chunks)
         for chunk in range(chunks):
             start = chunk * CHUNK
             n = total - start
             if n > CHUNK:
                 n = CHUNK
-            part = self._ensure_part(chunk)
+            part = parts[chunk] if native_bounds else ensure(chunk)
             mesh, _vertices, indices, texture, data, previous = part
             if use_np:
-                # Same float32 payload as before, written directly to the
-                # persistent texture buffer. No temporary array or bytes copy.
-                blk = _np.frombuffer(data, dtype="<f4", count=4*n).reshape(n,4)
-                x = xs[start:start + n]
-                y = ys[start:start + n]
-                hw = hws[start:start + n]
-                hh = hhs[start:start + n]
-                blk[:, 0] = x - hw
-                blk[:, 1] = y - hh
-                blk[:, 2] = x + hw
-                blk[:, 3] = y + hh
-                del blk
+                if not native_bounds:
+                    # Same float32 payload as before, written directly to the
+                    # persistent texture buffer. No temporary array or bytes copy.
+                    blk = _np.frombuffer(data, dtype="<f4", count=4*n).reshape(n,4)
+                    x = xs[start:start + n]
+                    y = ys[start:start + n]
+                    hw = hws[start:start + n]
+                    hh = hhs[start:start + n]
+                    blk[:, 0] = x - hw
+                    blk[:, 1] = y - hh
+                    blk[:, 2] = x + hw
+                    blk[:, 3] = y + hh
+                    del blk
             else:
                 off = 0
                 for k in range(start, start + n):
@@ -297,9 +331,8 @@ class SplashBatch:
                     data[n*16:old_live*16] = PAD * (old_live-n)
                     _upload = old_live
             if _upload:
-                flow_batch_experiment.blit_texture(
-                    texture, data, _upload * TEXELS_PER_SPLASH)
-        for part in self.parts[chunks:]:
+                blit(texture, data, _upload * TEXELS_PER_SPLASH)
+        for part in parts[chunks:]:
             if part[5]:
                 part[0].indices = array("H")
                 part[5] = 0
@@ -410,12 +443,19 @@ class ColoredSplashBatch(SplashBatch):
         rgba = _tint_bytes(colours, count)
         super().update_arrays(count, xs, ys, hws, hhs, previous_count=self._last_count)
         self._last_count = count
-        for chunk in range(-(-count // CHUNK) if count else 0):
+        if not count:
+            return
+        mv = memoryview(rgba)
+        parts = self.tint_parts
+        blit = flow_batch_experiment.blit_texture
+        for chunk in range(-(-count // CHUNK)):
             start = chunk * CHUNK
-            n = min(CHUNK, count - start)
-            texture, data, _binding = self.tint_parts[chunk]
-            data[:n * 4] = rgba[start * 4:(start + n) * 4]
-            flow_batch_experiment.blit_texture(texture, data, n)
+            n = count - start
+            if n > CHUNK:
+                n = CHUNK
+            texture, data, _binding = parts[chunk]
+            data[:n * 4] = mv[start * 4:(start + n) * 4]
+            blit(texture, data, n)
 
 
 def available():
@@ -979,29 +1019,24 @@ def install_flares(widget_class):
         if n == 0:
             self._flare_batches.update_raw(b"", 0)
             return
-        np = _np
-        if np is None:
-            return draw(self, now)
-        # ⚠️ 每个算式都要与逐颗版**逐字对齐** —— 尤其 `right = left + w`
-        #    (不是 `x + w/2`): Kivy 的 `Rectangle` 就是按 `pos + size` 算角点的, 而
-        #    `(x - w/2) + w` 与 `x + w/2` 在浮点下**不保证相等**。
-        fx = np.fromiter((f["x"] for f in flares), dtype=np.float64, count=n)
-        fy = np.fromiter((f["y"] for f in flares), dtype=np.float64, count=n)
-        fe = np.fromiter((f["end"] for f in flares), dtype=np.float64, count=n)
-        life = fe - now
-        np.maximum(life, 0.0, out=life)
-        life /= 0.08
-        w = 2.0 + life * 2.0
-        h = 0.8 + life * 0.4
-        left = fx - w * 0.5
-        bottom = fy - h * 0.5
-        blk = np.empty((n, FLARE_TEXELS), dtype="<f4")
-        blk[:, 0] = left
-        blk[:, 1] = bottom
-        blk[:, 2] = left + w
-        blk[:, 3] = bottom + h
-        blk[:, 4] = 0.45 * life
-        self._flare_batches.update_raw(blk.tobytes(), n)
+        raw = getattr(self, "_flare_raw_buf", None)
+        need = n * 20
+        if raw is None or len(raw) < need:
+            raw = self._flare_raw_buf = bytearray(max(need, 512))
+        pack_into = _FLARE_PACK.pack_into
+        off = 0
+        for f in flares:
+            life = f["end"] - now
+            if life < 0.0:
+                life = 0.0
+            life = life / 0.08
+            w = 2.0 + life * 2.0
+            h = 0.8 + life * 0.4
+            left = f["x"] - w * 0.5
+            bottom = f["y"] - h * 0.5
+            pack_into(raw, off, left, bottom, left + w, bottom + h, 0.45 * life)
+            off += 20
+        self._flare_batches.update_raw(memoryview(raw)[:need], n)
 
     draw_flares_batched._flare_batched = True
     widget_class._build_dynamic_canvas = build_wrapper

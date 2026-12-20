@@ -571,6 +571,9 @@ class GentleFlow(VolumeFlow):
 
     def coordinate(self, t):
         if getattr(t, 'ndim', 0):
+            # Most frames have every live birth inside the flat cruise span.
+            if t.size and t.min() >= self.flat_start and t.max() <= self.flat_end:
+                return self.at_flat + self.peak * (t - self.flat_start)
             c = self.at_flat + self.peak * (t - self.flat_start)
             for mask, law in [
                 (t < self.start, lambda x: _head_charge(self.base.depth_at(x))/self.stretch),
@@ -634,7 +637,11 @@ class GentleFlow(VolumeFlow):
 
     def motion(self, age, lane, jitter, outlet, scale, *, birth=None, bulk=True):
         if birth is not None:
-            bulk = bulk | (birth >= self.tip_start)
+            if getattr(birth, "ndim", 0):
+                if birth.size and birth.max() >= self.tip_start:
+                    bulk = bulk | (birth >= self.tip_start)
+            elif birth >= self.tip_start:
+                bulk = True
         return super().motion(age, lane, jitter, outlet, scale, birth=birth, bulk=bulk)
 
 

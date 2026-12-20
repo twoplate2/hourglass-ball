@@ -63,7 +63,8 @@ def contact_upper_bound(top, curve, cx, half):
     if len(xs)<2:return top
     lo=max(0,int(math.floor((cx-half-x0)*scale)))
     hi=min(int(n1),int(math.ceil((cx+half-x0)*scale)))
-    return max(top,max(ys[lo:hi+1]))
+    seg=ys[lo:hi+1]
+    return max(top,float(seg.max()) if hasattr(seg,"max") else max(seg))
 
 
 

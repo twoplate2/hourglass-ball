@@ -11,6 +11,10 @@ try:
     import numpy as np
 except ImportError:
     np=None
+try:
+    import perf_native as _perf_native
+except Exception:
+    _perf_native = None
 
 
 def write_mound_quads(carve, band, cols, cx, top, strength, diameter, max_width):
@@ -137,7 +141,7 @@ class VolumeColumns:
         return list(zip(cache[2], (bottom+y).tolist(), free.tolist(), (y-floor).tolist()))
 
 
-    def sample_heights(self, profile, n, apex, start=None, inv=None):
+    def sample_heights(self, profile, n, apex, start=None, inv=None, out=None, base=None):
         """Reuse interpolation indices and glass limits across blended surfaces.
 
         The particle curve and splash table use different floating point
@@ -157,50 +161,80 @@ class VolumeColumns:
             if len(self._contact_axes) >= 4:
                 self._contact_axes.clear()
             self._contact_axes[key] = axes
-        return self._sample_surface(profile.shape, apex, axes)[1]
+        if _perf_native is not None:
+            got = _perf_native.sample_heights(profile, n, apex, axes, out, base, self)
+            if got is not None:
+                return got
+        surface = self._sample_surface(profile.shape, apex, axes)[1]
+        if base is not None:
+            surface = base + surface
+        if out is not None:
+            out[:] = surface
+            return out
+        return surface
 
 
 class BlendedArea:
     def __init__(self,low,high,weight,shape,columns,lift=None):
         self.low,self.high,self.weight=low.heap,high.heap,weight
         self.capacity=low.heap.capacity
-        offsets=[]
-        for i,value in enumerate(shape):
-            offsets.append(value)
-            if i+1<len(shape):offsets.append((value+shape[i+1])*.5)
         self.columns = columns if np is not None else None
         self.weights=columns.weights
         if np is not None:
-            offsets=np.asarray(offsets)
-            self.starts=columns.bottom-offsets;self.ends=columns.top-offsets
+            shp=np.asarray(shape,dtype=np.float64)
+            offsets=np.empty(2*len(shp)-1,dtype=np.float64)
+            offsets[0::2]=shp
+            if len(shp)>1:
+                offsets[1::2]=(shp[:-1]+shp[1:])*.5
+            self.starts=columns.bottom-offsets
+            self.ends=columns.top-offsets
+            self.minimum=float(self.starts.min())
+            self.maximum=float(self.ends.max())
+            self.lift=lift
+            if lift:
+                self.capacity += lift[0] * columns.extra_capacity
+                self.ends += lift[0] * columns.extra
+                self.maximum=float(self.ends.max())
         else:
+            offsets=[]
+            for i,value in enumerate(shape):
+                offsets.append(value)
+                if i+1<len(shape):offsets.append((value+shape[i+1])*.5)
             self.starts=[a-b for a,b in zip(columns.bottom,offsets)]
             self.ends=[a-b for a,b in zip(columns.top,offsets)]
-        self.minimum=float(min(self.starts));self.maximum=float(max(self.ends))
-        self.lift=lift
-        if lift:
-            self.capacity += lift[0] * columns.extra_capacity
-            if np is not None:
-                self.ends += lift[0] * columns.extra
-            else:
+            self.minimum=float(min(self.starts));self.maximum=float(max(self.ends))
+            self.lift=lift
+            if lift:
+                self.capacity += lift[0] * columns.extra_capacity
                 self.ends = [a+lift[0]*b for a,b in zip(self.ends,columns.extra)]
-            self.maximum=float(max(self.ends))
+                self.maximum=float(max(self.ends))
         self.iterations=0
 
-    def _value_slope(self,height):
+    def _value(self,height):
         if np is not None:
-            depth=np.maximum(0.,np.minimum(height,self.ends)-self.starts)
-            value=float(np.dot(self.weights,depth))
-            active=(height>self.starts)&(height<self.ends)
-            return value,float(self.weights[active].sum())
-        value=slope=0.
+            depth=np.minimum(height,self.ends)
+            depth-=self.starts
+            np.maximum(depth,0.,out=depth)
+            return float(np.dot(self.weights,depth))
+        value=0.
         for start,end,weight in zip(self.starts,self.ends,self.weights):
             value+=weight*max(0.,min(height,end)-start)
+        return value
+
+    def _slope(self,height):
+        if np is not None:
+            active=(height>self.starts)&(height<self.ends)
+            return float(self.weights[active].sum())
+        slope=0.
+        for start,end,weight in zip(self.starts,self.ends,self.weights):
             if start<height<end:slope+=weight
-        return value,slope
+        return slope
+
+    def _value_slope(self,height):
+        return self._value(height),self._slope(height)
 
     def area_at(self,height):
-        return max(0.,min(self.capacity,self._value_slope(height)[0]))
+        return max(0.,min(self.capacity,self._value(height)))
 
     def height_at(self,area):
         if area<=0.:return self.minimum
@@ -209,11 +243,17 @@ class BlendedArea:
         height=a+(b-a)*self.weight
         lo,hi=self.minimum,self.maximum
         tolerance=max(1e-12,self.capacity*1e-11)
+        if np is not None and _perf_native is not None:
+            got=_perf_native.blend_height_area(self,area,height,lo,hi,tolerance)
+            if got is not None:
+                self.iterations=got[1]
+                return got[0]
         for iteration in range(48):
-            value,slope=self._value_slope(height)
+            value=self._value(height)
             self.iterations=iteration+1
             error=value-area
             if abs(error)<=tolerance:return height
+            slope=self._slope(height)
             if error>0.:hi=height
             else:lo=height
             candidate=height-error/slope if slope>0. else (lo+hi)*.5
@@ -228,12 +268,41 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.):
     # The original profile methods continue to own every contact/render path.
     result=object.__new__(type(low))
     result.radius=low.radius
-    result.shape=tuple(a+(b-a)*weight for a,b in zip(low.shape,high.shape))
-    if inclination != 1.:
-        result.shape = tuple(value * inclination for value in result.shape)
     # The usable flare is part of the glass. Its capacity does not depend
     # on how much has landed or the shape of this frame's free surface.
     lift = (1., columns.shoulder.at) if columns.shoulder else None
+    if np is not None and _perf_native is not None:
+        got = _perf_native.blend_profile_fast(low, high, weight, inclination,
+                                              columns, lift, closing, landed)
+        if got is not None:
+            shape_arr, starts, ends, capacity, minimum, maximum = got
+            result.shape = tuple(shape_arr.tolist())
+            result._shape_np = shape_arr
+            result._shape_ptr = shape_arr.ctypes.data
+            result.xs = low.xs; result.flat = low.flat
+            result.slope_l = abs(result.shape[0]) / result.radius
+            result.slope_r = abs(result.shape[-1]) / result.radius
+            heap = object.__new__(BlendedArea)
+            heap.low = low.heap; heap.high = high.heap; heap.weight = weight
+            heap.capacity = capacity; heap.columns = columns
+            heap.weights = columns.weights
+            heap.starts = starts; heap.ends = ends
+            heap.minimum = minimum; heap.maximum = maximum
+            heap.lift = lift; heap.iterations = 0
+            result.heap = heap
+            result._ctab_axes = None; result._geom_cache = {}
+            return result
+    if np is not None:
+        lo=np.asarray(low.shape,dtype=np.float64)
+        hi=np.asarray(high.shape,dtype=np.float64)
+        shp=lo+(hi-lo)*weight
+        if inclination != 1.:
+            shp *= inclination
+        result.shape=tuple(shp.tolist())
+    else:
+        result.shape=tuple(a+(b-a)*weight for a,b in zip(low.shape,high.shape))
+        if inclination != 1.:
+            result.shape = tuple(value * inclination for value in result.shape)
     if closing:
         # A dimensionless equilibrium slope. As the available air runs out
         # the contact patch spreads, leaving progressively shorter flanks.
@@ -255,6 +324,9 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.):
     result.xs=low.xs;result.flat=low.flat
     result.slope_l=abs(result.shape[0])/result.radius
     result.slope_r=abs(result.shape[-1])/result.radius
+    if np is not None:
+        result._shape_np=np.asarray(result.shape,dtype=np.float64)
+        result._shape_ptr=result._shape_np.ctypes.data
     result.heap=BlendedArea(low,high,weight,result.shape,columns,lift)
     result._ctab_axes=None;result._geom_cache={}
     return result

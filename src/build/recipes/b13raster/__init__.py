@@ -12,11 +12,13 @@ class B13RasterRecipe(Recipe):
     def build_arch(self, arch):
         out = Path(self.get_build_dir(arch.arch))
         out.mkdir(parents=True, exist_ok=True)
+        here = Path(__file__).parent
+        fast_sources = [str(p) for p in sorted(here.glob("shaloufast*.c"))]
         subprocess.run([arch.clang_exe, "--target=" + arch.target, "-std=c99", "-O3",
                         "-fPIC", "-fno-math-errno", "-ffp-contract=off", "-shared",
                         "-Wl,-soname,libb13raster.so", "-Wl,-z,max-page-size=16384",
-                        str(Path(__file__).with_name("raster.c")),
-                        str(Path(__file__).with_name("splash.c")), "-o",
+                        str(here / "raster.c"),
+                        str(here / "splash.c"), *fast_sources, "-o",
                         str(out / "libb13raster.so"), "-lm"], check=True)
 
 

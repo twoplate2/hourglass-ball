@@ -47,6 +47,23 @@ def _valid(arrays, n):
         and a.size >= n and a.flags.c_contiguous and a.flags.aligned for a in arrays)
 
 
+def _valid_cached(w, tag, arrays, n):
+    """Validate array contracts once per array set instead of every frame."""
+    cache = getattr(w, "_splash_native_checked", None)
+    if cache is None:
+        cache = w._splash_native_checked = {}
+    ids = tuple(map(id, arrays))
+    hit = cache.get(tag)
+    if hit is not None and hit[0] == ids and 0 < n <= hit[1]:
+        return True
+    if not _valid(arrays, n):
+        return False
+    min_size = min(a.size for a in arrays)
+    # Keep references to the validated arrays so id() values cannot be reused.
+    cache[tag] = (ids, min_size, arrays)
+    return True
+
+
 def appearance(w, vertices, scale, grain, contact):
     """Return the same visible sizes and RGBA8 slots as the NumPy path."""
     kernels = functions()
@@ -54,23 +71,40 @@ def appearance(w, vertices, scale, grain, contact):
         return None
     n = w._sn
     inputs = (w.sx, w.sy, w.svx, w.svy, w.srest, w.sstill, w.sgd, w.shh, w.srw, w.srh)
-    if not _valid(inputs, n):
+    if not _valid_cached(w, "app", inputs, n):
         return None
-    quads = np.asarray(vertices, dtype=np.float32).reshape(-1, 4, 4)
+    if getattr(vertices, "typecode", None) == "f":
+        quads = np.frombuffer(vertices, dtype=np.float32).reshape(-1, 4, 4)
+    else:
+        quads = np.asarray(vertices, dtype=np.float32).reshape(-1, 4, 4)
     valid = quads[quads[:, 1, 0] > quads[:, 0, 0]]
     if not len(valid):
         return None
     points = np.ascontiguousarray(valid[:, :2, :2].reshape(-1, 2))
-    palette = np.asarray((*w.sand_base, *w.sand_light), dtype=np.float64)
-    if palette.shape != (6,):
-        return None
+    palette_key = (w.sand_base, w.sand_light)
+    palette_cache = getattr(w, "_splash_palette_cache", None)
+    if palette_cache is not None and palette_cache[0] == palette_key:
+        palette = palette_cache[1]
+    else:
+        palette = np.asarray((*w.sand_base, *w.sand_light), dtype=np.float64)
+        if palette.shape != (6,):
+            return None
+        w._splash_palette_cache = (palette_key, palette)
     strength = max(0., min(1.5, grain/.35))
     center = half = coverage = 0.
     if contact is not None:
         center, half, clearance = contact
         coverage = max(0., min(1., (2.1*half-clearance)/max(1., .65*half)))
-    hw, hh = np.empty((2, n), dtype=np.float64)
-    colours = np.empty((n, 4), dtype=np.uint8)
+    buf = getattr(w, "_splash_app_buf", None)
+    if buf is None or buf[0].size < n:
+        cap = max(n, 512)
+        buf = w._splash_app_buf = (np.empty(cap, dtype=np.float64),
+                                   np.empty(cap, dtype=np.float64),
+                                   np.empty((cap, 4), dtype=np.uint8))
+        w._splash_app_ptrs = (buf[0].ctypes.data, buf[1].ctypes.data,
+                              buf[2].ctypes.data)
+    hw, hh, colours = buf
+    hw, hh, colours = hw[:n], hh[:n], colours[:n]
     kernels[0](n, *inputs, len(points), points, palette, scale, strength,
                center, half, coverage, hw, hh, colours)
     return hw, hh, colours
@@ -102,7 +136,8 @@ def advance(w, table, radius, inv, bottom, center, gravity, jet):
     n = w._sn
     fields = (w.sx, w.sy, w.svx, w.svy, w.srest, w.sstill, w.shas, w.saway,
               w.sdt, w.sgd, w.shw, w.shh)
-    if (not _valid(fields + (w.srw, w.srh), n)
+    arrays = fields + (w.srw, w.srh)
+    if (not _valid_cached(w, "adv", arrays, n)
             or not all(a.flags.writeable for a in fields[:8] + (w.srw, w.srh))):
         return None
     heights = np.ascontiguousarray(table, dtype=np.float64)
@@ -113,26 +148,29 @@ def advance(w, table, radius, inv, bottom, center, gravity, jet):
         left = right = np.empty(0, dtype=np.float64)
     else:
         low, high, row_inv, left, right = jet
-        if not _valid((left, right), len(left)):
+        if not _valid_cached(w, "jet", (left, right), len(left)):
             return None
         margin = .1 * w._contact_flow_diameter()
     min_vx, damp, rest_life, still_life, gain = w._splash_limits
-    keep = np.empty(n, dtype=np.bool_)
-    rolling = np.empty(n, dtype=np.uint8)
-    slope = np.empty(n, dtype=np.float64)
-    stats = np.zeros(4, dtype=np.int32)
+    buf = getattr(w, "_splash_native_buf", None)
+    if buf is None or buf[0].size < n:
+        cap = max(n, 512)
+        buf = w._splash_native_buf = (
+            np.empty(cap, dtype=np.bool_), np.empty(cap, dtype=np.uint8),
+            np.empty(cap, dtype=np.float64), np.zeros(4, dtype=np.int32))
+    keep, rolling, slope, stats = buf
+    keep, rolling, slope = keep[:n], rolling[:n], slope[:n]
+    stats.fill(0)
     # Validate before the first write. Never retry an integrated frame.
     kernels[2](n, *fields, len(heights), heights, w._cx, radius, radius**2,
                inv, bottom, center, gravity, min_vx, rest_life, still_life,
                len(left), left, right, low, high, row_inv, margin,
                keep, rolling, slope, stats)
     w.srw[:n], w.srh[:n] = w.shw[:n], w.shh[:n]
-    # Use the same hypot implementation, operand order and two index groups
-    # as _surface_step and _vector. A libm change can accumulate over a run.
-    for group in (1, 2):
-        ids = np.flatnonzero(rolling == group)
-        if not ids.size:
-            continue
+    # Use the same hypot implementation, operand order and formulas as
+    # _surface_step and _vector. Both rolling groups use the same update.
+    ids = np.flatnonzero(rolling) if n else np.empty(0, dtype=np.intp)
+    if ids.size:
         dt = w.sdt[ids]
         if gain > 0.:
             m = slope[ids]
