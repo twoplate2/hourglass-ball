@@ -1,7 +1,7 @@
 [app]
 
 # 启动器中显示的可见名称
-title = 跳跳的沙漏 GPU
+title = 跳跳的沙漏
 
 # 内部包名(小写,无空格,无中文)
 package.name = hourglass
