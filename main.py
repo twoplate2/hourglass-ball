@@ -11135,6 +11135,71 @@ class HourglassApp(App):
         # 流沙时让路, 不让它跟帧抢时间; 见 _warm_sand_materials。
         self._sand_warm_queue = list(SAND_PRESETS)
         Clock.schedule_interval(self._warm_sand_materials, 0.05)
+        self._install_swap_skip()
+
+    def _install_swap_skip(self):
+        """Android 上每 N 帧才提交一次缓冲交换（其余帧照常完整渲染）。
+
+        vsync=0 时 eglSwapBuffers 仍被显示缓冲节拍限住（Y700 165Hz 下每帧
+        flip 约 2.4ms，空窗口也就 ~330 FPS）。连续渲染时如果只每 N 帧
+        present 一次，屏幕仍按刷新率拿到最新帧，而内部渲染循环可以跑到
+        N × 刷新率；Y700 实测 N=4：10/40/90s 平均 661 FPS、1% low 250~286。
+        只在 Android、VSync 关闭、帧率上限为 0 时启用；其它平台/设了上限时
+        每个 flip 都照常 present。静止前的最后一帧由 30ms 定时器补一次 swap，
+        避免暂停/弹窗后的最后一次重绘落在被跳过的那几帧里而没上屏。
+        """
+        if platform != "android":
+            return
+        raw = os.environ.get("HG_SWAP_SKIP")
+        if raw is None:
+            try:
+                _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swapskip")
+                if os.path.exists(_p):
+                    with open(_p) as fh:
+                        raw = fh.read().strip() or None
+            except Exception:
+                raw = None
+        try:
+            n = max(1, int(float(raw))) if raw is not None else 4
+        except Exception:
+            n = 4
+        if n <= 1 or os.environ.get("HG_VSYNC", "0") == "1":
+            return
+        self._swap_skip = n
+        self._swap_skip_n = 0
+        self._swap_skip_pending = False
+        self._swap_skip_timer = None
+        orig_flip = Window.flip
+        app = self
+
+        def _flush_pending(_dt):
+            app._swap_skip_timer = None
+            if app._swap_skip_pending:
+                app._swap_skip_pending = False
+                orig_flip()
+
+        def _skip_flip(*a, **k):
+            if app._swap_skip <= 1 or getattr(app.hourglass, "fps_cap", 0):
+                app._swap_skip_pending = False
+                if app._swap_skip_timer is not None:
+                    app._swap_skip_timer.cancel()
+                    app._swap_skip_timer = None
+                return orig_flip(*a, **k)
+            app._swap_skip_n += 1
+            if app._swap_skip_n >= app._swap_skip:
+                app._swap_skip_n = 0
+                app._swap_skip_pending = False
+                if app._swap_skip_timer is not None:
+                    app._swap_skip_timer.cancel()
+                    app._swap_skip_timer = None
+                return orig_flip(*a, **k)
+            app._swap_skip_pending = True
+            if app._swap_skip_timer is None:
+                app._swap_skip_timer = Clock.schedule_once(_flush_pending, 0.03)
+            return None
+
+        Window.flip = _skip_flip
+        print("swap skip: %d frames per present" % n)
 
     def _warm_sand_materials(self, _dt):
         """每帧最多烘**一种**配色的材质。流沙时跳过(返回 True 继续等), 烘完自动停。"""
