@@ -1791,11 +1791,18 @@ class _QuadView:
 
 
 class _MarkerLinesBatch:
-    """One GL_LINES mesh for the 20 surface-marker segments.
+    """One GL_LINES mesh for the 20 surface-marker segments (desktop default).
 
     Kivy's width-1 Line is itself a two-vertex GL line strip; this mesh keeps
     the exact same endpoints and float32 colours while collapsing 20 Color +
     20 Line instructions into one draw call.
+
+    ⚠️ 2026-12-21 实测：Lenovo Y700 (Android 16, Adreno 840) 上这个
+    Mesh(mode="lines") 在 libGLESv2_adreno.so 的 glDrawElements+464 里空指针
+    SIGSEGV（fault addr 0x24），4.1/4.2 因此启动闪退。Android 默认回退到
+    4.1 之前一直沿用的 per-Line 池路径（3.100/4.0 等）；是否影响其它
+    Adreno 型号/驱动尚未验证。不要去掉 `_build_dynamic_canvas` 里的
+    platform 判断，除非已在真机 Adreno 上实测通过。
     """
     __slots__ = ("context", "mesh", "buf", "view", "ptr", "slots", "indices",
                  "active")
@@ -9614,7 +9621,10 @@ class HourglassWidget(Widget):
         self._surface_marker_pool = []
         self._surface_marker_group = InstructionGroup()
         self._marker_lines_batch = None
-        if (os.environ.get("HG_MARKER_LINES", "1") != "0"
+        # Android 默认禁用 Mesh(mode="lines") 批处理（Y700 Adreno 840 实测闪退，
+        # 见 _MarkerLinesBatch）；桌面仍默认启用。HG_MARKER_LINES 仅字面 "0" 为关。
+        _marker_lines_default = "0" if platform == "android" else "1"
+        if (os.environ.get("HG_MARKER_LINES", _marker_lines_default) != "0"
                 and _perf_native is not None
                 and getattr(_perf_native, "marker_vertices_ready", lambda: False)()):
             try:
