@@ -289,6 +289,45 @@ class BlendedArea:
         raise ArithmeticError('Continuous mound volume inverse did not converge')
 
 
+def blend_profile_reuse(low,high,weight,columns,inclination=1.,closing=0.,landed=0.):
+    """Specialized blend_profile(..., reuse=True) path for _sync_mound_frame."""
+    if np is not None and _perf_native is not None:
+        lift = getattr(columns, "_blend_lift", None)
+        if lift is None and columns.shoulder:
+            lift = (1., columns.shoulder.at)
+        got = _perf_native.blend_profile_fast(low, high, weight, inclination,
+                                              columns, lift, closing, landed,
+                                              reuse=True)
+        if got is not None:
+            cached = getattr(columns, "_reuse_blend", None)
+            if cached is not None:
+                result, heap = cached
+                shape_arr, starts, ends, capacity, minimum, maximum = got
+                result._geom_cache.clear()
+                shape = tuple(shape_arr.tolist())
+                result.shape = shape
+                if result._shape_np is not shape_arr:
+                    result._shape_np = shape_arr
+                    result._shape_ptr = shape_arr.ctypes.data
+                radius = result.radius
+                result.slope_l = abs(shape[0]) / radius
+                result.slope_r = abs(shape[-1]) / radius
+                heap.low = low.heap
+                heap.high = high.heap
+                heap.weight = weight
+                heap.capacity = capacity
+                heap.starts = starts
+                heap.ends = ends
+                heap.minimum = minimum
+                heap.maximum = maximum
+                heap.iterations = 0
+                result._ctab_axes = None
+                result._c0 = None
+                return result
+    return blend_profile(low, high, weight, columns, inclination, closing,
+                         landed, reuse=True)
+
+
 def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.,reuse=False):
     if inclination == 1. and not closing and not columns.shoulder:
         if weight<=0.:return low
@@ -329,6 +368,7 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.,re
                 heap.maximum = maximum
                 heap.iterations = 0
                 result._ctab_axes = None
+                result._c0 = None
                 return result
             result = object.__new__(type(low))
             result.radius = low.radius
@@ -359,9 +399,13 @@ def blend_profile(low,high,weight,columns,inclination=1.,closing=0.,landed=0.,re
             heap.maximum = maximum
             heap.iterations = 0
             result._ctab_axes = None
+            result._c0 = None
+            result._c0_fr = None
             return result
     result=object.__new__(type(low))
     result.radius=low.radius
+    result._c0=None
+    result._c0_fr=None
     if np is not None:
         lo=np.asarray(low.shape,dtype=np.float64)
         hi=np.asarray(high.shape,dtype=np.float64)

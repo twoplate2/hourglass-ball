@@ -43,6 +43,7 @@ static inline int finite_d(double x)
 
 typedef struct {
     const double *height;
+    const double *delta;
     int count;
     double radius, inv, bottom;
 } ContactTable;
@@ -53,7 +54,7 @@ static double contact_height(const ContactTable *t, double dx)
     if (!finite_d(z) || z <= -1.) return t->bottom + t->height[0];
     if (z >= t->count - 1) return t->bottom + t->height[t->count - 1];
     int k = (int)z;
-    return t->bottom + t->height[k] + (t->height[k + 1] - t->height[k]) * (z - k);
+    return t->bottom + t->height[k] + t->delta[k] * (z - k);
 }
 
 static int outside_glass(double dx, double dy, double radius_squared)
@@ -104,7 +105,11 @@ EXPORT int shalou_splash_update(
     double low, double high, double row_inv, double margin,
     int32_t *stats)
 {
-    ContactTable tab = {heights, size, radius, inv, bottom};
+    double hdelta[size > 1 ? size : 1];
+    int ndelta = size - 1;
+    for (int i = 0; i < ndelta; ++i)
+        hdelta[i] = heights[i + 1] - heights[i];
+    ContactTable tab = {heights, hdelta, size, radius, inv, bottom};
     Jet jet = {left, right, rows, low, high, row_inv};
     stats[GLASS] = stats[SETTLED] = stats[REENTERED] = stats[EXPIRED] = 0;
     int j = 0;
@@ -381,4 +386,18 @@ EXPORT int shalou_splash_update_particles_packed(const double *d,
         (const double *)(unsigned long long)p[17],
         (const double *)(unsigned long long)p[18],
         d[15], d[16], (int32_t *)(unsigned long long)p[19]);
+}
+
+/* Extended layout d[0..18]: also fills sdt[0:n_old] = d[17] when d[18]>=0. */
+EXPORT int shalou_splash_update_particles_fill_packed(const double *d,
+                                                      const unsigned long long *p)
+{
+    if (d[18] >= 0.0) {
+        double *sdt_w = (double *)(unsigned long long)p[10];
+        int n = (int)d[0];
+        int n_old = (int)d[18];
+        if (n_old > n) n_old = n;
+        for (int i = 0; i < n_old; ++i) sdt_w[i] = d[17];
+    }
+    return shalou_splash_update_particles_packed(d, p);
 }

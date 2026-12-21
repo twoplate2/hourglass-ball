@@ -98,6 +98,34 @@ EXPORT int shalou_sample_heights_packed(const double *d, const unsigned long lon
         (double *)(unsigned long long)p[6], d[3], (int)d[4], 0);
 }
 
+/* Extended layout (d[0..6], p[0..7]): optional corridor max into p[7]. */
+EXPORT int shalou_sample_heights_corridor_packed(const double *d, const unsigned long long *p)
+{
+    int n = (int)d[2];
+    double *out = (double *)(unsigned long long)p[6];
+    int ok = sample_heights_impl(
+        (int)d[0], (const double *)(unsigned long long)p[0], d[1], n,
+        (const int64_t *)(unsigned long long)p[1],
+        (const int64_t *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (const double *)(unsigned long long)p[4],
+        (const double *)(unsigned long long)p[5],
+        out, d[3], (int)d[4], 0);
+    if (ok && d[5] >= 0.0 && p[7] && n > 0) {
+        int lo = (int)d[5];
+        int hi = (int)d[6];
+        if (lo < 0) lo = 0;
+        if (hi >= n) hi = n - 1;
+        if (hi >= lo) {
+            double m = out[lo];
+            for (int i = lo + 1; i <= hi; ++i)
+                if (out[i] > m) m = out[i];
+            ((double *)(unsigned long long)p[7])[0] = m;
+        }
+    }
+    return ok;
+}
+
 /* Builds blend_profile's shape and BlendedArea's starts/ends/capacity/limits
  * in a single pass. Mirrors the NumPy expressions bit for bit. */
 EXPORT int shalou_blend_profile(
@@ -177,6 +205,18 @@ EXPORT int shalou_blend_profile_packed(const double *d, const unsigned long long
 }
 
 /* In-place stable compaction skipping sorted ascending hits. */
+static inline void copy_fwd_doubles(double *dst, const double *src, int n)
+{
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        dst[i] = src[i];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 2];
+        dst[i + 3] = src[i + 3];
+    }
+    for (; i < n; ++i) dst[i] = src[i];
+}
+
 EXPORT int shalou_compact_fields(
     int n, int nhits, const int64_t *hits,
     int nfields, const unsigned long long *ptrs)
@@ -186,18 +226,22 @@ EXPORT int shalou_compact_fields(
         if (hits[i] <= hits[i - 1]) return 0;
     if (nhits && (hits[0] < 0 || hits[nhits - 1] >= n)) return 0;
     if (nhits == 0) return 1;
-    const int first_hit = (int)hits[0];
     for (int f = 0; f < nfields; ++f) {
-        unsigned long long addr = ptrs[f];
-        double *a = (double *)addr;
-        int j = first_hit + 1, k = first_hit, h = 1;
-        while (h < nhits) {
+        double *a = (double *)ptrs[f];
+        int dst = 0, src = 0;
+        for (int h = 0; h < nhits; ++h) {
             int hit = (int)hits[h];
-            while (j < hit) a[k++] = a[j++];
-            ++j;
-            ++h;
+            int len = hit - src;
+            if (len > 0) {
+                if (dst != src)
+                    copy_fwd_doubles(a + dst, a + src, len);
+                dst += len;
+            }
+            src = hit + 1;
         }
-        while (j < n) a[k++] = a[j++];
+        int len = n - src;
+        if (len > 0 && dst != src)
+            copy_fwd_doubles(a + dst, a + src, len);
     }
     return 1;
 }
@@ -964,6 +1008,81 @@ EXPORT int shalou_blend_apex_packed(const double *d, const unsigned long long *p
         (const double *)(unsigned long long)p[6],
         (double *)(unsigned long long)p[7],
         (int *)(unsigned long long)p[8]);
+}
+
+
+/* Fused post-physics settle frame: solve blended apex for `landed`,
+ * sample the contact curve into ys, then settle/compact particles. */
+EXPORT int shalou_settle_frame(
+    int n, int curve_n, double landed, int add_offset,
+    double weight, double capacity, double minimum, double maximum,
+    double tolerance, double lcap, double hcap,
+    int nshape, int ncols, int nlow, const double *lh, const double *la,
+    int nhigh, const double *hh, const double *ha,
+    const double *shape,
+    const int64_t *left, const int64_t *right, const double *t,
+    const double *floor, const double *roof,
+    const double *starts_a, const double *ends_a, const double *weights_a,
+    const double *xs, double *ys,
+    double offset, double inset, double fallback,
+    int nfields, const unsigned long long *fptrs,
+    const double *px, const double *py,
+    int *keep_idx, double *stats)
+{
+    if (nshape < 2 || curve_n <= 0 || n <= 0) return -1;
+    double apex;
+    if (landed <= 0.0) {
+        apex = 0.0;
+    } else {
+        double eff = landed > 1.0 ? 1.0 : landed;
+        double area = eff * capacity;
+        int it = 0;
+        if (!shalou_blend_apex(area, weight, capacity, minimum, maximum,
+                               tolerance, nlow, lh, la, lcap,
+                               nhigh, hh, ha, hcap, ncols,
+                               starts_a, ends_a, weights_a,
+                               &apex, &it))
+            return -1;
+    }
+    if (!sample_heights_impl(nshape, shape, apex, curve_n,
+                             left, right, t, floor, roof,
+                             ys, offset, add_offset, 0))
+        return -1;
+    stats[0] = apex;
+    return shalou_settle_cohorts(n, curve_n, xs, ys, fallback, inset,
+                                 px, py, nfields, fptrs, keep_idx);
+}
+
+/* Packed entry: d[0..18] scalars, p[0..19] pointers. */
+EXPORT int shalou_settle_frame_packed(const double *d,
+                                      const unsigned long long *p)
+{
+    return shalou_settle_frame(
+        (int)d[0], (int)d[1], d[2], (int)d[3],
+        d[4], d[5], d[6], d[7], d[8], d[9], d[10],
+        (int)d[11], (int)d[12], (int)d[13],
+        (const double *)(unsigned long long)p[0],
+        (const double *)(unsigned long long)p[1],
+        (int)d[14],
+        (const double *)(unsigned long long)p[2],
+        (const double *)(unsigned long long)p[3],
+        (const double *)(unsigned long long)p[4],
+        (const int64_t *)(unsigned long long)p[5],
+        (const int64_t *)(unsigned long long)p[6],
+        (const double *)(unsigned long long)p[7],
+        (const double *)(unsigned long long)p[8],
+        (const double *)(unsigned long long)p[9],
+        (const double *)(unsigned long long)p[10],
+        (const double *)(unsigned long long)p[11],
+        (const double *)(unsigned long long)p[12],
+        (const double *)(unsigned long long)p[13],
+        (double *)(unsigned long long)p[14],
+        d[15], d[16], d[17],
+        (int)d[18], (const unsigned long long *)(unsigned long long)p[15],
+        (const double *)(unsigned long long)p[16],
+        (const double *)(unsigned long long)p[17],
+        (int *)(unsigned long long)p[18],
+        (double *)(unsigned long long)p[19]);
 }
 
 

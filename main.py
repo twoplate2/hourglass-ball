@@ -617,6 +617,8 @@ SPLASH_REST_LIFE = float(os.environ.get("HG_SPLASH_REST", "1.65"))     # 滚动�
 SPLASH_STILL_LIFE = float(os.environ.get("HG_SPLASH_STILL", "0.22"))   # **停住之后**再留多久(s)
 SPLASH_SLOPE_GAIN = float(os.environ.get("HG_SPLASH_SLOPE", "0.86"))
 SPLASH_MIN_VX = float(os.environ.get("HG_SPLASH_MINVX", "2.6"))       # 小于它就当停住(px/s)
+_SPLASH_LIMITS = (SPLASH_MIN_VX, SPLASH_SLIDE_DAMP, SPLASH_REST_LIFE,
+                  SPLASH_STILL_LIFE, SPLASH_SLOPE_GAIN)
 
 
 def _autofit_font(btn, base_size, pad=6.0, floor=0.6):
@@ -923,7 +925,7 @@ class _MoundProfile:
     __slots__ = ("radius", "shape", "xs", "flat", "heap", "slope_l", "slope_r",
                  "_ctab_axes", "_geom_cache", "_shape_np", "_shape_ptr",
                  "_native_contact", "_lift_last", "_col_bounds_cache",
-                 "_contact_many_fast")
+                 "_contact_many_fast", "_c0", "_c0_fr")
 
     def __init__(self, radius, shape, samples=MOUND_AREA_SAMPLES):
         n = len(shape)
@@ -965,6 +967,8 @@ class _MoundProfile:
         self._ctab_axes = None
         self._geom_cache = {}
         self._lift_last = None
+        self._c0 = None
+        self._c0_fr = None
 
     def shape_at(self, dx):
         """轮廓偏移 f(dx) —— 控制点之间线性插值(与面积表、绘制折线同一份定义)。"""
@@ -1188,6 +1192,39 @@ class _MoundProfile:
             off = shape[i] + (shape[i + 1] - shape[i]) * (z - i)
         p = apex + off
         return floor if p < floor else roof if p > roof else p
+
+    def contact0(self, apex):
+        """Fast center-axis contact with geometry cached across shape updates."""
+        c0 = self._c0
+        if c0 is None:
+            fr = self._c0_fr
+            if fr is None:
+                r = self.radius
+                half = math.sqrt(r * r)
+                floor = r - half
+                roof = r + half
+                lift = getattr(self.heap, "lift", None)
+                if lift:
+                    roof += lift[0] * lift[1](0.0)
+                fr = self._c0_fr = (floor, roof)
+            shape = self.shape
+            sn = len(shape) - 1
+            if sn == 64:
+                off = shape[32]
+            else:
+                z = (0.0 + self.radius) / (2.0 * self.radius) * sn
+                if z <= 0.0:
+                    off = shape[0]
+                elif z >= sn:
+                    off = shape[-1]
+                else:
+                    i = int(z)
+                    off = shape[i] + (shape[i + 1] - shape[i]) * (z - i)
+            c0 = (fr[0], fr[1], off)
+            self._c0 = c0
+        p = apex + c0[2]
+        fl = c0[0]
+        return fl if p < fl else (c0[1] if p > c0[1] else p)
 
     def contact_table_axes(self, n, x_offset, inv):
         """`(offs, floors, roofs)` —— **只跟几何有关**的三条数组, 每个 `_MoundProfile`
@@ -3201,7 +3238,10 @@ class HourglassWidget(Widget):
         self._surface_marker_pool = []
         self._surface_marker_n = 0
         self._mound_shape_cache = None       # ((几何代, elapsed), apex) —— 每帧只解一次
+        self._apex_elapsed = None           # 同帧 apex 快取(见 _mound_apex)
         self._mound_curve_cache = None       # ((几何代, elapsed), (cx+dx, y)) 接触曲线
+        self._mound_shape_version = 0       # 轮廓版本: _sync_mound_frame/几何重建时 +1
+        self._apex_prof_cache = None        # (profile, shape_ver, landed, gen, apex)
         self._contact_table = []             # 飞溅用的接触高度查找表(见 update_particles)
         self._upper_level_key = None        # `_upper_level_for` 的每帧 memo
         self._upper_cols = None             # `_upper_area` 的布局缓存(dx/floor/roof)
@@ -3474,6 +3514,8 @@ class HourglassWidget(Widget):
         #   轮廓是 65 点固定数组(微不对称尖堆 + 受限微粗糙), **与沙量无关** ⇒
         #   两张面积表只建一次, 每帧只查一次表求逆。粗糙数组用固定 seed, 整轮不重抽。
         self._geom_generation += 1
+        self._mound_shape_version = getattr(self, "_mound_shape_version", 0) + 1
+        self._apex_prof_cache = None
         self._splash_high_cache = None
         self._top_y_cache = None
         self._contact0_cache = None
@@ -3532,12 +3574,15 @@ class HourglassWidget(Widget):
             self._mound_frames = _frames
             self._mound_frame_k = None
             self._mound_blend_columns = None
+            self._mound_curve_cols_cache = None
         except ValueError:
             self._mound_profile = None
             self._mound_shape = ()
             self._mound_frames = None
             self._mound_frame_k = None
+            self._mound_curve_cols_cache = None
         self._mound_shape_cache = None
+        self._apex_elapsed = None
         self._geom_ready = True
         if old_flow is not None:
             old_cx, old_radius, old_bottom, old_outlet = old_flow
@@ -3708,11 +3753,17 @@ class HourglassWidget(Widget):
                     _gg,
                     3. * (self._taper["t_in"] / self._R_inner)**2)
             opening = _op[1]
-            inclination = .22 + .78 * _smoothstep(0., opening, self._sand_landed)
+            _sp = opening if opening >= 1e-9 else 1e-9
+            _t = self._sand_landed / _sp
+            if _t < 0.0:
+                _t = 0.0
+            elif _t > 1.0:
+                _t = 1.0
+            inclination = .22 + .78 * (_t * _t * (3.0 - 2.0 * _t))
             # Only already deposited sand can form the shoulders. Retain the
             # opening and mid-flow profile until the upper walls confine it.
             portion = min(1., max(0., (self._sand_landed - .86) / .085))
-            closing = .8 * portion + .2 * _smoothstep(0., 1., portion)
+            closing = .8 * portion + .2 * (portion * portion * (3.0 - 2.0 * portion))
             if closing == 1.:
                 k, blend, inclination = 0, 0., 1.
         self._mound_sync_saturated = (FLOW_RENDERER == "b13"
@@ -3722,20 +3773,24 @@ class HourglassWidget(Widget):
             return
         funcs = getattr(self, "_mound_blend_funcs", None)
         if funcs is None:
-            from mound_blend import VolumeColumns as _VC, blend_profile as _BP
-            funcs = self._mound_blend_funcs = (_VC, _BP)
-        VolumeColumns, blend_profile = funcs
+            from mound_blend import (VolumeColumns as _VC, blend_profile as _BP,
+                                     blend_profile_reuse as _BR)
+            funcs = self._mound_blend_funcs = (_VC, _BP, _BR)
+        VolumeColumns, blend_profile, blend_profile_reuse = funcs
         low, high = frames[k][1], frames[(k + 1) % nf][1]
         cols = getattr(self, "_mound_blend_columns", None)
         if cols is None:
             cols = self._mound_blend_columns = VolumeColumns(
                 low.radius, low.xs, getattr(self, "_lower_shoulder", None))
         self._mound_frame_k = key
-        self._mound_profile = blend_profile(low, high, blend, cols,
-                                            inclination, closing, self._sand_landed,
-                                            reuse=True)
+        self._mound_profile = blend_profile_reuse(low, high, blend, cols,
+                                                  inclination, closing,
+                                                  self._sand_landed)
         self._mound_shape = self._mound_profile.shape
         self._mound_shape_cache = self._mound_curve_cache = None
+        self._apex_elapsed = None
+        self._mound_shape_version = getattr(self, "_mound_shape_version", 0) + 1
+        self._apex_prof_cache = None
 
     def _mound_height_px(self):
         key = (self.elapsed, self.duration, self._geom_generation,
@@ -3951,8 +4006,14 @@ class HourglassWidget(Widget):
         return y0 + (y1 - y0) * max(0.0, min(1.0, (fraction - v0) / max(1e-12, v1 - v0)))
 
     def _coarse_width_parameters(self, pitch):
+        key = (self._taper["t_in"], pitch, FLOW_SHRINK_MIN, FLOW_SHRINK_RAMP)
+        if getattr(self, "_coarse_width_key", None) == key:
+            return self._coarse_width_val
         from grain_style import coarse_width_parameters
-        return coarse_width_parameters(self._taper["t_in"], pitch, FLOW_SHRINK_MIN, FLOW_SHRINK_RAMP)
+        val = coarse_width_parameters(self._taper["t_in"], pitch, FLOW_SHRINK_MIN, FLOW_SHRINK_RAMP)
+        self._coarse_width_key = key
+        self._coarse_width_val = val
+        return val
 
     def _free_width_ratio(self, depth):
         """出口下方的半宽与出口半宽之比，收缩曲线与粒子绘制共用参数。"""
@@ -4152,19 +4213,56 @@ class HourglassWidget(Widget):
         ⚠️ 缓存键 = **(几何代, elapsed)** —— 只认 elapsed 的话, 暂停时改尺寸/换周期
         (几何变了、时间没变)会拿到上一套球半径的结果(专家 §2.6)。
         """
-        cached = self._mound_shape_cache
+        if getattr(self, "_apex_elapsed", None) == self.elapsed:
+            return getattr(self, "_apex_now", 0.0)
+        cached = getattr(self, "_mound_shape_cache", None)
         if (cached is not None and cached[0] == self._geom_generation
                 and cached[1] == self.elapsed):
+            self._apex_now = cached[2]
+            self._apex_elapsed = cached[1]
             return cached[2]
         profile = self._mound_profile
+        gen = self._geom_generation
         if profile is None:
             apex = 0.0
         elif self._sand_active:
-            eff = self._effective_fallen()
+            if FLOW_RENDERER == "b13":
+                sv = getattr(self, "_mound_shape_version", 0)
+                landed = self._sand_landed
+                pc = getattr(self, "_apex_prof_cache", None)
+                if (pc is not None and pc[0] is profile and pc[1] == sv
+                        and pc[2] == landed and pc[3] == gen):
+                    apex = pc[4]
+                    self._mound_shape_cache = (gen, self.elapsed, apex)
+                    self._apex_now = apex
+                    self._apex_elapsed = self.elapsed
+                    return apex
+            eff = self._sand_landed
+            if eff < 0.0:
+                eff = 0.0
+            elif eff > 1.0:
+                eff = 1.0
             if eff <= 0.0:
                 apex = 0.0
             else:
-                apex = profile.apex_for_fraction(eff)
+                heap = profile.heap
+                area = eff * heap.capacity
+                if area <= 0.0:
+                    apex = (heap.minimum if hasattr(heap, "minimum")
+                            else heap.height_at(area))
+                elif area >= heap.capacity:
+                    apex = (heap.maximum if hasattr(heap, "maximum")
+                            else heap.height_at(area))
+                else:
+                    got = None
+                    if _perf_native is not None:
+                        _ba = getattr(_perf_native, "blend_apex", None)
+                        if _ba is not None:
+                            got = _ba(heap, area)
+                    if got is not None:
+                        apex = got[0]
+                    else:
+                        apex = heap.height_at(area)
                 if FLOW_RENDERER != "b13" and self._first_impact_clock is not None:
                     age = self._mound_flow_clock - self._first_impact_clock
                     if age < .45:
@@ -4172,13 +4270,17 @@ class HourglassWidget(Widget):
                         height = apex + profile.shape_at(0.)
                         apex += first_pile_height(height, age * self._particle_motion_scale,
                                                   2. * self._taper["t_in"]) - height
+            if FLOW_RENDERER == "b13":
+                self._apex_prof_cache = (profile, sv, landed, gen, apex)
         else:
             h = self._mound_height_px()
             apex = 0.0 if h <= 0.0 else profile.apex_for_height(h)
-        self._mound_shape_cache = (self._geom_generation, self.elapsed, apex)
+        self._mound_shape_cache = (gen, self.elapsed, apex)
+        self._apex_now = apex
+        self._apex_elapsed = self.elapsed
         return apex
 
-    def _mound_contact_curve(self):
+    def _mound_contact_curve(self, corridor_half=None):
         """本帧的**接触高度曲线** `H(x)`(绝对设备坐标, 均匀 129 节点)。
 
         专家 dingbu.md §7: 取消平台后不能再只认一个 `y` —— 否则颗粒会在斜坡上方消失、
@@ -4187,52 +4289,146 @@ class HourglassWidget(Widget):
         均匀网格 ⇒ 粒子侧可以 O(1) 定位, 不必二分。
         缓存键 = (几何代, elapsed): 同一帧里物理与绘制都要用, 只算一次。
         """
-        cached = self._mound_curve_cache
-        if (cached is not None and cached[0] == self._geom_generation
-                and cached[1] == self.elapsed):
-            return cached[2]
+        gen = self._geom_generation
+        t = self.elapsed
+        cached = getattr(self, "_mound_curve_cache", None)
+        if cached is not None and cached[0] == gen and cached[1] == t:
+            out = cached[2]
+            if corridor_half is not None:
+                cc = getattr(self, "_curve_cmax", None)
+                if cc is None or cc[0] != gen or cc[1] != t or cc[2] != corridor_half:
+                    xs, ys, x0, scale, n1 = out
+                    lo = max(0, int(math.floor((self._cx - corridor_half - x0) * scale)))
+                    hi = min(int(n1), int(math.ceil((self._cx + corridor_half - x0) * scale)))
+                    m = max(ys[lo:hi + 1].tolist())
+                    self._curve_cmax = (gen, t, corridor_half, m)
+            return out
         prof = self._mound_profile
+        if prof is not None and _np is not None:
+            n = MOUND_CURVE_SAMPLES
+            r = self._lower_radius
+            cx = self._cx
+            actx = getattr(self, "_mound_curve_axes", None)
+            if (actx is not None and actx[0] == gen and actx[1] == cx
+                    and actx[2] == r and actx[3] == n and actx[9] is prof):
+                xs = actx[4]
+                x0 = actx[5]
+                scale = actx[6]
+                ys = actx[7]
+                st = actx[8]
+                if corridor_half is not None:
+                    if actx[10] == corridor_half:
+                        lo, hi = actx[11], actx[12]
+                    else:
+                        lo = max(0, int(math.floor((cx - corridor_half - x0) * scale)))
+                        hi = min(int(n - 1), int(math.ceil((cx + corridor_half - x0) * scale)))
+                        self._mound_curve_axes = actx[:10] + (corridor_half, lo, hi)
+                if st is not None:
+                    apex = (getattr(self, "_apex_now", 0.0)
+                            if getattr(self, "_apex_elapsed", None) == t
+                            else self._mound_apex())
+                    dd = st[5]
+                    dd[1] = apex
+                    if corridor_half is not None:
+                        dd[5] = float(lo)
+                        dd[6] = float(hi)
+                    else:
+                        dd[5] = -1.0
+                    st[6](st[7], st[8])
+                    if corridor_half is not None:
+                        m = _perf_native._SAMPLE_STATS[0]
+                        if m != m:
+                            m = max(ys[lo:hi + 1].tolist())
+                        self._curve_cmax = (gen, t, corridor_half, float(m))
+                    out = (xs, ys, x0, scale, n - 1)
+                    self._mound_curve_cache = (gen, t, out)
+                    return out
+            xs_cache = actx if (actx is not None and actx[0] == gen
+                                and actx[1] == cx and actx[2] == r
+                                and actx[3] == n) else None
+            if xs_cache is not None:
+                xs, x0, scale = xs_cache[4], xs_cache[5], xs_cache[6]
+            else:
+                xs_list = [cx + (-r + 2.0*r*i/(n-1)) for i in range(n)]
+                xs = _np.asarray(xs_list, dtype=_np.float64)
+                x0 = xs_list[0]
+                scale = (n - 1) / (xs_list[-1] - xs_list[0])
+            ys = getattr(self, "_mound_curve_ys", None)
+            if ys is None or ys.size < n:
+                ys = self._mound_curve_ys = _np.empty(n, dtype=_np.float64)
+            apex = (getattr(self, "_apex_now", 0.0)
+                    if getattr(self, "_apex_elapsed", None) == t
+                    else self._mound_apex())
+            cols = getattr(self, "_mound_curve_cols_cache", None)
+            if cols is None:
+                heap = getattr(prof, "heap", None)
+                cols = getattr(heap, "columns", None) if heap is not None else None
+                self._mound_curve_cols_cache = cols
+            corridor = None
+            lo = hi = 0
+            if corridor_half is not None:
+                if actx is not None and actx[10] == corridor_half:
+                    lo, hi = actx[11], actx[12]
+                else:
+                    lo = max(0, int(math.floor((cx - corridor_half - x0) * scale)))
+                    hi = min(int(n - 1), int(math.ceil((cx + corridor_half - x0) * scale)))
+                corridor = (lo, hi)
+            heights = None
+            if cols is not None:
+                if _perf_native is not None:
+                    heights = _perf_native.sample_heights_fast(
+                        self, prof, n, apex, ys, self._lower_sand_bot,
+                        corridor=corridor)
+                if heights is None:
+                    heights = cols.sample_heights(
+                        prof, n, apex, out=ys, base=self._lower_sand_bot)
+                    if corridor is not None and _perf_native is not None:
+                        _perf_native._SAMPLE_STATS[0] = float("nan")
+            else:
+                heights = prof.grid_heights(
+                    n, apex, base=self._lower_sand_bot, out=ys)
+            if heights is not ys:
+                if isinstance(heights, _np.ndarray):
+                    ys = heights
+                else:
+                    ys = _np.asarray(heights, dtype=_np.float64)
+            if corridor is not None:
+                m = None
+                if cols is not None and _perf_native is not None and heights is ys:
+                    m = _perf_native._SAMPLE_STATS[0]
+                    if m != m:
+                        m = None
+                if m is None:
+                    m = max(ys[lo:hi + 1].tolist())
+                self._curve_cmax = (gen, t, corridor_half, float(m))
+            tok = getattr(self, "_curve_sample_tok", None)
+            st = None
+            if (tok is not None and cols is not None and tok[0] is cols
+                    and tok[1] is ys and tok[2] is getattr(prof, "_shape_np", None)
+                    and tok[3] == self._lower_sand_bot):
+                if _perf_native is None or getattr(_perf_native, "_CORRIDOR_READY", True):
+                    st = tok[4]
+            self._mound_curve_axes = (gen, cx, r, n, xs, x0, scale, ys, st, prof,
+                                      corridor_half if corridor_half is not None else 0.0,
+                                      lo, hi)
+            out = (xs, ys, x0, scale, n - 1)
+            self._mound_curve_cache = (gen, t, out)
+            return out
         if prof is None:
             out = ([], [], 0.0, 0.0, 0.0)
         else:
             n = MOUND_CURVE_SAMPLES
-            r = self._lower_radius
-            apex = self._mound_apex()
-            base = self._lower_sand_bot
-            cx = self._cx
-            xs_cache = getattr(self, "_mound_curve_axes", None)
-            if (xs_cache is not None and xs_cache[0] == self._geom_generation
-                    and xs_cache[1] == cx and xs_cache[2] == r
-                    and xs_cache[3] == n):
-                xs, x0, scale = xs_cache[4], xs_cache[5], xs_cache[6]
-            else:
-                xs_list = [cx + (-r + 2.0*r*i/(n-1)) for i in range(n)]
-                xs = _np.asarray(xs_list, dtype=_np.float64) if _np is not None else xs_list
-                x0 = xs_list[0]
-                scale = (n - 1) / (xs_list[-1] - xs_list[0])
-                self._mound_curve_axes = (
-                    self._geom_generation, cx, r, n, xs, x0, scale)
-            if _np is not None:
-                ys = getattr(self, "_mound_curve_ys", None)
-                if ys is None or ys.size < n:
-                    ys = self._mound_curve_ys = _np.empty(n, dtype=_np.float64)
-                _heap = getattr(prof, "heap", None)
-                _cols = getattr(_heap, "columns", None) if _heap is not None else None
-                if _cols is not None:
-                    heights = _cols.sample_heights(
-                        prof, n, apex, out=ys, base=base)
-                else:
-                    heights = prof.grid_heights(n, apex, base=base, out=ys)
-                if heights is not ys:
-                    if isinstance(heights, _np.ndarray):
-                        ys = heights
-                    else:
-                        ys = _np.asarray(heights, dtype=_np.float64)
-            else:
-                heights = prof.grid_heights(n, apex)
-                ys = [base + h for h in heights]
-            out = (xs, ys, x0, scale, n - 1)
-        self._mound_curve_cache = (self._geom_generation, self.elapsed, out)
+            xs_list = [self._cx + (-self._lower_radius + 2.0*self._lower_radius*i/(n-1))
+                       for i in range(n)]
+            x0 = xs_list[0]
+            scale = (n - 1) / (xs_list[-1] - xs_list[0])
+            apex = (getattr(self, "_apex_now", 0.0)
+                    if getattr(self, "_apex_elapsed", None) == t
+                    else self._mound_apex())
+            heights = prof.grid_heights(n, apex)
+            ys = [self._lower_sand_bot + h for h in heights]
+            out = (xs_list, ys, x0, scale, n - 1)
+        self._mound_curve_cache = (gen, t, out)
         return out
 
     def _mound_contact_h(self, dx):
@@ -4240,23 +4436,21 @@ class HourglassWidget(Widget):
         profile = self._mound_profile
         if profile is None:
             return 0.0
-        cached = self._mound_shape_cache
-        if (cached is not None and cached[0] == self._geom_generation
-                and cached[1] == self.elapsed):
-            apex = cached[2]
+        if getattr(self, "_apex_elapsed", None) == self.elapsed:
+            apex = getattr(self, "_apex_now", 0.0)
         else:
             apex = self._mound_apex()
         if apex <= 0.0:
             return 0.0
         if dx == 0.0:
             gen = self._geom_generation
-            t = self.elapsed
+            sv = getattr(self, "_mound_shape_version", 0)
             c0 = getattr(self, "_contact0_cache", None)
-            if (c0 is not None and c0[0] is profile and c0[1] == apex
-                    and c0[2] == gen and c0[3] == t):
+            if (c0 is not None and c0[0] is profile and c0[1] == sv
+                    and c0[2] == apex and c0[3] == gen):
                 return c0[4]
-            value = profile.contact(0.0, apex)
-            self._contact0_cache = (profile, apex, gen, t, value)
+            value = profile.contact0(apex)
+            self._contact0_cache = (profile, sv, apex, gen, value)
             return value
         return profile.contact_uncached(dx, apex)
 
@@ -4265,6 +4459,23 @@ class HourglassWidget(Widget):
         n = self.pn
         if not n:
             return False
+        if _np is not None:
+            native = globals().get("_perf_native")
+            if (native is not None and self._sand_active
+                    and FLOW_RENDERER == "b13"):
+                _sf = getattr(native, "settle_frame", None)
+                if _sf is not None:
+                    got = _sf(self, self._mound_profile, n, self._sand_landed,
+                              self._lower_sand_bot, KILL_INSET, 0.0)
+                    if got is not None:
+                        if got == n:
+                            return False
+                        self.pn = got
+                        total = native.fsum_prefix(self.pmass, got) if got else 0.0
+                        if total is None:
+                            total = math.fsum(self.pmass[:got].tolist())
+                        self._sand_landed = self._sand_released - total
+                        return True
         if _np is None:
             keep = [i for i in range(n) if self.py[i] > self._mound_top_at(self.px[i]) - KILL_INSET]
         else:
@@ -4278,8 +4489,10 @@ class HourglassWidget(Widget):
                     if got == n:
                         return False
                     self.pn = got
-                    self._sand_landed = self._sand_released - math.fsum(
-                        self.pmass[:got].tolist())
+                    total = native.fsum_prefix(self.pmass, got) if got else 0.0
+                    if total is None:
+                        total = math.fsum(self.pmass[:got].tolist())
+                    self._sand_landed = self._sand_released - total
                     return True
             surface = _np.interp(self.px[:n], xs, ys) if len(xs) else self.get_mound_top_y()
             keep = _np.flatnonzero(self.py[:n] > surface - KILL_INSET)
@@ -4409,10 +4622,8 @@ class HourglassWidget(Widget):
         profile = self._mound_profile
         if profile is None:
             return self._lower_sand_bot
-        cached = self._mound_shape_cache
-        if (cached is not None and cached[0] == self._geom_generation
-                and cached[1] == self.elapsed):
-            apex = cached[2]
+        if getattr(self, "_apex_elapsed", None) == self.elapsed:
+            apex = getattr(self, "_apex_now", 0.0)
         else:
             apex = self._mound_apex()
         if apex <= 0.0:
@@ -4446,20 +4657,20 @@ class HourglassWidget(Widget):
         prof = self._mound_profile
         if prof is None:
             return self._lower_sand_bot
-        cached = self._mound_shape_cache
-        if (cached is not None and cached[0] == self._geom_generation
-                and cached[1] == self.elapsed):
-            apex = cached[2]
+        if getattr(self, "_apex_elapsed", None) == self.elapsed:
+            apex = getattr(self, "_apex_now", 0.0)
         else:
             apex = self._mound_apex()
         gen = self._geom_generation
-        t = self.elapsed
+        sv = getattr(self, "_mound_shape_version", 0)
         c0 = getattr(self, "_top_y_cache", None)
-        if (c0 is not None and c0[0] is prof and c0[1] == apex
-                and c0[2] == gen and c0[3] == t):
+        if (c0 is not None and c0[0] is prof and c0[1] == sv
+                and c0[2] == apex and c0[3] == gen):
             return c0[4]
-        value = self._lower_sand_bot + prof.contact(0.0, apex)
-        self._top_y_cache = (prof, apex, gen, t, value)
+        raw = prof.contact0(apex)
+        value = self._lower_sand_bot + raw
+        self._top_y_cache = (prof, sv, apex, gen, value)
+        self._contact0_cache = (prof, sv, apex, gen, raw)
         return value
 
     def _sand_half_w(self, y, yc):
@@ -4567,6 +4778,8 @@ class HourglassWidget(Widget):
         # ⚠️ 只清**每帧缓存**, 不动 `_mound_profile`/`_geom_generation` —— 那两个是**几何**,
         #    由尺寸/周期变化重建; 重置一局不能把沙堆形状解删掉(删了沙堆就画不出来)。
         self._mound_shape_cache = None       # ((几何代, elapsed), apex) —— 每帧只解一次
+        self._apex_elapsed = None           # 同帧 apex 快取(见 _mound_apex)
+        self._apex_prof_cache = None
         self._mound_curve_cache = None       # ((几何代, elapsed), (cx+dx, y)) 接触曲线
         self._contact_table = []             # 飞溅用的接触高度查找表(见 update_particles)
         self._upper_level_key = None        # `_upper_level_for` 的每帧 memo
@@ -5194,8 +5407,10 @@ class HourglassWidget(Widget):
             flow_params = getattr(_perf_native, "_flow_params", None) if _perf_native is not None else None
             if flow_params is not None:
                 flow_params(flow)
-            if getattr(self, "_s_cap", 0) < 2048:
-                self._s_grow(2048)
+            if getattr(self, "_p_cap", 0) < 4096:
+                self._p_grow(4096)
+            if getattr(self, "_s_cap", 0) < 4096:
+                self._s_grow(4096)
             self._transfer_timing()
             self._sync_mound_frame()
             prof = self._mound_profile
@@ -5215,6 +5430,299 @@ class HourglassWidget(Widget):
                 prof.fill_contact_table(table, -prof.radius, inv, 1.0)
         except Exception as exc:
             print("physics cache warm skipped: %r" % (exc,))
+
+    def _warm_frame_paths(self):
+        """Prewarm tail/peak native paths and one-time allocations while idle."""
+        if (not self._geom_ready or FLOW_RENDERER != "b13"
+                or _perf_native is None or _np is None):
+            return
+        if self.pn or self._sn or getattr(self, "_sand_active", False):
+            return
+        job = getattr(self, "_opening_job", None)
+        seed = int(job[2]) if job is not None else getattr(self, "_opening_seed", None)
+        if seed is None:
+            return
+        key = (getattr(self, "_geom_generation", 0), float(self.duration), int(seed))
+        if getattr(self, "_frame_warm_key", None) == key:
+            return
+
+        def attempt(tag, fn):
+            try:
+                return fn()
+            except Exception as exc:
+                print("frame warm %s skipped: %r" % (tag, exc), flush=True)
+                return None
+
+        from b13_stream import REFERENCE_RADIUS, sample_grains, _tail_packet_grains
+        if getattr(self, "_p_cap", 0) < 4096:
+            self._p_grow(4096)
+        if getattr(self, "_s_cap", 0) < 4096:
+            self._s_grow(4096)
+        scale = self._R_inner / REFERENCE_RADIUS
+        half = self._taper["t_in"] / scale
+        outlet = 2.0 * self._neck_y - self._taper["y_bot"]
+        floor_depth = (outlet - self._lower_sand_bot) / scale
+        grain_scale = (SAND_MATERIAL_COARSE / 1.8) ** 0.5
+        flow = self._outlet_flow()
+        tr = flow.base
+        stream = getattr(self, "_b13_mesh", None)
+        gpu = getattr(stream, "gpu", None) if stream is not None else None
+        if gpu is not None:
+            attempt("gpu", lambda: gpu.prepare(
+                0.05, self.duration, half, scale,
+                floor_depth, floor_depth, int(seed), flow))
+        t_cpu = min(getattr(flow, "tip_start", self.duration),
+                    getattr(tr, "packing_start", self.duration)) + 0.02
+        base = None
+        if 0.0 < t_cpu < self.duration:
+            base = attempt("sample", lambda: sample_grains(
+                t_cpu, self.duration, half, floor_depth, grain_scale,
+                floor_depth, getattr(stream, "stride", 1), 0.0,
+                opening_seed=int(seed), floor_depth=floor_depth,
+                transit=tr, cached=True))
+        old_pn = self.pn
+        try:
+            self.pn = 1 if old_pn == 0 else old_pn
+            attempt("tail0", lambda: _tail_packet_grains(
+                self, None, self.duration, flow, scale, grain_scale, int(seed)))
+            if base is not None and len(base.x):
+                tip = float(flow.tip)
+                t_start = float(flow.tip_start)
+                t_combo = None
+                for j in range(1, 200):
+                    tt = t_start + (self.duration - t_start) * j / 200.0
+                    dd = flow.tail_distance(tt)
+                    if tip < dd < 3.0 * tip:
+                        t_combo = tt
+                        break
+                if t_combo is not None:
+                    attempt("tail1", lambda: _tail_packet_grains(
+                        self, base, t_combo, flow, scale, grain_scale, int(seed)))
+        finally:
+            self.pn = old_pn
+        prof = self._mound_profile
+        if prof is not None:
+            attempt("apex", lambda: prof.apex_for_fraction(0.12))
+            attempt("contact_many", lambda: _perf_native.mound_contact_many(
+                prof, [0.0, 1.0, -1.0], 12.0))
+        xs, ys, *_ = self._mound_contact_curve()
+        if len(xs) and len(ys) == len(xs):
+            def _warm_settle():
+                n = min(2048, self._p_cap)
+                saved = [getattr(self, k)[:n].copy() for k in _P_FIELDS]
+                try:
+                    h = float(_np.max(ys)) + 100.0
+                    self.py[:n] = 0.0
+                    self.py[1:n:2] = h
+                    _perf_native.settle_cohorts(self, n, xs, ys, h, KILL_INSET)
+                finally:
+                    for k, v in zip(_P_FIELDS, saved):
+                        getattr(self, k)[:n] = v
+            attempt("settle", _warm_settle)
+        def _warm_compact():
+            n = min(2048, self._p_cap)
+            hits = _np.arange(0, n, 2, dtype=_np.int64)
+            _perf_native.compact_fields(self, n, hits)
+            if n > 4:
+                _perf_native.compact_fields(
+                    self, n, _np.zeros(1, dtype=_np.int64))
+        attempt("compact", _warm_compact)
+        attempt("flow_motion", lambda: _perf_native.flow_motion(
+            self, flow, 0.1, self._taper["t_in"], outlet, scale, 1))
+        attempt("flow_one", lambda: _perf_native.flow_motion_one(
+            self, flow, 0.0, 0.0, 0.0, 0.0, outlet, scale))
+        old_pbt = self.pbt[:1].copy()
+        old_pquiet = self.pquiet[:1].copy()
+        try:
+            self.pbt[:1] = max(0.0, float(self.duration) - 0.05)
+            self.pquiet[:1] = 2.0
+            attempt("flow_motion_tail", lambda: _perf_native.flow_motion(
+                self, flow, float(self.duration), self._taper["t_in"],
+                outlet, scale, 1))
+            attempt("flow_one_tail", lambda: _perf_native.flow_motion_one(
+                self, flow, 0.0, 0.0, 0.0, max(0.0, float(self.duration) - 0.05),
+                outlet, scale))
+        finally:
+            self.pbt[:1] = old_pbt
+            self.pquiet[:1] = old_pquiet
+        ntab = CONTACT_TABLE_N
+        tab = self._contact_table
+        if not isinstance(tab, _np.ndarray) or tab.size != ntab:
+            tab = self._contact_table = _np.empty(ntab, dtype=_np.float64)
+        radius = prof.radius if prof is not None else self._lower_radius
+        inv = (ntab - 1) / (2.0 * radius)
+        if prof is not None:
+            attempt("ctab", lambda: prof.fill_contact_table(
+                tab, -radius, inv, 12.0))
+        surf = None
+        if stream is not None and getattr(self, "_mound_carve", None) is not None:
+            surf = attempt("surface", lambda: _perf_native.surface_from_carve(
+                stream, self._mound_carve._v, self._lower_sand_bot))
+            if surf is not None and getattr(stream, "batches", None) and base is not None and len(base.x):
+                attempt("pack", lambda: _perf_native.pack_grains(
+                    stream.batches[0], base, 0,
+                    min(len(base.x), stream.batches[0].data.shape[0]),
+                    self._cx, outlet, scale, stream.surface_x, surf))
+            if prof is not None:
+                def _warm_mound_draw():
+                    _perf_native.mound_draw(
+                        self, self._mound_carve, self._mound_band, prof,
+                        self._mound_knots_fixed(), self._cx,
+                        self._lower_sand_bot, self._mound_draw_top(), 12.0,
+                        0.0, self._contact_flow_diameter(),
+                        SAND_SURFACE_BAND, SAND_SURFACE_BAND,
+                        getattr(self, "_mound_surface_flow", None))
+                    self._mound_carve.clear()
+                    self._mound_band.clear()
+                    self._mound_carve.flush()
+                    self._mound_band.flush()
+                attempt("mound_draw", _warm_mound_draw)
+        if getattr(self, "_splash_limits", None) is not _SPLASH_LIMITS:
+            self._splash_limits = _SPLASH_LIMITS
+        stats_before = dict(self._splash_stats)
+        saved_sn = self._sn
+        saved = [getattr(self, k)[:1].copy() for k in _S_FIELDS]
+        try:
+            self._sn = 1
+            attempt("splash_upd", lambda: _perf_native.splash_update_particles(
+                self, 1, tab, radius, inv, self._lower_sand_bot,
+                self._lower_y_c, 450.0 * self._particle_motion_scale ** 2,
+                outlet, 0.1 * self._contact_flow_diameter()))
+            if prof is not None:
+                def _warm_emit():
+                    prep = _perf_native.splash_emit_prepare(
+                        self, prof, self._cx, self._lower_sand_bot,
+                        SPLASH_LIFT_PX)
+                    if prep is None:
+                        return None
+                    buf = getattr(self, "_splash_emit_buf", None)
+                    if buf is None or buf.size < 16:
+                        buf = self._splash_emit_buf = _np.empty(
+                            128, dtype=_np.float64)
+                    ms = self._particle_motion_scale
+                    gfac = 450.0 * (ms * ms if SPLASH_G_SCALE >= 1.0
+                                    else ms ** SPLASH_G_SCALE)
+                    buf[0:15] = (self._cx, 12.0, 500.0, SPLASH_GAIN, 1.0,
+                                 1.2, 1.0, 1.0, 1.5,
+                                 self._contact_flow_diameter(), 500.0,
+                                 self._splash_speed_scale, gfac,
+                                 self._splash_origin_blend, 0.0)
+                    self._emit_buf_owner = (buf, prep[1])
+                    prep[1][0] = buf.ctypes.data
+                    return _perf_native.splash_emit_batch(
+                        prep, buf, 1, 0, self._splash_cap)
+                attempt("splash_emit", _warm_emit)
+            try:
+                import splash_motion
+                attempt("carry", lambda: splash_motion.follow_rising_impact(
+                    self, 100.0, 0.01, tab, inv))
+            except Exception:
+                pass
+        finally:
+            self._sn = saved_sn
+            for name, vals in zip(_S_FIELDS, saved):
+                getattr(self, name)[:1] = vals
+            self._splash_stats = stats_before
+        # 4.2: prewarm fused native paths used at first landing / compaction.
+        _missing_w = object()
+        _saved_attrs_w = {}
+        for _nm in ("_mound_shape_cache", "_mound_curve_cache", "_apex_elapsed",
+                    "_apex_now", "_apex_prof_cache", "_curve_cmax",
+                    "_mound_curve_axes"):
+            _saved_attrs_w[_nm] = getattr(self, _nm, _missing_w)
+        _nw = max(1, min(4, int(getattr(self, "_p_cap", 0))))
+        _saved_fields_w = [getattr(self, _k)[:_nw].copy() for _k in _P_FIELDS]
+        _ys_w = getattr(self, "_mound_curve_ys", None)
+        _ys_saved_w = _ys_w.copy() if _ys_w is not None else None
+        _old_active_w = getattr(self, "_sand_active", False)
+        try:
+            _mf_w = getattr(self, "_mound_frames", None)
+            _area_native_w = getattr(_perf_native, "_mound_area_native", None)
+            if _mf_w and _area_native_w is not None:
+                def _warm_areas_w():
+                    seen = set()
+                    for fr in _mf_w:
+                        a = getattr(fr[1], "heap", None)
+                        if a is not None and id(a) not in seen:
+                            seen.add(id(a))
+                            _area_native_w(a)
+                attempt("areas", _warm_areas_w)
+            attempt("corridor", lambda: self._mound_contact_curve(
+                abs(float(self._taper["t_in"]))))
+            if prof is not None and _np is not None and len(ys):
+                _hw = float(_np.max(ys)) + 100.0
+                self.py[:_nw] = _hw
+                self.px[:_nw] = self._cx
+                self._sand_active = True
+                attempt("settle_frame", lambda: _perf_native.settle_frame(
+                    self, prof, _nw, 0.0, self._lower_sand_bot,
+                    KILL_INSET, 0.0))
+                def _warm_fsum_w():
+                    arr = 1e-4 + ((_np.arange(1024, dtype=_np.float64)
+                                   * 0.6180339887498949) % 1.0) * 1e-3
+                    return _perf_native.fsum_prefix(arr, 1024)
+                attempt("fsum", _warm_fsum_w)
+                self._sand_active = _old_active_w
+
+                def _warm_phys_step():
+                    from short_grain_stream import stream_pitch
+                    spc = getattr(self, "_sprite_pitch_cache", None)
+                    sp = (spc[1] if spc is not None else stream_pitch(
+                        self._R_inner, SAND_MATERIAL_COARSE, self._taper["t_in"]))
+                    ms = self._particle_motion_scale
+                    g = -450.0 * ms * ms
+                    g_abs = abs(g)
+                    clen, smin, sramp = self._coarse_width_parameters(sp)
+                    speed = math.sqrt(2.0 * g_abs * clen)
+                    m4 = smin ** -4.0
+                    bsat = (speed * speed * (m4 - 1.0) / (2.0 * g_abs)
+                            if g_abs > 0.0 and 0.0 < smin < 1.0 else -1.0)
+                    curve = self._mound_contact_curve()
+                    cxw = self._cx
+                    self.px[0] = cxw
+                    self.py[0] = _hw
+                    self.pvy[0] = -100.0
+                    self.pxo[0] = 0.0
+                    self.pwp[0] = math.pi
+                    self.pwa[0] = 0.0
+                    self.psz[0] = 2.0
+                    self.pdt[0] = 0.01
+                    self.pbt[0] = 0.0
+                    self.pquiet[0] = 0.0
+                    mt = self.get_mound_top_y()
+                    return _perf_native.physics_step_fast(
+                        self, flow, 0.0, self._taper["t_in"], outlet, scale, 1,
+                        g, g_abs, mt, mt, KILL_INSET, sramp, outlet, outlet,
+                        self._lower_sand_top, self._lower_y_c,
+                        max(1.0, self.neck_w - self._ow),
+                        self._lower_radius * self._lower_radius,
+                        self._lower_sand_bot, speed, smin, bsat + 1.0,
+                        speed * speed, cxw, self.mound_peak_offset, sp,
+                        curve, None)
+                attempt("physics_step", _warm_phys_step)
+                _pctx_w = getattr(self, "_particle_native_ctx", None)
+                if _pctx_w is not None:
+                    try:
+                        _pctx_w[3][0] = 0
+                    except Exception:
+                        pass
+                    attempt("compact_hits", lambda: _perf_native.compact_hits(
+                        self, 1, 1))
+        finally:
+            self._sand_active = _old_active_w
+            for _k, _v in zip(_P_FIELDS, _saved_fields_w):
+                getattr(self, _k)[:_nw] = _v
+            if _ys_saved_w is not None and _ys_w is not None:
+                _ys_w[:] = _ys_saved_w
+            for _nm, _v in _saved_attrs_w.items():
+                if _v is _missing_w:
+                    try:
+                        delattr(self, _nm)
+                    except Exception:
+                        pass
+                else:
+                    setattr(self, _nm, _v)
+        self._frame_warm_key = key
 
     def tick(self, _dt_kivy):
         if not self._geom_ready:
@@ -5287,6 +5795,9 @@ class HourglassWidget(Widget):
             if (warm_physics is not None and self._geom_ready
                     and not getattr(self, "_warm_queue", None)):
                 warm_physics()
+                warm_frame = getattr(self, "_warm_frame_paths", None)
+                if warm_frame is not None:
+                    warm_frame()
             _ui_cache = getattr(self, "_ui_strip_cache", None)
             if _ui_cache is not None:
                 _ui_cache.idle_tick()
@@ -5382,6 +5893,7 @@ class HourglassWidget(Widget):
         self._particle_native_ctx = None
         self._motion_ctx = None
         self._splash_particles_ctx = None
+        self._phys_step_tok = None
 
     def _p_grow(self, need):
         if need <= self._p_cap:
@@ -5400,6 +5912,7 @@ class HourglassWidget(Widget):
         self._particle_native_ctx = None
         self._motion_ctx = None
         self._splash_particles_ctx = None
+        self._phys_step_tok = None
 
     # ---------------- 飞溅存储(并行数组, 与粒子同一套做法) ----------------
     def _s_alloc(self, cap):
@@ -5671,6 +6184,276 @@ class HourglassWidget(Widget):
             pbm[k] = d["_birth_scale"] if "_birth_scale" in d else getattr(self, "_particle_motion_scale", 1.0)
         self.pn = n
 
+    def _replay_hits_rows(self, rows_n, qcount, qmass, amass, rows, _prof):
+        """Unordered <=7-hit replay from native rows (active hits only)."""
+        if qcount:
+            self._sand_landed += qmass
+            if not rows_n:
+                return
+            self._sand_landed += amass
+        elif rows_n:
+            self._sand_landed += amass
+        else:
+            return
+        _native = _perf_native
+        _vals = rows[:rows_n * 4].tolist()
+        _density = self._splash_density
+        _flare_gate = 0.25 * _density
+        _splash_gate = SPLASH_HIT_CHANCE * _density
+        _rand = random.random
+        _append_flare = self.flares.append
+        _contact_append = self._contact_hits.append
+        _flow_clock = self._mound_flow_clock
+        _flare_end = _flow_clock + 0.08
+        _ref = self._splash_reference_speed
+        _apex = None
+        _diameter = None
+        _caches = None
+        _bounds = _pxv = _sizemap = _gfac = _sscale = _oblend = None
+        _ab0 = _ab_span = 0.0
+        _contact_h = None
+        _lower_bot = self._lower_sand_bot
+        _cx = self._cx
+        _buf = getattr(self, "_splash_emit_buf", None)
+        _need = max(128, (rows_n + 8) * 16)
+        if _buf is None or _buf.size < _need:
+            _buf = self._splash_emit_buf = _np.empty(_need, dtype=_np.float64)
+        _n = 0
+        _record_contact = self._record_contact
+        _rng = getattr(self, "_effect_random", None)
+        if _rng is not None:
+            _r_rand = _rng.random
+            _r_bits = _rng.getrandbits
+        else:
+            _r_rand = _r_bits = None
+        _gl = SPLASH_SPEED_LO
+        _gh = SPLASH_SPEED_HI - SPLASH_SPEED_LO
+        _ga = SPLASH_GAIN
+        _size_mix = SPLASH_SIZE_MIX
+        _gd_lo = SPLASH_GRAV_LO
+        _gd_span = SPLASH_GRAV_HI - SPLASH_GRAV_LO
+        _elapsed = self.elapsed
+        for _j in range(0, rows_n * 4, 4):
+            x = _vals[_j]
+            vy = _vals[_j + 1]
+            step_dt = _vals[_j + 2]
+            contact_dt = _vals[_j + 3]
+            if _ref is None:
+                first_contact = _record_contact(x, -vy)
+                _ref = self._splash_reference_speed
+            else:
+                _contact_append((_flow_clock, x, -vy))
+                first_contact = False
+            if _rand() < _flare_gate:
+                if _apex is None:
+                    if self._apex_elapsed == _elapsed:
+                        _apex = self._apex_now
+                    else:
+                        _apex = self._mound_apex()
+                if _contact_h is None:
+                    _contact_h = (getattr(_prof, "contact_uncached", None)
+                                  or _prof.contact)
+                _append_flare({"x": x,
+                               "y": _lower_bot + _contact_h(x - _cx, _apex),
+                               "end": _flare_end})
+            if _rand() < _splash_gate or first_contact:
+                step_left = step_dt - contact_dt
+                sdt_val = step_left if step_left > 0.0 else 0.0
+                if _apex is None:
+                    if self._apex_elapsed == _elapsed:
+                        _apex = self._apex_now
+                    else:
+                        _apex = self._mound_apex()
+                if _caches is None:
+                    _caches = self._splash_air_caches()
+                    (_bounds, _pxv, _sizemap, _gfac, _sscale,
+                     _oblend) = _caches
+                    _ab0 = _bounds[0]
+                    _ab_span = _bounds[1] - _bounds[0]
+                    _diameter = self._contact_flow_diameter()
+                if _rng is None:
+                    _rng = self._splash_random()
+                    _r_rand = _rng.random
+                    _r_bits = _rng.getrandbits
+                _remaining = 1
+                _extra_checked = not first_contact
+                while _remaining > 0:
+                    gain = (_gl + _gh * _r_rand()) * _ga
+                    _b = _r_bits(2)
+                    while _b >= 2:
+                        _b = _r_bits(2)
+                    side = -1.0 if _b == 0 else 1.0
+                    angle = _ab0 + _ab_span * _r_rand()
+                    _bs = _r_bits(1)
+                    while _bs >= 1:
+                        _bs = _r_bits(1)
+                    choice = _size_mix[0]
+                    size = _sizemap.get(choice)
+                    if size is None:
+                        size = tuple(round(kk * _pxv) for kk in choice)
+                        _sizemap[choice] = size
+                    gd = _gd_lo + _gd_span * _r_rand()
+                    ref = _ref if _ref else -vy
+                    o = _n * 16
+                    _buf[o:o + 15] = (
+                        x, _apex, -vy, gain, side, angle,
+                        size[0] * 0.5, size[1] * 0.5, gd, _diameter,
+                        ref, _sscale, _gfac, _oblend, sdt_val)
+                    _n += 1
+                    _remaining -= 1
+                    if _remaining == 0 and not _extra_checked:
+                        _extra_checked = True
+                        _remaining = self._first_contact_extra(_rand)
+        if _n:
+            _start = self._sn
+            if _start + _n > self._s_cap:
+                self._s_grow(_start + _n)
+            _prep = _native.splash_emit_prepare(
+                self, _prof, _cx, _lower_bot, SPLASH_LIFT_PX)
+            if _prep is not None:
+                _dd, _pp, _dd_ptr, _pp_ptr, _fp, _counts = _prep
+                _own = getattr(self, "_emit_buf_owner", None)
+                if _own is None or _own[0] is not _buf or _own[1] is not _pp:
+                    self._emit_buf_owner = (_buf, _pp)
+                    _pp[0] = _buf.ctypes.data
+                _dd[0] = float(_n)
+                _dd[1] = float(_start)
+                _dd[11] = float(self._splash_cap)
+                _fp(_dd_ptr, _pp_ptr)
+                _acc = int(_counts[0])
+                _full = int(_counts[1])
+                if _acc:
+                    self._sn = _start + _acc
+                _stats = self._splash_stats
+                if _acc:
+                    _stats["born_air"] += _acc
+                if _full:
+                    _stats["pool_full"] += _full
+            else:
+                _res = self._emit_air_batch_fallback(
+                    _buf, _n, _start, _prof, _cx, _lower_bot,
+                    SPLASH_LIFT_PX, self._splash_cap)
+                _stats = self._splash_stats
+                if _res[0]:
+                    _stats["born_air"] += _res[0]
+                if _res[1]:
+                    _stats["pool_full"] += _res[1]
+
+    def _replay_hits_fast(self, hit_idx, hit_dt, _prof, _prep, _fb):
+        """Unordered <=7-hit replay with native air-splash batching."""
+        _native = _perf_native
+        if _native is None:
+            return
+        px = self.px
+        pvy = self.pvy
+        pdt = self.pdt
+        pm = self.pmass
+        ids = hit_idx.tolist()
+        dts = hit_dt.tolist()
+        quiet_flags = self.pquiet
+        if quiet_flags is not None:
+            _qids = [k for k in ids if quiet_flags[k] != 0.0]
+            if _qids:
+                _s = 0.0
+                for k in _qids:
+                    _s += float(pm[k])
+                self._sand_landed += _s
+                keep = [(k, dts[j]) for j, k in enumerate(ids)
+                        if quiet_flags[k] == 0.0]
+                ids = [k for k, _ in keep]
+                dts = [d for _, d in keep]
+                if not ids:
+                    return
+        _s = 0.0
+        for k in ids:
+            _s += float(pm[k])
+        self._sand_landed += _s
+        rows = [(float(px[k]), float(pvy[k]), float(pdt[k]), float(dts[j]))
+                for j, k in enumerate(ids)]
+        _density = self._splash_density
+        _flare_gate = 0.25 * _density
+        _splash_gate = SPLASH_HIT_CHANCE * _density
+        _rand = random.random
+        _append_flare = self.flares.append
+        _contact_append = self._contact_hits.append
+        _flow_clock = self._mound_flow_clock
+        _flare_end = _flow_clock + 0.08
+        _ref = self._splash_reference_speed
+        _apex = None
+        _diameter = None
+        _caches = None
+        _contact_h = None
+        _lower_bot = self._lower_sand_bot
+        _cx = self._cx
+        _buf = _fb
+        _n = 0
+        _record_contact = self._record_contact
+        for x, vy, step_dt, contact_dt in rows:
+            if _ref is None:
+                first_contact = _record_contact(x, -vy)
+                _ref = self._splash_reference_speed
+            else:
+                _contact_append((_flow_clock, x, -vy))
+                first_contact = False
+            hy = None
+            if _rand() < _flare_gate:
+                if _apex is None:
+                    _apex = self._mound_apex()
+                if _contact_h is None:
+                    _contact_h = (getattr(_prof, "contact_uncached", None)
+                                  or _prof.contact)
+                hy = _lower_bot + _contact_h(x - _cx, _apex)
+                _append_flare({"x": x, "y": hy, "end": _flare_end})
+            if _rand() < _splash_gate or first_contact:
+                step_left = step_dt - contact_dt
+                sdt_val = step_left if step_left > 0.0 else 0.0
+                if _apex is None:
+                    _apex = self._mound_apex()
+                if _caches is None:
+                    _caches = self._splash_air_caches()
+                    (_bounds, _pxv, _sizemap, _gfac, _sscale,
+                     _oblend) = _caches
+                    _diameter = self._contact_flow_diameter()
+                _remaining = 1
+                _extra_checked = not first_contact
+                while _remaining > 0:
+                    rng = getattr(self, "_effect_random", None)
+                    if rng is None:
+                        rng = self._splash_random()
+                    gain = rng.uniform(SPLASH_SPEED_LO, SPLASH_SPEED_HI) * SPLASH_GAIN
+                    side = rng.choice((-1.0, 1.0))
+                    angle = rng.uniform(_bounds[0], _bounds[1])
+                    choice = rng.choice(SPLASH_SIZE_MIX)
+                    size = _sizemap.get(choice)
+                    if size is None:
+                        size = tuple(round(kk * _pxv) for kk in choice)
+                        _sizemap[choice] = size
+                    gd = rng.uniform(SPLASH_GRAV_LO, SPLASH_GRAV_HI)
+                    ref = _ref if _ref else float(-vy)
+                    o = _n * 16
+                    _buf[o:o + 15] = (
+                        x, _apex, -vy, gain, side, angle,
+                        size[0] * 0.5, size[1] * 0.5, gd, _diameter,
+                        ref, _sscale, _gfac, _oblend, sdt_val)
+                    _n += 1
+                    _remaining -= 1
+                    if _remaining == 0 and not _extra_checked:
+                        _extra_checked = True
+                        _remaining = self._first_contact_extra(_rand)
+        if _n:
+            _start = self._sn
+            self._emit_buf_owner = (_buf, _prep[1])
+            _res = _native.splash_emit_batch(
+                _prep, _buf, _n, _start, self._splash_cap)
+            if _res is None:
+                _res = self._emit_air_batch_fallback(
+                    _buf, _n, _start, _prof, _cx, _lower_bot,
+                    SPLASH_LIFT_PX, self._splash_cap)
+            else:
+                self._sn = _start + _res[0]
+            self._splash_stats["born_air"] += _res[0]
+            self._splash_stats["pool_full"] += _res[1]
+
     def _replay_hits(self, hit_idx, hit_dt, mound_top, motion_scale, now, *, ordered=False):
         """按下标升序回放命中事件 —— 随机数调用顺序与原标量循环逐字一致。
 
@@ -5679,6 +6462,24 @@ class HourglassWidget(Widget):
            `_eject_splash` 内部的 `uniform(vx) → uniform(vy) → choice((1,1,2))`。
         ⚠️ `mound_top` **未被使用**(出生高度用逐颗粒的 `hy`), 保留只为签名稳定。
         """
+        _pnative = globals().get("_perf_native")
+        if (not ordered and len(hit_idx) <= 7 and _np is not None
+                and _pnative is not None and hasattr(self, "_s_cap")):
+            _prof = self._mound_profile
+            if _prof is not None:
+                _max_emit = len(hit_idx) + 8
+                if self._sn + _max_emit > self._s_cap:
+                    self._s_grow(self._sn + _max_emit)
+                _fb = getattr(self, "_splash_emit_buf", None)
+                if _fb is None or _fb.size < _max_emit * 16:
+                    _fb = self._splash_emit_buf = _np.empty(
+                        max(128, _max_emit * 16), dtype=_np.float64)
+                _prep = _pnative.splash_emit_prepare(
+                    self, _prof, self._cx, self._lower_sand_bot,
+                    SPLASH_LIFT_PX)
+                if _prep is not None:
+                    self._replay_hits_fast(hit_idx, hit_dt, _prof, _prep, _fb)
+                    return
         # 中等规模的 B13 批次原先逐粒入账。继续按原顺序累加，避免浮点
         # 求和次序改变接触面，或触发一次多余的飞溅。
         if ordered:
@@ -5687,33 +6488,59 @@ class HourglassWidget(Widget):
         _nhit = len(hit_idx)
         _ids = hit_idx.tolist() if _nhit <= 8 else None
         quiet_flags = getattr(self, "pquiet", None)
-        if quiet_flags is not None:
-            if _ids is not None:
-                _any_quiet = any(quiet_flags[k] != 0 for k in _ids)
-                quiet = None
-                if _any_quiet:
-                    quiet = quiet_flags[hit_idx] != 0
-            else:
-                quiet = quiet_flags[hit_idx] != 0
-                _any_quiet = bool(quiet.any())
-            if _any_quiet:
-                if not ordered:
-                    self._sand_landed += float(_np.sum(self.pmass[hit_idx[quiet]]))
-                hit_idx, hit_dt = hit_idx[~quiet], _np.asarray(hit_dt)[~quiet]
-                _nhit = len(hit_idx)
-                _ids = hit_idx.tolist() if _nhit <= 8 else None
-        if not ordered and len(hit_idx) >= 64:
-            from splash_emitter import replay
-            replay(self, hit_idx, hit_dt, globals())
-            return
         px = self.px
         pvy = self.pvy
         pdt = self.pdt
-        if not ordered:
-            if _nhit == 1 and _ids is not None:
-                self._sand_landed += float(self.pmass[_ids[0]])
-            else:
-                self._sand_landed += float(_np.sum(self.pmass[hit_idx]))
+        _small_dt = None
+        _small = (not ordered) and _ids is not None and _nhit <= 7
+        if _small:
+            _dts = hit_dt.tolist() if hasattr(hit_dt, "tolist") else list(hit_dt)
+            if quiet_flags is not None:
+                _qids = [k for k in _ids if quiet_flags[k] != 0.0]
+                if _qids:
+                    _pm = self.pmass
+                    _s = 0.0
+                    for k in _qids:
+                        _s += float(_pm[k])
+                    self._sand_landed += _s
+                    keep = [(k, _dts[j]) for j, k in enumerate(_ids)
+                            if quiet_flags[k] == 0.0]
+                    _ids = [k for k, _ in keep]
+                    _dts = [d for _, d in keep]
+                    _nhit = len(_ids)
+                    if _nhit == 0:
+                        return
+            _pm = self.pmass
+            _s = 0.0
+            for k in _ids:
+                _s += float(_pm[k])
+            self._sand_landed += _s
+            _small_dt = _dts
+        else:
+            if quiet_flags is not None:
+                if _ids is not None:
+                    _any_quiet = any(quiet_flags[k] != 0 for k in _ids)
+                    quiet = None
+                    if _any_quiet:
+                        quiet = quiet_flags[hit_idx] != 0
+                else:
+                    quiet = quiet_flags[hit_idx] != 0
+                    _any_quiet = bool(quiet.any())
+                if _any_quiet:
+                    if not ordered:
+                        self._sand_landed += float(_np.sum(self.pmass[hit_idx[quiet]]))
+                    hit_idx, hit_dt = hit_idx[~quiet], _np.asarray(hit_dt)[~quiet]
+                    _nhit = len(hit_idx)
+                    _ids = hit_idx.tolist() if _nhit <= 8 else None
+            if not ordered and len(hit_idx) >= 64:
+                from splash_emitter import replay
+                replay(self, hit_idx, hit_dt, globals())
+                return
+            if not ordered:
+                if _nhit == 1 and _ids is not None:
+                    self._sand_landed += float(self.pmass[_ids[0]])
+                else:
+                    self._sand_landed += float(_np.sum(self.pmass[hit_idx]))
         rand = random.random
         append_flare = self.flares.append
         # ★ **全部命中的 hy 一次算完**(向量化)。原来每颗现调一次 `_mound_contact_h`,
@@ -5767,8 +6594,12 @@ class HourglassWidget(Widget):
         # Gather exact float64 values once. Avoid crossing NumPy's scalar API
         # for every hit when hundreds of grains reach the pile in one frame.
         if _ids is not None:
-            hit_rows = [(float(px[k]), float(pvy[k]), float(pdt[k]),
-                         float(hit_dt[j])) for j, k in enumerate(_ids)]
+            if _small_dt is not None:
+                hit_rows = [(float(px[k]), float(pvy[k]), float(pdt[k]),
+                             float(_small_dt[j])) for j, k in enumerate(_ids)]
+            else:
+                hit_rows = [(float(px[k]), float(pvy[k]), float(pdt[k]),
+                             float(hit_dt[j])) for j, k in enumerate(_ids)]
         else:
             hit_rows = zip(px[hit_idx].tolist(), pvy[hit_idx].tolist(),
                            pdt[hit_idx].tolist(), _np.asarray(hit_dt).tolist())
@@ -5785,12 +6616,12 @@ class HourglassWidget(Widget):
                 append_flare({"x": x, "y": hy, "end": _flare_end})
             selected = rand() < _splash_gate
             if selected or first_contact:
-                if hy is None and not (self._splash_cap and self._sn >= self._splash_cap):
-                    hy = _hit_hy(k, x)
                 # ★ 唯一的飞溅模型(参数取自 PC v4) —— 见 `_eject_splash`。
                 #   旧版这里把 v4 的"向上弹"改成了 `vy = -|cos|·bounce·0.2`(**朝下、0.2 倍**)
-                #   ⇒ 抛物线没了, 就是用户说的「实际它是一个**先喷射再抛物线**」。
+                #   ⇒ 抛物线没了，就是用户说的「实际它是一个**先喷射再抛物线**」。
                 step_left = step_dt - contact_dt
+                if hy is None and not (self._splash_cap and self._sn >= self._splash_cap):
+                    hy = _hit_hy(k, x)
                 sp = emit(x, hy, -vy)
                 if sp >= 0:                      # -1 = 撞上存活上限, 没生成(见 SPLASH_MAX)
                     self.sdt[sp] = step_left if step_left > 0 else 0
@@ -5843,6 +6674,88 @@ class HourglassWidget(Widget):
             self._effect_random = _FastEffectRandom()
             self._effect_random.setstate(random.getstate())
         return self._effect_random
+
+    def _splash_air_caches(self):
+        """Per-frame caches shared by the batched air-splash emitter."""
+        _key = (getattr(self, "_geom_generation", 0), self._particle_motion_scale)
+        if getattr(self, "_air_caches_key", None) == _key:
+            return self._air_caches_val
+        bounds = getattr(self, "_splash_angle_bounds", None)
+        if bounds is None:
+            low = min(SPLASH_ANGLE_MIN, SPLASH_ANGLE_MAX)
+            high = max(SPLASH_ANGLE_MIN, SPLASH_ANGLE_MAX)
+            low = min(math.pi / 2, max(math.pi / 2 - SPLASH_HORIZONTAL_ANGLE_LIMIT, low))
+            high = min(math.pi / 2, max(low, high))
+            bounds = self._splash_angle_bounds = (low, high)
+        gkey = getattr(self, "_geom_generation", 0)
+        pk = getattr(self, "_splash_px_cache", None)
+        if pk is not None and pk[0] == gkey:
+            px = pk[1]
+        else:
+            px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
+            self._splash_px_cache = (gkey, px)
+        sc = getattr(self, "_splash_size_cache", None)
+        if sc is None or sc[0] != gkey:
+            sc = self._splash_size_cache = (gkey, {})
+        scale = self._particle_motion_scale
+        gf = getattr(self, "_splash_g_fac_cache", None)
+        if gf is None or gf[0] != scale:
+            gf = self._splash_g_fac_cache = (
+                scale, 450.0 * (scale * scale if SPLASH_G_SCALE >= 1.0
+                                else scale ** SPLASH_G_SCALE))
+        _val = (bounds, px, sc[1], gf[1], self._splash_speed_scale,
+                self._splash_origin_blend)
+        self._air_caches_key = _key
+        self._air_caches_val = _val
+        return _val
+
+    def _emit_air_batch_fallback(self, buf, count, start, profile, cx,
+                                 lower_bot, lift_px, cap=0.0):
+        """Pure-Python mirror of shalou_splash_emit_batch (error fallback)."""
+        if count <= 0:
+            return (0, 0)
+        accepted = 0
+        full = 0
+        for k in range(count):
+            if cap and self._sn >= cap:
+                full += 1
+                continue
+            if profile is None:
+                continue
+            o = k * 16
+            x = float(buf[o])
+            apex = float(buf[o + 1])
+            v_impact = float(buf[o + 2])
+            if v_impact <= 0.0:
+                continue
+            dx = x - cx
+            height, free, thick = profile.column(dx, apex)
+            if not free and thick > 0.0:
+                continue
+            y_surface = lower_bot + height
+            side = float(buf[o + 4])
+            diameter = float(buf[o + 9])
+            if abs(dx) >= 0.1 * diameter:
+                side = 1.0 if x > cx else -1.0
+            reference = float(buf[o + 10])
+            strength = reference * (0.90 + 0.10 * min(1.0, v_impact / reference))
+            speed = strength * float(buf[o + 3]) * float(buf[o + 11])
+            angle = float(buf[o + 5])
+            vx = side * math.sin(angle) * speed
+            vy = abs(math.cos(angle)) * speed
+            gd = float(buf[o + 8])
+            gravity = float(buf[o + 12]) * gd
+            hw = float(buf[o + 6])
+            hh = float(buf[o + 7])
+            roof = lower_bot + profile.bounds(dx)[1]
+            wanted_lift = hh + (lift_px - hh) * float(buf[o + 13])
+            lift = min(max(0.0, wanted_lift), max(0.0, roof - y_surface - hh))
+            clearance = max(0.0, roof - y_surface - lift - hh)
+            vy = min(vy, math.sqrt(2.0 * gravity * clearance))
+            i = self._s_append(x, y_surface + lift, vx, vy, hw, hh, gd)
+            self.sdt[i] = float(buf[o + 14])
+            accepted += 1
+        return (accepted, full)
 
     def _eject_splash(self, x, y_surface, v_impact, surface_aligned=True):
         """v1.244 的抛射模型; 只稳定力度、朝外出射并限制真实玻璃净空。"""
@@ -5922,33 +6835,32 @@ class HourglassWidget(Widget):
 
     def _update_splashes(self, dt, g_splash, g_abs, ctab, ctab_n, ctab_r, ctab_inv,
                          mound_bot, lower_center, lower_bot, lower_top,
-                         cx, Ri2, profile, apex):
+                         cx, Ri2, profile, apex, sdt_old=None):
         """v1.244 抛物线和表面滑动; 标量路径使用同一接触表和参数。"""
         if _np is None:
             self._update_splashes_scalar(dt, g_splash, g_abs, ctab, ctab_n, ctab_r,
                                          ctab_inv, mound_bot, lower_center, lower_bot,
-                                         lower_top, cx, Ri2, profile, apex)
+                                         lower_top, cx, Ri2, profile, apex, sdt_old)
             return
         self._step_contact_effects(ctab, ctab_r, ctab_inv, mound_bot, lower_center,
-                                   -g_splash, scalar=False)
+                                   -g_splash, scalar=False, sdt_old=sdt_old, sdt_dt=dt)
 
     def _update_splashes_scalar(self, dt, g_splash, g_abs, ctab, ctab_n, ctab_r,
                                 ctab_inv, mound_bot, lower_center, lower_bot,
-                                lower_top, cx, Ri2, profile, apex):
+                                lower_top, cx, Ri2, profile, apex, sdt_old=None):
         """无 NumPy 时的同模型兜底。"""
         self._step_contact_effects(ctab, ctab_r, ctab_inv, mound_bot, lower_center,
-                                   -g_splash, scalar=True)
+                                   -g_splash, scalar=True, sdt_old=sdt_old, sdt_dt=dt)
 
-    def _step_contact_effects(self, table, radius, inv, bottom, center, gravity, scalar):
+    def _step_contact_effects(self, table, radius, inv, bottom, center, gravity,
+                              scalar, sdt_old=None, sdt_dt=0.0):
         n = self._sn
         if n == 0:
             return
         radius = self._R_inner if radius is None else radius
         inv = (CONTACT_TABLE_N - 1) / (2.0 * radius) if inv is None else inv
-        limits = (SPLASH_MIN_VX, SPLASH_SLIDE_DAMP, SPLASH_REST_LIFE,
-                  SPLASH_STILL_LIFE, SPLASH_SLOPE_GAIN)
-        if getattr(self, "_splash_limits", None) != limits:
-            self._splash_limits = limits
+        if getattr(self, "_splash_limits", None) is not _SPLASH_LIMITS:
+            self._splash_limits = _SPLASH_LIMITS
         if not scalar and _perf_native is not None and _np is not None:
             gk = getattr(self, "_geom_generation", 0)
             hc = getattr(self, "_splash_high_cache", None)
@@ -5960,10 +6872,12 @@ class HourglassWidget(Widget):
                 high, margin = hc[1], hc[2]
             kept = _perf_native.splash_update_particles(
                 self, n, table, radius, inv, bottom, center, gravity,
-                high, margin)
+                high, margin, sdt_old=sdt_old, sdt_dt=sdt_dt)
             if kept is not None:
                 self._sn = kept
                 return
+        if sdt_old is not None and sdt_old > 0:
+            self.sdt[:int(sdt_old)] = float(sdt_dt)
         jet = self._splash_jet_rows()
         if not scalar and _perf_native is not None and _np is not None:
             kept = _perf_native.splash_update(self, n, table, radius, inv, bottom,
@@ -5988,153 +6902,329 @@ class HourglassWidget(Widget):
                     arr[:count] = arr[:n][keep]
             self._sn = count
 
-    def _eject_impact_churn(self, side, v_impact):
+    def _eject_impact_churn(self, side, v_impact, apex=None, diameter=None,
+                            gfac=None):
         """在冲击坑口两侧与上坡肩部激起贴坡低掠的翻腾滚跳碎粒，落回坡面后顺坡滚落。"""
-        if self._sand_landed > 0.92 or (self._splash_cap and self._sn >= self._splash_cap):
-            if self._splash_cap and self._sn >= self._splash_cap:
+        cap = self._splash_cap
+        sn_now = self._sn
+        if self._sand_landed > 0.92 or (cap and sn_now >= cap):
+            if cap and sn_now >= cap:
                 self._splash_stats["pool_full"] += 1
             return -1
         profile = self._mound_profile
-        apex = self._mound_apex()
+        if apex is None:
+            apex = self._mound_apex()
         if profile is None or v_impact <= 0.0:
             return -1
         rng = getattr(self, "_effect_random", None)
         if rng is None:
             rng = self._splash_random()
         _r = rng.random
-        diameter = max(6.0, self._contact_flow_diameter())
-        # When a visible cone has formed, most churn skips gently down the upper-mid slope;
-        # on initial floor contact (including ultra-long fine streams), fan out immediately at the rim.
+        if diameter is None:
+            diameter = self._contact_flow_diameter()
+        diameter = max(6.0, diameter)
         saltate = _r() < 0.68 and apex > 14.0
+        r = profile.radius
+        shape = profile.shape
+        sn_s = len(shape) - 1
+        two_r = 2.0 * r
+        r2 = r * r
+        heap = profile.heap
+        lift = getattr(heap, "lift", None)
         if saltate:
             slope_reach = min(0.68 * self._R_inner, max(1.6 * diameter, apex * 1.25))
             _a = 0.50 * diameter
             offset = side * (_a + (slope_reach - _a) * _r())
         else:
             offset = side * (0.55 + (1.35 - 0.55) * _r()) * (0.5 * diameter)
-        x = self._cx + offset
+        cx = self._cx
+        x = cx + offset
         while True:
-            height, free, thick = profile.column(offset, apex)
+            if lift is None:
+                xc = offset if offset > -r else -r
+                if xc > r:
+                    xc = r
+                d2 = r2 - xc * xc
+                half_ = math.sqrt(d2) if d2 > 0.0 else 0.0
+                fl_ = r - half_
+                rf_ = r + half_
+                z = (offset + r) / two_r * sn_s
+                if z <= 0.0:
+                    off_ = shape[0]
+                elif z >= sn_s:
+                    off_ = shape[-1]
+                else:
+                    i_ = int(z)
+                    off_ = shape[i_] + (shape[i_ + 1] - shape[i_]) * (z - i_)
+                p_ = apex + off_
+                height = fl_ if p_ < fl_ else (rf_ if p_ > rf_ else p_)
+                free = fl_ < p_ < rf_
+                thick = height - fl_
+            else:
+                height, free, thick = profile.column(offset, apex)
             if thick > 0.0 or abs(offset) <= 0.5:
                 break
             offset *= 0.5
-            x = self._cx + offset
+            x = cx + offset
         if thick <= 0.0:
             return -1
         if not free and thick > 0.0:
             return -1
-        y_surface = self._lower_sand_bot + height
+        bot = self._lower_sand_bot
+        y_surface = bot + height
         pk = getattr(self, "_splash_px_cache", None)
-        gkey = getattr(self, "_geom_generation", 0)
+        gkey = self._geom_generation
         if pk is not None and pk[0] == gkey:
             px = pk[1]
         else:
             px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
             self._splash_px_cache = (gkey, px)
-        kw, kh = rng.choice(SPLASH_ROLLER_SIZE_MIX)
+        _bits = rng.getrandbits
+        _ri = _bits(2)
+        while _ri >= 3:
+            _ri = _bits(2)
+        kw, kh = SPLASH_ROLLER_SIZE_MIX[_ri]
         hw, hh = max(0.45, 0.5 * kw * px), max(0.45, 0.5 * kh * px)
-        gd = SPLASH_GRAV_LO + (SPLASH_GRAV_HI - SPLASH_GRAV_LO) * _r()
+        _gd_lo = SPLASH_GRAV_LO
+        gd = _gd_lo + (SPLASH_GRAV_HI - _gd_lo) * _r()
         reference = self._splash_reference_speed or float(v_impact)
+        _ss = self._splash_speed_scale
         if saltate:
-            # Low grazing hop hugging the cone slope so downhill rolling cascade is vivid.
-            speed = reference * (0.22 + (0.44 - 0.22) * _r()) * self._splash_speed_scale
+            speed = reference * (0.22 + (0.44 - 0.22) * _r()) * _ss
             angle = _RAD_68 + (_RAD_85 - _RAD_68) * _r()
         else:
-            speed = reference * (0.18 + (0.36 - 0.18) * _r()) * self._splash_speed_scale
+            speed = reference * (0.18 + (0.36 - 0.18) * _r()) * _ss
             angle = _RAD_52 + (_RAD_78 - _RAD_52) * _r()
         vx = side * math.sin(angle) * speed
         vy = math.cos(angle) * speed
-        scale = self._particle_motion_scale
-        gravity = 450.0 * (scale * scale if SPLASH_G_SCALE >= 1.0
-                           else scale ** SPLASH_G_SCALE) * gd
-        roof = self._lower_sand_bot + profile.bounds(offset)[1]
-        lift = min(hh + 1.1, max(0.0, roof - y_surface - hh))
-        clearance = max(0.0, roof - y_surface - lift - hh)
+        if gfac is None:
+            scale = self._particle_motion_scale
+            gfac = 450.0 * (scale * scale if SPLASH_G_SCALE >= 1.0
+                            else scale ** SPLASH_G_SCALE)
+        gravity = gfac * gd
+        if lift is None:
+            xb = offset if offset > -r else -r
+            if xb > r:
+                xb = r
+            d2b = r2 - xb * xb
+            roof = r + (math.sqrt(d2b) if d2b > 0.0 else 0.0)
+        else:
+            roof = profile.bounds(offset)[1]
+        roof = bot + roof
+        lift_y = min(hh + 1.1, max(0.0, roof - y_surface - hh))
+        clearance = max(0.0, roof - y_surface - lift_y - hh)
         vy = min(vy, math.sqrt(2.0 * gravity * clearance))
-        i = self._s_append(x, y_surface + lift, vx, vy, hw, hh, gd)
+        i = self._s_append(x, y_surface + lift_y, vx, vy, hw, hh, gd)
         self._splash_stats["born_air"] += 1
         return i
 
-    def _eject_slope_roller(self, side, v_impact):
+    def _eject_slope_roller(self, side, v_impact, apex=None, diameter=None):
         """在冲击圈两侧肩部生成贴着沙堆斜坡向下长程滚动滑移的表层细粒。"""
-        if self._sand_landed > 0.90 or (self._splash_cap and self._sn >= self._splash_cap):
-            if self._splash_cap and self._sn >= self._splash_cap:
+        cap = self._splash_cap
+        sn_now = self._sn
+        if self._sand_landed > 0.90 or (cap and sn_now >= cap):
+            if cap and sn_now >= cap:
                 self._splash_stats["pool_full"] += 1
             return -1
         profile = self._mound_profile
-        apex = self._mound_apex()
+        if apex is None:
+            apex = self._mound_apex()
         if profile is None or apex <= 2.5 or v_impact <= 0.0:
             return -1
         rng = getattr(self, "_effect_random", None)
         if rng is None:
             rng = self._splash_random()
         _r = rng.random
-        diameter = max(6.0, self._contact_flow_diameter())
+        if diameter is None:
+            diameter = self._contact_flow_diameter()
+        diameter = max(6.0, diameter)
         offset = side * (0.40 + (1.85 - 0.40) * _r()) * (0.5 * diameter)
-        x = self._cx + offset
-        height, free, thick = profile.column(offset, apex)
+        r = profile.radius
+        shape = profile.shape
+        sn_s = len(shape) - 1
+        two_r = 2.0 * r
+        r2 = r * r
+        heap = profile.heap
+        lift = getattr(heap, "lift", None)
+        if lift is None:
+            xc = offset if offset > -r else -r
+            if xc > r:
+                xc = r
+            d2 = r2 - xc * xc
+            half_ = math.sqrt(d2) if d2 > 0.0 else 0.0
+            fl_ = r - half_
+            rf_ = r + half_
+            z = (offset + r) / two_r * sn_s
+            if z <= 0.0:
+                off_ = shape[0]
+            elif z >= sn_s:
+                off_ = shape[-1]
+            else:
+                i_ = int(z)
+                off_ = shape[i_] + (shape[i_ + 1] - shape[i_]) * (z - i_)
+            p_ = apex + off_
+            height = fl_ if p_ < fl_ else (rf_ if p_ > rf_ else p_)
+            free = fl_ < p_ < rf_
+            thick = height - fl_
+        else:
+            height, free, thick = profile.column(offset, apex)
         if height <= 1.5 or (not free and thick > 0.0):
             return -1
-        if (abs(offset) + 3.0) ** 2 + (self._lower_sand_bot + height - self._lower_y_c) ** 2 >= self._lower_radius ** 2:
+        bot = self._lower_sand_bot
+        if (abs(offset) + 3.0) ** 2 + (bot + height - self._lower_y_c) ** 2 >= self._lower_radius ** 2:
             return -1
         pk = getattr(self, "_splash_px_cache", None)
-        gkey = getattr(self, "_geom_generation", 0)
+        gkey = self._geom_generation
         if pk is not None and pk[0] == gkey:
             px = pk[1]
         else:
             px = SPLASH_PX_BASE * max(1.0, self._R_inner / 140.0)
             self._splash_px_cache = (gkey, px)
-        kw, kh = rng.choice(SPLASH_ROLLER_SIZE_MIX)
+        _bits = rng.getrandbits
+        _ri = _bits(2)
+        while _ri >= 3:
+            _ri = _bits(2)
+        kw, kh = SPLASH_ROLLER_SIZE_MIX[_ri]
         hw, hh = max(0.45, 0.5 * kw * px), max(0.45, 0.5 * kh * px)
-        gd = SPLASH_GRAV_LO + (SPLASH_GRAV_HI - SPLASH_GRAV_LO) * _r()
+        _gd_lo = SPLASH_GRAV_LO
+        gd = _gd_lo + (SPLASH_GRAV_HI - _gd_lo) * _r()
         reference = self._splash_reference_speed or float(v_impact)
         vx = side * reference * (0.20 + (0.42 - 0.20) * _r()) * self._splash_speed_scale
-        y_surface = self._lower_sand_bot + height + 0.35 * hh
+        x = self._cx + offset
+        y_surface = bot + height + 0.35 * hh
         i = self._s_append(x, y_surface, vx, 0.0, hw, hh, gd)
         self.srest[i] = 1e-4
         self._splash_stats["born_roll"] += 1
         return i
 
-    def _spawn_bg_splashes(self, dt):
+    def _spawn_bg_splashes(self, dt, apex=None):
         """复用近期真实撞击位置和速度, 同时产生抛物线飞溅、坑口翻腾与斜坡滚落细粒。"""
         hits = self._contact_hits
-        while hits and (self._mound_flow_clock - hits[0][0] > 0.06
-                        or hits[0][0] > self._mound_flow_clock + 1e-6):
-            hits.popleft()
+        clock = self._mound_flow_clock
+        while hits:
+            h0 = hits[0]
+            if clock - h0[0] > 0.06 or h0[0] > clock + 1e-6:
+                hits.popleft()
+            else:
+                break
         if not hits or self._first_impact_clock is None:
             self._bg_splash_acc = 0.0
             return
-        rate = SPLASH_BG_PER_PARTICLE * self.pn if SPLASH_BG_PER_PARTICLE > 0 else SPLASH_BG_RATE
+        if SPLASH_BG_PER_PARTICLE > 0:
+            rate = SPLASH_BG_PER_PARTICLE * self.pn
+        else:
+            rate = SPLASH_BG_RATE
         rate *= self._splash_density
-        self._bg_splash_acc += dt * rate
-        count = min(36, int(self._bg_splash_acc))
-        self._bg_splash_acc = min(self._bg_splash_acc - count, rate / 60.0)
+        _acc0 = self._bg_splash_acc + dt * rate
+        count = int(_acc0)
+        if count > 36:
+            count = 36
+        self._bg_splash_acc = min(_acc0 - count, rate / 60.0)
         rng = getattr(self, "_effect_random", None)
         if rng is None:
             rng = self._splash_random()
         low_mound = None
-        # 类型每 10 粒一轮，左右每 4 粒一轮。跨帧续排，避免高帧率时
-        # 每帧都重复同一批方向，也避免低流量时永远轮不到滚落粒。
         start = self._bg_splash_phase
         self._bg_splash_phase = (start + count) % 20
+        if not count:
+            return
         nhits = len(hits)
-        randrange = rng.randrange
-        rnd = rng.random
+        _rand = rng.random
+        _bits = rng.getrandbits
+        if apex is None:
+            apex = self._mound_apex()
+        diameter = self._contact_flow_diameter()
+        _native = _perf_native
+        _use_fast = False
+        _hw0 = _hh0 = 0.0
+        _ab0 = _ab_span = 0.0
+        _gfac = None
+        _sscale = _oblend = 0.0
+        if _native is not None and _np is not None:
+            _prof = self._mound_profile
+            if _prof is not None:
+                if self._sn + count > self._s_cap:
+                    self._s_grow(self._sn + count)
+                _buf = getattr(self, "_splash_emit_buf", None)
+                if _buf is None or _buf.size < 16:
+                    _buf = self._splash_emit_buf = _np.empty(128, dtype=_np.float64)
+                _prep = _native.splash_emit_prepare(
+                    self, _prof, self._cx, self._lower_sand_bot,
+                    SPLASH_LIFT_PX)
+                if _prep is not None:
+                    (_bounds, _pxv, _sizemap, _gfac, _sscale,
+                     _oblend) = self._splash_air_caches()
+                    _dd, _pp, _dd_ptr, _pp_ptr, _fp, _counts = _prep
+                    _own = getattr(self, "_emit_buf_owner", None)
+                    if _own is None or _own[0] is not _buf or _own[1] is not _pp:
+                        self._emit_buf_owner = (_buf, _pp)
+                        _pp[0] = _buf.ctypes.data
+                    _choice0 = SPLASH_SIZE_MIX[0]
+                    _size0 = _sizemap.get(_choice0)
+                    if _size0 is None:
+                        _size0 = tuple(round(kk * _pxv) for kk in _choice0)
+                        _sizemap[_choice0] = _size0
+                    _hw0 = _size0[0] * 0.5
+                    _hh0 = _size0[1] * 0.5
+                    _ab0 = _bounds[0]
+                    _ab_span = _bounds[1] - _bounds[0]
+                    _dd[0] = 1.0
+                    _dd[11] = float(self._splash_cap)
+                    _use_fast = True
+        _kbits = nhits.bit_length()
+        _gl = SPLASH_SPEED_LO
+        _gh = SPLASH_SPEED_HI - SPLASH_SPEED_LO
+        _ga = SPLASH_GAIN
+        _gd_lo = SPLASH_GRAV_LO
+        _gd_span = SPLASH_GRAV_HI - SPLASH_GRAV_LO
+        _ref0 = self._splash_reference_speed
+        _stats = self._splash_stats
         for k in range(start, start + count):
-            _, x, speed = hits[randrange(nhits)]
+            _ri = _bits(_kbits)
+            while _ri >= nhits:
+                _ri = _bits(_kbits)
+            _, x, speed = hits[_ri]
             slot = k % 10
             side = 1.0 if (k // 2) % 2 == 0 else -1.0
-            if rnd() < 0.35:
+            if _rand() < 0.35:
                 side = -side
             if slot in (2, 6, 9):
                 if low_mound is None:
-                    low_mound = self._mound_apex() <= 2.5
+                    low_mound = apex <= 2.5
                 if low_mound:
-                    self._eject_impact_churn(side, speed)
+                    self._eject_impact_churn(side, speed, apex=apex,
+                                             diameter=diameter, gfac=_gfac)
                 else:
-                    self._eject_slope_roller(side, speed)
+                    self._eject_slope_roller(side, speed, apex=apex,
+                                             diameter=diameter)
             elif slot in (4, 8):
-                self._eject_impact_churn(side, speed)
+                self._eject_impact_churn(side, speed, apex=apex,
+                                         diameter=diameter, gfac=_gfac)
+            elif _use_fast:
+                gain = (_gl + _gh * _rand()) * _ga
+                _b = _bits(2)
+                while _b >= 2:
+                    _b = _bits(2)
+                side_choice = -1.0 if _b == 0 else 1.0
+                angle = _ab0 + _ab_span * _rand()
+                _bs = _bits(1)
+                while _bs >= 1:
+                    _bs = _bits(1)
+                gd = _gd_lo + _gd_span * _rand()
+                ref = _ref0 if _ref0 else speed
+                _buf[0:15] = (x, apex, speed, gain, side_choice, angle,
+                              _hw0, _hh0, gd, diameter,
+                              ref, _sscale, _gfac, _oblend, 0.0)
+                _start = self._sn
+                _dd[1] = float(_start)
+                _fp(_dd_ptr, _pp_ptr)
+                _acc = int(_counts[0])
+                _full = int(_counts[1])
+                if _acc:
+                    self._sn = _start + _acc
+                    _stats["born_air"] += _acc
+                if _full:
+                    _stats["pool_full"] += _full
             else:
                 self._eject_splash(x, self._mound_top_at(x), speed)
 
@@ -6189,9 +7279,9 @@ class HourglassWidget(Widget):
     def _filter_flares_batch(self):
         """Batched contact-height version of the flare retention expression."""
         _flares = self.flares
-        _clock = self._mound_flow_clock
         if not _flares:
             return []
+        _clock = self._mound_flow_clock
         _prof = self._mound_profile
         if _prof is None:
             return [f for f in _flares
@@ -6208,30 +7298,33 @@ class HourglassWidget(Widget):
                     >= min(self._mound_top_at(f["x"]),
                            self._mound_top_at(f["x"] - 1.0 - 12.5 * (f["end"] - _clock)),
                            self._mound_top_at(f["x"] + 1.0 + 12.5 * (f["end"] - _clock)))]
-        _live = []
-        _spans = []
         _cx = self._cx
         _bot = self._lower_sand_bot
+        _live = []
+        _spans = []
         _dxs = []
+        _la = _live.append
+        _sa = _spans.append
+        _da = _dxs.extend
         for f in _flares:
-            _span = f["end"] - _clock
-            if _span <= 0.0:
+            span = f["end"] - _clock
+            if span <= 0.0:
                 continue
-            _live.append(f)
-            _spans.append(_span)
-            _x = f["x"]
-            _dxs.append(_x - _cx)
-            _dxs.append((_x - 1.0 - 12.5 * _span) - _cx)
-            _dxs.append((_x + 1.0 + 12.5 * _span) - _cx)
-        _kept = []
+            _la(f)
+            _sa(span)
+            x = f["x"]
+            _da((x - _cx, (x - 1.0 - 12.5 * span) - _cx,
+                 (x + 1.0 + 12.5 * span) - _cx))
         if not _live:
-            return _kept
+            return []
         _hs = None
         if _perf_native is not None:
             _hs = _perf_native.mound_contact_many(_prof, _dxs, _apex, _bot)
         if _hs is None:
             _ch = _prof.contact_uncached
             _hs = [_bot + _ch(_dx, _apex) for _dx in _dxs]
+        _kept = []
+        _ka = _kept.append
         _j = 0
         for _f, _span in zip(_live, _spans):
             _a = _hs[_j]
@@ -6242,7 +7335,7 @@ class HourglassWidget(Widget):
             if _c < _m:
                 _m = _c
             if _f["y"] + (0.8 + 5.0 * _span) * 0.5 >= _m:
-                _kept.append(_f)
+                _ka(_f)
         return _kept
 
     def update_particles(self, dt, flow_dt=None):
@@ -6279,6 +7372,14 @@ class HourglassWidget(Widget):
         transit = None
         if b13:
             transit = self._outlet_flow()
+        _spawn_native_motion = False
+        if b13 and _perf_native is not None and _flow_numpy is not None:
+            _nl = getattr(self, "_native_low_ready", None)
+            if _nl is None:
+                _check = getattr(_perf_native, "low_particle_ready", None)
+                _nl = bool(_check and _check())
+                self._native_low_ready = _nl
+            _spawn_native_motion = _nl
         glass_scale = self._R_inner / B13_REFERENCE_RADIUS
         flow_clock = self.elapsed + self._stream_settle_age if b13 else self.elapsed
         # For B13 the initial charge already reaches the lip.
@@ -6301,17 +7402,31 @@ class HourglassWidget(Widget):
         #    存上一帧的 dt 会让下一帧的粒子落得更远、提前触底(实测每周期末 2% 分叉)。
         #    语义对齐原来的 `p.pop("_step_dt", dt)`: 老粒子用**本帧** dt, 帧内新生的
         #    粒子随后在 spawn 里覆盖成自己的偏步长。
-        if _np is None:
-            self.pdt[:self.pn] = [dt] * self.pn   # list 切片不吃标量广播
-            self.sdt[:self._sn] = [effect_dt] * self._sn
-        else:
-            self.pdt[:self.pn] = dt
-            # 🔴 **飞溅的 dt 也在这一行铺满**, 且必须**早于本帧任何 `_eject_splash` 调用** ——
-            #    与粒子 `pdt` 同一条道理(见下面那段注释): 帧内新生的颗粒随后把自己的
-            #    "偏步长"覆盖上去。铺晚了会把刚写进去的偏步长冲掉, 新飞溅第一帧多落一截。
-            #    (`_spawn_bg_splashes` 在飞溅循环**之后**追加 ⇒ 它们本帧不被积分,
-            #     下一帧自然落进这次铺的 `dt`。)
-            self.sdt[:self._sn] = effect_dt
+        _pdt_n_old = self.pn
+        _sdt_n_old = self._sn
+        _fill_deferred = False
+        if (FLOW_RENDERER == "b13" and _np is not None
+                and _perf_native is not None and _flow_numpy is not None):
+            _nl0 = getattr(self, "_native_low_ready", None)
+            if _nl0 is None:
+                _chk = getattr(_perf_native, "low_particle_ready", None)
+                _nl0 = bool(_chk and _chk())
+                self._native_low_ready = _nl0
+            if _nl0 and getattr(_perf_native, "physics_step_fast", None) is not None:
+                _fill_deferred = True
+        if not _fill_deferred:
+            if _np is None:
+                self.pdt[:self.pn] = [dt] * self.pn   # list 切片不吃标量广播
+                self.sdt[:self._sn] = [effect_dt] * self._sn
+            elif not (_perf_native is not None and _perf_native.fill_frame_dt(
+                    self, self.pn, dt, self._sn, effect_dt)):
+                self.pdt[:self.pn] = dt
+                # 🔴 **飞溅的 dt 也在这一行铺满**, 且必须**早于本帧任何 `_eject_splash` 调用** ——
+                #    与粒子 `pdt` 同一条道理(见下面那段注释): 帧内新生的颗粒随后把自己的
+                #    "偏步长"覆盖上去。铺晚了会把刚写进去的偏步长冲掉, 新飞溅第一帧多落一截。
+                #    (`_spawn_bg_splashes` 在飞溅循环**之后**追加 ⇒ 它们本帧不被积分,
+                #     下一帧自然落进这次铺的 `dt`。)
+                self.sdt[:self._sn] = effect_dt
         if _PROF_MARK:
             _PROF_MARK("setup_dt")
 
@@ -6334,13 +7449,21 @@ class HourglassWidget(Widget):
             # 沙柱先接通出口; 在帧内均匀发射,避免每一帧生出一整排同龄沙粒。
             tail_span = self._sand_tail_span
             tapering = emit_end > end - tail_span
+            _cohorts_native_frac = None
             if b13:
                 # Do not infer the last release time by multiplying mass by
                 # duration: the new extrusion law is deliberately nonlinear.
                 floor_depth = (gen_y - self._lower_sand_bot) / glass_scale
                 contact_rate = min(480.0, max(180.0, 240.0 * motion_scale))
-                cohorts = list(transit.cohorts(self._last_release_time, emit_end,
-                                               flow_clock, floor_depth, end, contact_rate))
+                _gcf = (getattr(_perf_native, "gentle_cohorts", None)
+                        if _perf_native is not None else None)
+                _gc = (_gcf(transit, self._last_release_time, emit_end, contact_rate)
+                       if _gcf is not None else None)
+                if _gc is not None:
+                    cohorts, _cohorts_native_frac = _gc
+                else:
+                    cohorts = list(transit.cohorts(self._last_release_time, emit_end,
+                                                   flow_clock, floor_depth, end, contact_rate))
                 spawn_count = len(cohorts)
             else:
                 if tapering:
@@ -6361,11 +7484,36 @@ class HourglassWidget(Widget):
             if _pm:
                 _pm("spawn_cohorts")
             # 出生带按剩余沙量渐变，保持随机采样次序一致。
-            _released_frac = self._released_fraction_at(emit_end)
+            if _cohorts_native_frac is not None:
+                _released_frac = _cohorts_native_frac
+            else:
+                _released_frac = self._released_fraction_at(emit_end)
             _tail = min(1.0, max(0.0, (1.0 - _released_frac) / max(1e-6, FLOW_TAIL_SPAN)))
             # 🔴 **2026-10-12(2.86): 末段墨量权重** —— 每帧算一次(净空那一套是记忆化的)。
             #    `1.0` ⇒ 出生时那次 `random.random() < 0.85` 与旧版**逐位相同**。
-            _ink_q = self._stream_ink_q()
+            if INK_HEADROOM > 0.0:
+                _diam_h = 2.0 * self._R_inner
+                if _diam_h <= 1.0:
+                    _head_h = 1.0
+                else:
+                    _apex_h = (getattr(self, "_apex_now", 0.0)
+                               if getattr(self, "_apex_elapsed", None) == self.elapsed
+                               else self._mound_apex())
+                    _c0c = getattr(self, "_contact0_cache", None)
+                    if (_apex_h > 0.0 and _c0c is not None
+                            and _c0c[0] is self._mound_profile
+                            and _c0c[1] == getattr(self, "_mound_shape_version", 0)
+                            and _c0c[2] == _apex_h
+                            and _c0c[3] == self._geom_generation):
+                        _c0h = _c0c[4]
+                    else:
+                        _c0h = 0.0 if _apex_h <= 0.0 else self._mound_contact_h(0.0)
+                    _outlet_h = 2 * self._neck_y - self._taper["y_bot"]
+                    _surf_h = self._lower_sand_bot + _c0h
+                    _head_h = max(0.0, _outlet_h - _surf_h) / _diam_h
+                _ink_q = min(1.0, _head_h / INK_HEADROOM)
+            else:
+                _ink_q = 1.0
             _band = FLOW_TAIL_NARROW + (1.0 - FLOW_TAIL_NARROW) * _tail
             # 🔴 **2026-10-12: 再叠一个"物理压缩"触发器** —— 见 `_stream_headroom_tail`。
             #    旧的触发按**剩余沙量**(最后 `FLOW_TAIL_SPAN` 计时), 比"堆面逼近出口"晚 5 秒
@@ -6378,7 +7526,15 @@ class HourglassWidget(Widget):
                 _band = min(_band, FLOW_TAIL_GAP_NARROW
                             + (1.0 - FLOW_TAIL_GAP_NARROW) * _tail_gap)
             _tail = min(_tail, _tail_gap)
-            _src_half = source_half_width(self._taper['t_in'],sprite_pitch)
+            _tin_s = self._taper['t_in']
+            _shc = getattr(self, "_src_half_cache", None)
+            if (_shc is not None and _shc[0] == self._geom_generation
+                    and _shc[1] == _tin_s and _shc[2] == sprite_pitch):
+                _src_half = _shc[3]
+            else:
+                _src_half = source_half_width(_tin_s, sprite_pitch)
+                self._src_half_cache = (self._geom_generation, _tin_s,
+                                        sprite_pitch, _src_half)
             source_clip = _src_half*_band
             # Keep the previous size/ink decisions and random consumption;
             # only the sprite's final horizontal birth position is remapped.
@@ -6390,10 +7546,29 @@ class HourglassWidget(Widget):
             #    前者管"小窗口过饱和", 后者管"快流完时挤成一块板"。
             #    ⚠️ 必须在 `x_clip` 之后(算式要用柱宽); `q == 1.0` 时出生处那次
             #    `random.random() < 0.85` **逐位**与旧版相同。
-            _ink_q = min(_ink_q, self._stream_ink_cover_q(x_clip))
+            if INK_COVER_TARGET <= 0.0:
+                _cover_q = 1.0
+            else:
+                _colw = 2.0 * max(1.0, x_clip - 1.0)
+                _rate_c = FLOW_BASE_RATE * motion_scale
+                if _rate_c <= 0.0 or _colw <= 0.0:
+                    _cover_q = 1.0
+                else:
+                    _want = INK_COVER_TARGET * _colw / (_rate_c * INK_TRAIL_MEAN)
+                    _p2 = min(1.0, max(0.0, _want - 1.0))
+                    _cover_q = min(1.0, _p2 / 0.85)
+            _ink_q = min(_ink_q, _cover_q)
             _taper = 1.0 + (FLOW_TAIL_TAPER - 1.0) * (1.0 - _tail)
             # 出生带向内留出半个绘制线宽，使外缘贴合出口。
-            spread_until = transit.age_at(2. * B13_REFERENCE_RADIUS) if getattr(transit, "slip_spread", 0.) else 0.
+            if transit is not None:
+                _su = getattr(transit, "_spread_until_cache", None)
+                if _su is None:
+                    _su = transit._spread_until_cache = (
+                        transit.age_at(2. * B13_REFERENCE_RADIUS)
+                        if getattr(transit, "slip_spread", 0.) else 0.)
+                spread_until = _su
+            else:
+                spread_until = 0.
             if _pm:
                 _pm("spawn_pre")
             _rnd = random.random
@@ -6491,18 +7666,19 @@ class HourglassWidget(Widget):
                 if _pm:
                     _pm("spawn_fields")
                 if b13:
-                    _lane = x_off / self._taper["t_in"]
-                    _jitter = phase / math.pi - 1.
-                    _motion_scalar = None
-                    if _perf_native is not None:
-                        _motion_scalar = _perf_native.flow_motion_one(
-                            self, transit, 0.0, _lane, _jitter, birth,
-                            gen_y, glass_scale)
-                    if _motion_scalar is not None:
-                        self.py[i], self.pvy[i] = _motion_scalar
-                    else:
-                        self.py[i], self.pvy[i] = transit.motion(
-                            0., _lane, _jitter, gen_y, glass_scale, birth=birth)
+                    if not _spawn_native_motion:
+                        _lane = x_off / self._taper["t_in"]
+                        _jitter = phase / math.pi - 1.
+                        _motion_scalar = None
+                        if _perf_native is not None:
+                            _motion_scalar = _perf_native.flow_motion_one(
+                                self, transit, 0.0, _lane, _jitter, birth,
+                                gen_y, glass_scale)
+                        if _motion_scalar is not None:
+                            self.py[i], self.pvy[i] = _motion_scalar
+                        else:
+                            self.py[i], self.pvy[i] = transit.motion(
+                                0., _lane, _jitter, gen_y, glass_scale, birth=birth)
                     if _pm:
                         _pm("spawn_motion")
                 elif final_emission and spawn_index == spawn_count - 1:
@@ -6523,9 +7699,17 @@ class HourglassWidget(Widget):
                     # the last packets cannot multiply splash or roll events.
                     self.pquiet[i] = 0. if spawn_index == spawn_count - 1 else 2.
                 elif b13 and 0. < edge_mass < mass:
-                    _, vy = transit.base.motion(0., x_off / self._taper["t_in"],
-                                                phase / math.pi - 1., gen_y, glass_scale, birth=birth)
-                    self._split_bulk(i, spawn_count-spawn_index-1, edge_mass, vy)
+                    _base = transit.base
+                    if _base.packing_start == math.inf and not _base.slip_spread:
+                        _lane = x_off / _t_in
+                        _jit = phase / math.pi - 1.
+                        _fac = (1.0 - 0.14 * _lane * _lane) * (1.0 + 0.035 * _jit)
+                        _vy_split = -glass_scale * (_fac * _base.v0)
+                    else:
+                        _, _vy_split = _base.motion(
+                            0., x_off / self._taper["t_in"],
+                            phase / math.pi - 1., gen_y, glass_scale, birth=birth)
+                    self._split_bulk(i, spawn_count-spawn_index-1, edge_mass, _vy_split)
                     i += 1
                     mass = edge_mass
                 if b13 and _np is not None and birth < min(.12, .04 * end) and flow_clock < self._fall_delay:
@@ -6585,8 +7769,14 @@ class HourglassWidget(Widget):
         rand = random.random
         sin = math.sin
         sqrt = math.sqrt
-        _cx_arr, _cy_arr, _c_x0, _c_scale, _c_n1 = self._mound_contact_curve()
-        contact_ceiling=contact_upper_bound(mound_top,(_cx_arr,_cy_arr,_c_x0,_c_scale,_c_n1),cx,tube_lim)
+        _cx_arr, _cy_arr, _c_x0, _c_scale, _c_n1 = self._mound_contact_curve(tube_lim)
+        _cc = getattr(self, "_curve_cmax", None)
+        if (_cc is not None and _cc[0] == self._geom_generation
+                and _cc[1] == self.elapsed and _cc[2] == tube_lim):
+            _cm = _cc[3]
+            contact_ceiling = mound_top if mound_top >= _cm else _cm
+        else:
+            contact_ceiling=contact_upper_bound(mound_top,(_cx_arr,_cy_arr,_c_x0,_c_scale,_c_n1),cx,tube_lim)
         if b13 and self.pn and self._first_impact_clock is None and _np is not None:
             from b13_stream import first_visible_floor_contact
             outlet = 2. * self._neck_y - self._taper["y_bot"]
@@ -6621,67 +7811,131 @@ class HourglassWidget(Widget):
                 _curve = (_cx_arr, _cy_arr, _c_x0, _c_scale, _c_n1)
                 _quiet = None
                 _motion = None
+                _stepped = None
+                _fr = None
                 if b13:
                     if pn < _NUMPY_MIN:
                         _quiet = self.pquiet[:pn]
-                    if _perf_native is not None:
-                        _motion = _perf_native.flow_motion(
-                            self, transit, flow_clock, self._taper["t_in"],
-                            gen_y, glass_scale, pn)
-                    if _motion is None:
-                        _motion = transit.motion(
-                            flow_clock - self.pbt[:pn], self.pxo[:pn] / self._taper["t_in"],
-                            self.pwp[:pn] / math.pi - 1., gen_y, glass_scale,
-                            birth=self.pbt[:pn], bulk=self.pquiet[:pn] == 2.)
-                _stepped = None
-                if _perf_native is not None:
-                    _stepped = _perf_native.particle_step_fast(
-                        self, pn, g, g_abs, mound_top, contact_ceiling,
-                        KILL_INSET, shrink_ramp, gen_y, lower_cut, lower_top,
-                        lower_center, tube_lim, Ri2, lower_bot, source_speed,
-                        shrink_min, b_sat + SAT_GUARD, source_speed_squared,
-                        cx, peak_offset, sprite_pitch, _curve, _quiet,
-                        _motion if b13 else None)
-                if _stepped is not None:
-                    hit_idx, hit_dt, peak_offset = _stepped
+                    _fused = (getattr(_perf_native, "physics_step_fast", None)
+                              if _perf_native is not None else None)
+                    if _fused is not None:
+                        if _fill_deferred:
+                            _fr = _fused(
+                                self, transit, flow_clock, self._taper["t_in"],
+                                gen_y, glass_scale, pn,
+                                g, g_abs, mound_top, contact_ceiling,
+                                KILL_INSET, shrink_ramp, gen_y, lower_cut,
+                                lower_top, lower_center, tube_lim, Ri2, lower_bot,
+                                source_speed, shrink_min, b_sat + SAT_GUARD,
+                                source_speed_squared, cx, peak_offset,
+                                sprite_pitch, _curve, _quiet, dt, _pdt_n_old)
+                        else:
+                            _fr = _fused(
+                                self, transit, flow_clock, self._taper["t_in"],
+                                gen_y, glass_scale, pn,
+                                g, g_abs, mound_top, contact_ceiling,
+                                KILL_INSET, shrink_ramp, gen_y, lower_cut,
+                                lower_top, lower_center, tube_lim, Ri2, lower_bot,
+                                source_speed, shrink_min, b_sat + SAT_GUARD,
+                                source_speed_squared, cx, peak_offset,
+                                sprite_pitch, _curve, _quiet)
+                    if _fr is None:
+                        if _fill_deferred and _pdt_n_old:
+                            self.pdt[:_pdt_n_old] = dt
+                        if _perf_native is not None:
+                            _motion = _perf_native.flow_motion(
+                                self, transit, flow_clock, self._taper["t_in"],
+                                gen_y, glass_scale, pn)
+                        if _motion is None:
+                            _motion = transit.motion(
+                                flow_clock - self.pbt[:pn], self.pxo[:pn] / self._taper["t_in"],
+                                self.pwp[:pn] / math.pi - 1., gen_y, glass_scale,
+                                birth=self.pbt[:pn], bulk=self.pquiet[:pn] == 2.)
+                if _fr is not None:
+                    (_fh_nhit, peak_offset, _fh_qcount, _fh_qmass,
+                     _fh_amass, _fh_rows_n, _fh_rows) = _fr
+                    if _pm:
+                        _pm("phys_step")
+                    if _fh_nhit:
+                        _ordered = b13 and pn < _NUMPY_MIN
+                        _prof = None
+                        if (not _ordered and _fh_nhit <= 7):
+                            _prof = self._mound_profile
+                        if _prof is not None:
+                            self._replay_hits_rows(
+                                _fh_rows_n, _fh_qcount, _fh_qmass, _fh_amass,
+                                _fh_rows, _prof)
+                            if _pm:
+                                _pm("phys_replay")
+                            if not _perf_native.compact_hits(self, pn, _fh_nhit):
+                                _hv = _perf_native.hit_views(self, _fh_nhit)
+                                if _hv is not None:
+                                    self._compact_after_hits(_hv[0])
+                            else:
+                                self.pn = pn - _fh_nhit
+                        else:
+                            _hv = _perf_native.hit_views(self, _fh_nhit)
+                            self._replay_hits(_hv[0], _hv[1], mound_top,
+                                              motion_scale, now,
+                                              ordered=_ordered)
+                            if _pm:
+                                _pm("phys_replay")
+                            self._compact_after_hits(_hv[0])
+                        if _pm:
+                            _pm("phys_compact")
                 else:
-                    consts = {
-                        "g": g, "g_abs": g_abs, "mound_top": mound_top,
-                        "contact_ceiling":contact_ceiling,
-                        "kill_inset": KILL_INSET,
-                        "shrink_ramp": shrink_ramp,
-                        "gen_y": gen_y, "lower_cut": lower_cut,
-                        "lower_top": lower_top, "lower_center": lower_center,
-                        "tube_lim": tube_lim, "Ri2": Ri2, "lower_bot": lower_bot,
-                        "source_speed": source_speed,
-                        "shrink_min": shrink_min,
-                        "shrink_sat": b_sat + SAT_GUARD,
-                        "source_speed_squared": source_speed_squared,
-                        "cx": cx, "peak_offset": peak_offset,
-                        "curve": _curve,
-                        "sprite_pitch":sprite_pitch,
-                    }
-                    if b13:
-                        if _quiet is not None:
-                            consts["quiet"] = _quiet
-                        consts["b13_motion"] = _motion
-                    hit_idx, hit_dt, peak_offset = _flow_numpy.step(
-                        self.px, self.py, self.pvy, self.pxo, self.pwp, self.pwa,
-                        self.psz, self.pdt, pn, consts)
-                if _pm:
-                    _pm("phys_step")
-                nhit = len(hit_idx)
-                if nhit:
-                    self._replay_hits(hit_idx, hit_dt, mound_top, motion_scale, now,
-                                      ordered=b13 and pn < _NUMPY_MIN)
+                    if _stepped is None and _perf_native is not None:
+                        _stepped = _perf_native.particle_step_fast(
+                            self, pn, g, g_abs, mound_top, contact_ceiling,
+                            KILL_INSET, shrink_ramp, gen_y, lower_cut, lower_top,
+                            lower_center, tube_lim, Ri2, lower_bot, source_speed,
+                            shrink_min, b_sat + SAT_GUARD, source_speed_squared,
+                            cx, peak_offset, sprite_pitch, _curve, _quiet,
+                            _motion if b13 else None)
+                    if _stepped is not None:
+                        hit_idx, hit_dt, peak_offset = _stepped
+                    else:
+                        consts = {
+                            "g": g, "g_abs": g_abs, "mound_top": mound_top,
+                            "contact_ceiling":contact_ceiling,
+                            "kill_inset": KILL_INSET,
+                            "shrink_ramp": shrink_ramp,
+                            "gen_y": gen_y, "lower_cut": lower_cut,
+                            "lower_top": lower_top, "lower_center": lower_center,
+                            "tube_lim": tube_lim, "Ri2": Ri2, "lower_bot": lower_bot,
+                            "source_speed": source_speed,
+                            "shrink_min": shrink_min,
+                            "shrink_sat": b_sat + SAT_GUARD,
+                            "source_speed_squared": source_speed_squared,
+                            "cx": cx, "peak_offset": peak_offset,
+                            "curve": _curve,
+                            "sprite_pitch":sprite_pitch,
+                        }
+                        if b13:
+                            if _quiet is not None:
+                                consts["quiet"] = _quiet
+                            consts["b13_motion"] = _motion
+                        hit_idx, hit_dt, peak_offset = _flow_numpy.step(
+                            self.px, self.py, self.pvy, self.pxo, self.pwp, self.pwa,
+                            self.psz, self.pdt, pn, consts)
                     if _pm:
-                        _pm("phys_replay")
-                    self._compact_after_hits(hit_idx)
-                    if _pm:
-                        _pm("phys_compact")
+                        _pm("phys_step")
+                    nhit = len(hit_idx)
+                    if nhit:
+                        self._replay_hits(hit_idx, hit_dt, mound_top, motion_scale, now,
+                                          ordered=b13 and pn < _NUMPY_MIN)
+                        if _pm:
+                            _pm("phys_replay")
+                        self._compact_after_hits(hit_idx)
+                        if _pm:
+                            _pm("phys_compact")
         else:
             # Scalar contact order is observable through the splash RNG. Read
             # the live columns directly; only x, y and vy change on a survivor.
+            if _fill_deferred and self.pn:
+                self.pdt[:self.pn] = dt
+                self.sdt[:self._sn] = effect_dt
+                _fill_deferred = False
             px, py, pvy = self.px, self.py, self.pvy
             pxo, pwp, pwa, psz = self.pxo, self.pwp, self.pwa, self.psz
             pdt, pbt = self.pdt, self.pbt
@@ -6835,6 +8089,8 @@ class HourglassWidget(Widget):
             # Publish the deposited volume even with a frozen countdown.
             self._landed_for_geometry = self._sand_landed
             self._mound_shape_cache = self._mound_curve_cache = None
+            self._apex_elapsed = None
+            self._apex_prof_cache = None
             if not b13:
                 break
             if not (getattr(self, "_mound_sync_saturated", False)
@@ -6886,7 +8142,10 @@ class HourglassWidget(Widget):
                                                if _np is not None else [0.0] * _ctab_n)
             # 保序内联版(`_MoundProfile.fill_contact_table`) —— 与逐点调 `contact()`
             # 逐位等价, 设备实测 0.40ms → 0.18ms。守卫见该方法自己的 docstring。
-            _profile.fill_contact_table(_ctab, -_ctab_r, _ctab_inv, _apex)
+            if not (_perf_native is not None and _np is not None
+                    and _perf_native.fill_contact_table_fast(
+                        self, _profile, _ctab, -_ctab_r, _ctab_inv, _apex)):
+                _profile.fill_contact_table(_ctab, -_ctab_r, _ctab_inv, _apex)
         if _pm:
             _pm("ctab")
         # 飞溅积分: **并行数组 + numpy 掩码**(原来那段逐颗的 Python 循环见 git 历史)。
@@ -6896,13 +8155,14 @@ class HourglassWidget(Widget):
             follow_rising_impact(self, rise, dt, _ctab, _ctab_inv)
         self._update_splashes(dt, g_splash, g_abs, _ctab, _ctab_n, _ctab_r, _ctab_inv,
                               _mound_bot, lower_center, lower_bot, lower_top,
-                              cx, Ri2, _profile, _apex)
+                              cx, Ri2, _profile, _apex,
+                              (_sdt_n_old if _fill_deferred else None))
         if _pm:
             _pm("splash_loop")
         if _pm:
             _pm("phys_splash")
         if self.running or (b13 and self._completion_triggered and self.pn):
-            self._spawn_bg_splashes(dt)
+            self._spawn_bg_splashes(dt, apex=_apex)
         if _pm:
             _pm("bg_spawn")
 
@@ -7209,6 +8469,8 @@ class HourglassWidget(Widget):
         #    但**只在按键这一下**(不是每帧) —— 每帧重建面积表太贵。
         self._rebuild_height_table()
         self._mound_shape_cache = None
+        self._apex_elapsed = None
+        self._apex_prof_cache = None
         self.redraw()
         return True
 

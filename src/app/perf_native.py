@@ -18,6 +18,12 @@ import numpy as np
 _LIB = None
 _TRIED = False
 _F = {}
+_SAMPLE_STATS = np.zeros(1, dtype=np.float64)
+_SAMPLE_STATS_PTR = _SAMPLE_STATS.ctypes.data
+_CORRIDOR_READY = True
+_FILL_PACKED_OK = False
+_SETTLE_STATS = np.zeros(2, dtype=np.float64)
+_SETTLE_STATS_PTR = _SETTLE_STATS.ctypes.data
 
 
 def _configure(lib):
@@ -95,6 +101,7 @@ def _configure(lib):
          [c_int, P, c_int, P, P, c_double, P, P])
     bind("shalou_particle_step_packed", c_int, [P, P])
     bind("shalou_splash_update_particles_packed", c_int, [P, P])
+    bind("shalou_splash_update_particles_fill_packed", c_int, [P, P])
     bind("shalou_splash_render_packed_packed", c_int, [P, P])
     bind("shalou_mound_draw_packed", c_int, [P, P])
     bind("shalou_ribbon_profile_packed", c_int, [P, P])
@@ -110,6 +117,7 @@ def _configure(lib):
     bind("shalou_sample_heights", c_int,
          [c_int, P, c_double, c_int, P, P, P, P, P, P, c_double, c_int])
     bind("shalou_sample_heights_packed", c_int, [P, P])
+    bind("shalou_sample_heights_corridor_packed", c_int, [P, P])
     bind("shalou_blend_profile", c_int,
          [c_int, P, P, c_double, c_double] + [c_int, P, P]
          + [c_int, c_double, c_double, P, c_double]
@@ -119,6 +127,13 @@ def _configure(lib):
          [c_double] * 6 + [c_int, P, P, c_double] + [c_int, P, P, c_double]
          + [c_int, P, P, P, P, P])
     bind("shalou_blend_apex_packed", c_int, [P, P])
+    bind("shalou_splash_emit_batch_packed", c_int, [P, P])
+    bind("shalou_splash_carry_packed", None, [P, P])
+    bind("shalou_physics_step_packed", c_int, [P, P])
+    bind("shalou_settle_frame_packed", c_int, [P, P])
+    bind("shalou_cohorts_packed", c_int, [P, P])
+    bind("shalou_fsum_prefix", c_double, [P, c_int])
+    bind("shalou_fill_frame_dt", None, [P, c_int, c_double, P, c_int, c_double])
     bind("shalou_blend_height", c_int,
          [c_int, P, P, P] + [c_double] * 5 + [P, P])
     bind("shalou_compact_fields", c_int,
@@ -402,15 +417,22 @@ def splash_update(w, n, table, radius, inv, bottom, center, gravity, jet, scalar
 
 
 def splash_update_particles(w, n, table, radius, inv, bottom, center, gravity,
-                            high, margin):
+                            high, margin, sdt_old=None, sdt_dt=0.0):
     f = _get("shalou_splash_update_particles")
     if f is None or n <= 0:
         return None
-    fp = _get("shalou_splash_update_particles_packed")
+    global _FILL_PACKED_OK
+    fp = _get("shalou_splash_update_particles_fill_packed")
+    _FILL_PACKED_OK = fp is not None
+    if fp is None:
+        fp = _get("shalou_splash_update_particles_packed")
     try:
-        ctx = _splash_ctx(w, n, table)
-        if ctx is None:
-            return None
+        ctx = getattr(w, "_splash_native_ctx", None)
+        if (ctx is None or ctx[1] < n or ctx[2] is not table
+                or ctx[3] != table.size):
+            ctx = _splash_ctx(w, n, table)
+            if ctx is None:
+                return None
         pn = w.pn
         pctx = getattr(w, "_splash_particles_ctx", None)
         if (pctx is None or pctx[0] is not w.px or pctx[1] is not w.py
@@ -428,9 +450,38 @@ def splash_update_particles(w, n, table, radius, inv, bottom, center, gravity,
         limits = w._splash_limits
         stats = ctx[5]
         if fp is not None:
+            gen = getattr(w, "_geom_generation", 0)
+            _sdt_old = -1.0 if sdt_old is None else float(sdt_old)
+            if not _FILL_PACKED_OK and sdt_old is not None and sdt_old > 0:
+                w.sdt[:int(sdt_old)] = float(sdt_dt)
+            tok = getattr(w, "_splash_upd_tok", None)
+            if (tok is not None and tok[0] is ctx and tok[1] is pctx
+                    and tok[2] == gen and tok[3] == gravity
+                    and tok[4] == high and tok[5] == margin):
+                dd = tok[6]
+                dd[0] = float(n)
+                dd[14] = float(pn)
+                dd[17] = float(sdt_dt)
+                dd[18] = _sdt_old
+                kept = tok[7](tok[8], tok[9])
+                s0 = int(stats[0])
+                s1 = int(stats[1])
+                s2 = int(stats[2])
+                s3 = int(stats[3])
+                if s0 or s1 or s2 or s3:
+                    target = w._splash_stats
+                    if s0:
+                        target["glass"] += s0
+                    if s1:
+                        target["settled"] += s1
+                    if s2:
+                        target["reentered"] += s2
+                    if s3:
+                        target["expired"] += s3
+                return int(kept)
             st = getattr(w, "_splash_upd_fast", None)
             if st is None or st[0] is not ctx or st[1] is not pctx:
-                dd = np.empty(17, dtype=np.float64)
+                dd = np.empty(19, dtype=np.float64)
                 pp = np.empty(20, dtype=np.uint64)
                 ptrs = ctx[8]
                 for i in range(15):
@@ -460,8 +511,14 @@ def splash_update_particles(w, n, table, radius, inv, bottom, center, gravity,
             dd[14] = pn
             dd[15] = high
             dd[16] = margin
+            dd[17] = float(sdt_dt)
+            dd[18] = _sdt_old
+            w._splash_upd_tok = (ctx, pctx, gen, gravity, high, margin,
+                                 dd, fp, st[4], st[5])
             kept = fp(st[4], st[5])
         else:
+            if sdt_old is not None and sdt_old > 0:
+                w.sdt[:int(sdt_old)] = float(sdt_dt)
             kept = f(
                 int(n), *ctx[8], ctx[3], ctx[4],
                 float(w._cx), float(radius), float(radius * radius), float(inv),
@@ -1147,7 +1204,7 @@ def particle_step(w, pn, c, motion=None):
                    psz.ctypes.data, pdt.ctypes.data)
             hit_idx = np.empty(max(pn, getattr(w, "_p_cap", pn)), dtype=np.int64)
             hit_dt = np.empty(hit_idx.size, dtype=np.float64)
-            out = np.empty(2, dtype=np.float64)
+            out = np.empty(8, dtype=np.float64)
             w._native_hit_idx = hit_idx
             w._native_hit_dt = hit_dt
             w._native_step_out = out
@@ -1259,7 +1316,7 @@ def particle_step_fast(w, pn, g, g_abs, mound_top, contact_ceiling,
                    _arr_ptr(psz), _arr_ptr(pdt))
             hit_idx = np.empty(max(pn, getattr(w, "_p_cap", pn)), dtype=np.int64)
             hit_dt = np.empty(hit_idx.size, dtype=np.float64)
-            out = np.empty(2, dtype=np.float64)
+            out = np.empty(8, dtype=np.float64)
             w._native_hit_idx = hit_idx
             w._native_hit_dt = hit_dt
             w._native_step_out = out
@@ -1391,6 +1448,239 @@ def particle_step_fast(w, pn, g, g_abs, mound_top, contact_ceiling,
                 int(has_quiet), quiet_ptr,
                 ctx[6], ctx[7], ctx[8])
         return hit_idx[:nhit], hit_dt[:nhit], float(out[0])
+    except Exception:
+        return None
+
+
+def physics_step_fast(w, flow, flow_clock, t_in, outlet, scale, pn,
+                      g, g_abs, mound_top, contact_ceiling,
+                      kill_inset, shrink_ramp, gen_y, lower_cut,
+                      lower_top, lower_center, tube_lim, Ri2, lower_bot,
+                      source_speed, shrink_min, shrink_sat,
+                      source_speed_squared, cx, peak_offset, sprite_pitch,
+                      curve, quiet, frame_dt=None, n_old=None):
+    """One native entry per physics frame: flow motion + particle step."""
+    fp = _get("shalou_physics_step_packed")
+    if fp is None or pn <= 0 or flow is None or type(flow).__name__ != "GentleFlow":
+        return None
+    try:
+        has_curve_in = curve is not None and len(curve[0]) > 1
+        curve_x_in = curve[0] if has_curve_in else None
+        curve_y_in = curve[1] if has_curve_in else None
+        tok = getattr(w, "_phys_step_tok", None)
+        if (tok is not None and tok[0] is flow and tok[8] is fp
+                and tok[1] is curve_x_in and tok[2] is curve_y_in
+                and tok[3] is quiet
+                and tok[5] is getattr(w, "_particle_native_ctx", None)
+                and tok[16] == getattr(w, "_geom_generation", 0)):
+            dd = tok[9]
+            dd[0] = float(pn)
+            dd[3] = float(mound_top)
+            dd[4] = float(contact_ceiling)
+            dd[19] = float(peak_offset)
+            dd[27] = float(flow_clock)
+            if frame_dt is not None and n_old is not None:
+                dd[31] = float(frame_dt)
+                dd[34] = float(n_old)
+            else:
+                dd[34] = -1.0
+            nhit = fp(tok[11], tok[12])
+            out = tok[15]
+            return (int(nhit), float(out[0]), int(out[1]), float(out[2]),
+                    float(out[3]), int(out[4]), tok[17])
+        st = getattr(flow, "_motion_native_static", None)
+        if st is None:
+            params = _flow_params(flow)
+            if params is None:
+                return None
+            tables = _tables()
+            tab_n, area_last = tables[4], tables[5]
+            p_depth, p_len = _RIBBON_PTRS[2], _RIBBON_PTRS[3]
+            st = flow._motion_native_static = (
+                _flow_params_ptr(flow, params), p_depth, p_len,
+                int(tab_n), float(area_last), 1.0 / float(area_last))
+        mctx = getattr(w, "_motion_ctx", None)
+        if mctx is None or mctx[1] < pn:
+            pxo, pwp, pbt, pquiet = w.pxo, w.pwp, w.pbt, w.pquiet
+            for a in (pxo, pwp, pbt, pquiet):
+                if (not isinstance(a, np.ndarray) or a.dtype != np.float64
+                        or a.ndim != 1 or a.size < pn or not a.flags.c_contiguous):
+                    return None
+            min_size = min(pxo.size, pwp.size, pbt.size, pquiet.size)
+            pts = (_arr_ptr(pxo), _arr_ptr(pwp), _arr_ptr(pbt), _arr_ptr(pquiet))
+            mctx = w._motion_ctx = (
+                None, min_size, (pxo, pwp, pbt, pquiet), pts, None, None, 0, 0)
+        my, mv = mctx[4], mctx[5]
+        if my is None or my.size < pn:
+            cap = max(pn, getattr(w, "_p_cap", pn))
+            my = w._native_motion_y = np.empty(cap, dtype=np.float64)
+            mv = w._native_motion_v = np.empty(cap, dtype=np.float64)
+            mctx = w._motion_ctx = (
+                mctx[0], mctx[1], mctx[2], mctx[3], my, mv,
+                _arr_ptr(my), _arr_ptr(mv))
+            w._motion_views = None
+        ctx = getattr(w, "_particle_native_ctx", None)
+        if ctx is None or ctx[1] < pn:
+            px, py, pvy = w.px, w.py, w.pvy
+            pxo, pwp, pwa, psz, pdt = w.pxo, w.pwp, w.pwa, w.psz, w.pdt
+            for a in (px, py, pvy):
+                if (not isinstance(a, np.ndarray) or a.dtype != np.float64
+                        or a.size < pn or not a.flags.c_contiguous
+                        or not a.flags.writeable):
+                    return None
+            for a in (pxo, pwp, pwa, psz, pdt):
+                if (not isinstance(a, np.ndarray) or a.dtype != np.float64
+                        or a.size < pn or not a.flags.c_contiguous):
+                    return None
+            min_size = min(a.size for a in (px, py, pvy, pxo, pwp, pwa, psz, pdt))
+            pts = (_arr_ptr(px), _arr_ptr(py), _arr_ptr(pvy),
+                   _arr_ptr(pxo), _arr_ptr(pwp), _arr_ptr(pwa),
+                   _arr_ptr(psz), _arr_ptr(pdt))
+            hit_idx = np.empty(max(pn, getattr(w, "_p_cap", pn)), dtype=np.int64)
+            hit_dt = np.empty(hit_idx.size, dtype=np.float64)
+            out = np.empty(8, dtype=np.float64)
+            w._native_hit_idx = hit_idx
+            w._native_hit_dt = hit_dt
+            w._native_step_out = out
+            ctx = w._particle_native_ctx = (
+                None, min_size, pts, hit_idx, hit_dt, out,
+                hit_idx.ctypes.data, hit_dt.ctypes.data, out.ctypes.data)
+            w._particle_packed_fast = None
+        hit_idx, hit_dt, out = ctx[3], ctx[4], ctx[5]
+        if hit_idx.size < pn:
+            cap = max(pn, getattr(w, "_p_cap", pn))
+            hit_idx = w._native_hit_idx = np.empty(cap, dtype=np.int64)
+            hit_dt = w._native_hit_dt = np.empty(cap, dtype=np.float64)
+            ctx = w._particle_native_ctx = (
+                ctx[0], ctx[1], ctx[2], hit_idx, hit_dt, out,
+                hit_idx.ctypes.data, hit_dt.ctypes.data, ctx[8])
+            w._particle_packed_fast = None
+        pts = ctx[2]
+        if curve is not None and len(curve[0]) > 1:
+            cx_arr, cy_arr, x0, scale_c, n1 = curve
+            pc = getattr(w, "_particle_curve_ptrs", None)
+            if (pc is not None and pc[0] is cx_arr and pc[1] is cy_arr
+                    and pc[2] == len(cx_arr)):
+                cx_ptr, cy_ptr, curve_n = pc[3], pc[4], pc[2]
+            elif (isinstance(cx_arr, np.ndarray) and cx_arr.dtype == np.float64
+                    and cx_arr.flags.c_contiguous
+                    and isinstance(cy_arr, np.ndarray) and cy_arr.dtype == np.float64
+                    and cy_arr.flags.c_contiguous):
+                curve_n = len(cx_arr)
+                cx_ptr = _arr_ptr(cx_arr)
+                cy_ptr = _arr_ptr(cy_arr)
+                w._particle_curve_ptrs = (
+                    cx_arr, cy_arr, curve_n, cx_ptr, cy_ptr)
+            else:
+                return None
+            has_curve = 1
+        else:
+            has_curve = 0
+            curve_n = 0
+            cx_ptr = cy_ptr = mctx[6]
+            x0 = scale_c = n1 = 0.0
+        if quiet is not None:
+            pq = getattr(w, "pquiet", None)
+            if (pq is not None and getattr(quiet, "base", None) is pq
+                    and quiet.dtype == np.float64 and quiet.flags.c_contiguous
+                    and quiet.size >= pn):
+                qptr = getattr(w, "_pquiet_ptr_pair", None)
+                if qptr is None or qptr[0] is not pq:
+                    qptr = w._pquiet_ptr_pair = (pq, _arr_ptr(pq))
+                quiet_ptr = qptr[1]
+            else:
+                if (not isinstance(quiet, np.ndarray) or quiet.dtype != np.float64
+                        or quiet.size < pn or not quiet.flags.c_contiguous):
+                    return None
+                quiet_ptr = _arr_ptr(quiet)
+            has_quiet = 1
+        else:
+            has_quiet = 0
+            quiet_ptr = mctx[6]
+        ptr_key = (cx_ptr, cy_ptr, quiet_ptr)
+        pmass = getattr(w, "pmass", None)
+        if (not isinstance(pmass, np.ndarray) or pmass.dtype != np.float64
+                or pmass.size < pn or not pmass.flags.c_contiguous):
+            return None
+        rows = getattr(w, "_native_hit_rows", None)
+        if rows is None or rows.size < hit_idx.size * 4:
+            rows = w._native_hit_rows = np.empty(hit_idx.size * 4,
+                                                 dtype=np.float64)
+            w._native_hit_rows_ptr = rows.ctypes.data
+        rows_ptr = w._native_hit_rows_ptr
+        pm_ptr = _arr_ptr(pmass)
+        pk = getattr(w, "_physics_fused_packed", None)
+        if (pk is None or pk[0] is not mctx or pk[1] is not ctx
+                or pk[2] != st or pk[3] != ptr_key
+                or pk[4] != rows_ptr or pk[5] != pm_ptr):
+            dd = np.empty(36, dtype=np.float64)
+            pp = np.empty(21, dtype=np.uint64)
+            for i in range(8):
+                pp[i] = pts[i]
+            pp[8] = rows_ptr
+            pp[9] = pm_ptr
+            pp[10] = cx_ptr
+            pp[11] = cy_ptr
+            pp[12] = quiet_ptr
+            mpts = mctx[3]
+            pp[13] = mpts[2]
+            pp[14] = mpts[3]
+            pp[15] = st[0]
+            pp[16] = st[1]
+            pp[17] = st[2]
+            pp[18] = ctx[6]
+            pp[19] = ctx[7]
+            pp[20] = ctx[8]
+            pk = w._physics_fused_packed = (
+                mctx, ctx, st, ptr_key, rows_ptr, pm_ptr,
+                dd, pp, _arr_ptr(dd), _arr_ptr(pp))
+        dd, pp = pk[6], pk[7]
+        dd[0] = float(pn)
+        dd[1] = float(g)
+        dd[2] = float(g_abs)
+        dd[3] = float(mound_top)
+        dd[4] = float(contact_ceiling)
+        dd[5] = float(kill_inset)
+        dd[6] = float(shrink_ramp)
+        dd[7] = float(gen_y)
+        dd[8] = float(lower_cut)
+        dd[9] = float(lower_top)
+        dd[10] = float(lower_center)
+        dd[11] = float(tube_lim)
+        dd[12] = float(Ri2)
+        dd[13] = float(lower_bot)
+        dd[14] = float(source_speed)
+        dd[15] = float(shrink_min)
+        dd[16] = float(shrink_sat)
+        dd[17] = float(source_speed_squared)
+        dd[18] = float(cx)
+        dd[19] = float(peak_offset)
+        dd[20] = float(sprite_pitch)
+        dd[21] = float(has_curve)
+        dd[22] = float(curve_n)
+        dd[23] = float(x0)
+        dd[24] = float(scale_c)
+        dd[25] = float(n1)
+        dd[26] = float(has_quiet)
+        dd[27] = float(flow_clock)
+        dd[28] = float(t_in)
+        dd[29] = float(outlet)
+        dd[30] = float(scale)
+        if frame_dt is not None and n_old is not None:
+            dd[31] = float(frame_dt)
+            dd[34] = float(n_old)
+        else:
+            dd[31] = 0.0
+            dd[34] = -1.0
+        dd[32] = float(st[3])
+        dd[33] = float(st[4])
+        w._phys_step_tok = (
+            flow, curve_x_in, curve_y_in, quiet, getattr(w, "_p_cap", 0),
+            ctx, mctx, st, fp, dd, pp, pk[8], pk[9], hit_idx, hit_dt, out,
+            getattr(w, "_geom_generation", 0), rows)
+        nhit = fp(pk[8], pk[9])
+        return (int(nhit), float(out[0]), int(out[1]), float(out[2]),
+                float(out[3]), int(out[4]), rows)
     except Exception:
         return None
 
@@ -1833,6 +2123,370 @@ def _mound_query_ctx(profile):
     return ctx
 
 
+_SPLASH_EMIT_FIELDS = ("sx", "sy", "svx", "svy", "shw", "shh", "sgd",
+                       "srest", "sstill", "shas", "saway", "srw", "srh",
+                       "stag", "sdt")
+
+
+def splash_emit_prepare(w, profile, cx, lower_bot, lift_px):
+    """Validate/caches for the batched air-splash native emitter.
+
+    Must be called before consuming splash RNG draws; returns None so the
+    caller can keep the Python fallback path when unavailable.
+    """
+    fp = _get("shalou_splash_emit_batch_packed")
+    if fp is None or profile is None:
+        return None
+    try:
+        g = getattr(profile, "_native_contact", None)
+        if g is None:
+            g = _mound_query_ctx(profile)
+        if g is None:
+            return None
+        cap = getattr(w, "_s_cap", 0)
+        ctx = getattr(w, "_splash_emit_ctx", None)
+        if (ctx is not None and ctx[0] is g and ctx[1] == cx
+                and ctx[2] == lower_bot and ctx[3] == lift_px
+                and ctx[4] == cap):
+            return ctx[5]
+        arrays = tuple(getattr(w, name, None) for name in _SPLASH_EMIT_FIELDS)
+        n = getattr(w, "_sn", 0)
+        for a in arrays:
+            if (not isinstance(a, np.ndarray) or a.dtype != np.float64
+                    or a.ndim != 1 or not a.flags.c_contiguous
+                    or not a.flags.writeable or a.size < n or a.size != cap):
+                return None
+        dd = np.empty(12, dtype=np.float64)
+        pp = np.empty(20, dtype=np.uint64)
+        counts = np.zeros(2, dtype=np.int32)
+        dd[2] = float(g[2])
+        dd[3] = float(g[3])
+        dd[4] = float(g[4])
+        dd[5] = float(g[5])
+        dd[6] = float(g[1])
+        dd[7] = float(g[8])
+        dd[8] = float(cx)
+        dd[9] = float(lower_bot)
+        dd[10] = float(lift_px)
+        dd[11] = float(cap)
+        for i, a in enumerate(arrays):
+            pp[1 + i] = _arr_ptr(a)
+        pp[16] = g[0]
+        pp[17] = g[6]
+        pp[18] = g[7]
+        pp[19] = _arr_ptr(counts)
+        token = (dd, pp, _arr_ptr(dd), _arr_ptr(pp), fp, counts)
+        w._splash_emit_ctx = (g, cx, lower_bot, lift_px, cap, token, arrays)
+        return token
+    except Exception:
+        return None
+
+
+def splash_emit_batch(prep, desc, count, start, cap=0.0):
+    """Append air splashes from desc (stride 16) at start; returns
+    (accepted, pool_full) or None on failure (caller still owns _sn)."""
+    if prep is None or count <= 0:
+        return (0, 0)
+    try:
+        if (not isinstance(desc, np.ndarray) or desc.dtype != np.float64
+                or not desc.flags.c_contiguous or desc.size < count * 16):
+            return None
+        dd, pp, dd_ptr, pp_ptr, fp, counts = prep
+        dd[0] = float(count)
+        dd[1] = float(start)
+        dd[11] = float(cap)
+        pp[0] = _arr_ptr(desc)
+        fp(dd_ptr, pp_ptr)
+        return (int(counts[0]), int(counts[1]))
+    except Exception:
+        return None
+
+
+def splash_carry(w, rise, dt, heights, inv):
+    """Fast raw-pointer wrapper for splash.c splash_carry."""
+    fp = _get("shalou_splash_carry_packed")
+    if fp is None:
+        return False
+    try:
+        n = w._sn
+        if n <= 0:
+            return False
+        if (not isinstance(heights, np.ndarray) or heights.dtype != np.float64
+                or heights.ndim != 1 or not heights.flags.c_contiguous
+                or not heights.flags.aligned or heights.size < 1):
+            return False
+        cap = getattr(w, "_s_cap", 0)
+        ctx = getattr(w, "_splash_carry_ctx", None)
+        if (ctx is not None and ctx[0] is heights and ctx[1] == cap
+                and n <= ctx[2]):
+            dd, pp = ctx[3], ctx[4]
+        else:
+            arrays = (w.sx, w.sy, w.svx, w.srest, w.shas, w.sgd, w.shw, w.shh)
+            for i, a in enumerate(arrays):
+                if (not isinstance(a, np.ndarray) or a.dtype != np.float64
+                        or a.ndim != 1 or a.size < n or not a.flags.c_contiguous
+                        or not a.flags.aligned
+                        or (i < 2 and not a.flags.writeable)):
+                    return False
+            min_size = min(a.size for a in arrays)
+            dd = np.empty(10, dtype=np.float64)
+            pp = np.empty(9, dtype=np.uint64)
+            for i, a in enumerate(arrays):
+                pp[i] = _arr_ptr(a)
+            pp[8] = _arr_ptr(heights)
+            radius = getattr(w, "_lower_radius", w._R_inner)
+            dd[2] = float(w._cx)
+            dd[3] = float(w._lower_y_c)
+            dd[4] = float(radius)
+            dd[5] = float(w._lower_sand_bot)
+            dd[6] = float(inv)
+            dd[7] = float(w._taper["t_in"])
+            ctx = (heights, cap, min_size, dd, pp, _arr_ptr(dd), _arr_ptr(pp),
+                   arrays, radius, heights.size)
+            w._splash_carry_ctx = ctx
+        radius = ctx[8]
+        shift = min(rise - .20 * radius * dt, .035 * radius)
+        dd[0] = float(n)
+        dd[1] = float(heights.size) if ctx[9] != heights.size else float(ctx[9])
+        dd[8] = float(rise)
+        dd[9] = float(shift)
+        fp(ctx[5], ctx[6])
+        return True
+    except Exception:
+        return False
+
+
+def fill_frame_dt(w, pn, dt, sn, edt):
+    f = _get("shalou_fill_frame_dt")
+    if f is None or pn < 0 or sn < 0:
+        return False
+    try:
+        pdt = w.pdt
+        sdt = w.sdt
+        if (not isinstance(pdt, np.ndarray) or pdt.dtype != np.float64
+                or pdt.size < pn
+                or not isinstance(sdt, np.ndarray) or sdt.dtype != np.float64
+                or sdt.size < sn):
+            return False
+        tok = getattr(w, "_fill_dt_tok", None)
+        if tok is None or tok[0] is not pdt or tok[1] is not sdt:
+            tok = (pdt, sdt, _arr_ptr(pdt), _arr_ptr(sdt))
+            w._fill_dt_tok = tok
+        f(tok[2], int(pn), float(dt), tok[3], int(sn), float(edt))
+        return True
+    except Exception:
+        return False
+
+
+def gentle_cohorts(flow, start_arg, end_arg, rate):
+    """Native GentleFlow.cohorts fast path; returns (cohorts, mass(end))."""
+    fp = _get("shalou_cohorts_packed")
+    if fp is None or flow is None:
+        return None
+    try:
+        fend = flow.end
+        if end_arg >= fend or end_arg <= start_arg:
+            return None
+        if start_arg < flow.start or end_arg - start_arg > 0.25:
+            return None
+        if flow.reserve_length != 0.0:
+            return None
+        if flow.tip_scale > 1.0 and end_arg > flow.tip_start:
+            return None
+        tok = getattr(flow, "_cohort_native", None)
+        if tok is None or tok[0] is not flow:
+            par = np.array([
+                flow.end, flow.start, flow.rise, flow.flat_start,
+                flow.flat_end, flow.recovery, flow.ease_end, flow.tip_start,
+                flow.fall, flow.at_start, flow.v_start, flow.peak, flow.acc,
+                flow.at_flat, flow.cruise, flow.v_end, flow.total, flow.taper,
+                flow.charge, flow.at_cruise, flow.edge_share,
+            ], dtype=np.float64)
+            cap = 512
+            ob = np.empty(cap, dtype=np.float64)
+            om = np.empty(cap, dtype=np.float64)
+            oe = np.empty(cap, dtype=np.float64)
+            st = np.zeros(1, dtype=np.float64)
+            dd = np.empty(4, dtype=np.float64)
+            pp = np.empty(5, dtype=np.uint64)
+            dd[3] = float(cap)
+            pp[0] = _arr_ptr(par)
+            pp[1] = _arr_ptr(ob)
+            pp[2] = _arr_ptr(om)
+            pp[3] = _arr_ptr(oe)
+            pp[4] = _arr_ptr(st)
+            tok = flow._cohort_native = (
+                flow, par, ob, om, oe, st, dd, pp,
+                _arr_ptr(dd), _arr_ptr(pp), flow.end, flow.start,
+                flow.tip_scale, flow.tip_start, flow.reserve_length)
+        dd, pp, ob, om, oe = tok[6], tok[7], tok[2], tok[3], tok[4]
+        dd[0] = float(start_arg)
+        dd[1] = float(end_arg)
+        dd[2] = float(rate)
+        n = fp(tok[8], tok[9])
+        if n < 0:
+            return None
+        if n == 0:
+            cohorts = []
+        elif n == 1:
+            cohorts = [(float(ob[0]), float(om[0]), float(oe[0]))]
+        else:
+            bs = ob[:n].tolist()
+            ms = om[:n].tolist()
+            es = oe[:n].tolist()
+            cohorts = list(zip(bs, ms, es))
+        return cohorts, float(tok[5][0])
+    except Exception:
+        return None
+
+
+def settle_frame(w, profile, n, landed, base, inset, fallback=0.0):
+    """Fused apex + contact-curve sample + settle/compact in one packed call."""
+    fp = _get("shalou_settle_frame_packed")
+    if fp is None or profile is None or n <= 0:
+        return None
+    try:
+        if not getattr(w, "_sand_active", False):
+            return None
+        gen = w._geom_generation
+        heap = profile.heap
+        low = heap.low
+        high = heap.high
+        tok = getattr(w, "_settle_frame_tok", None)
+        if tok is not None:
+            if (tok[0] is not profile or tok[19] != gen
+                    or tok[5] is not low or tok[6] is not high
+                    or getattr(w, "_curve_sample_tok", None) is not tok[4]
+                    or getattr(w, "_pf_native_ctx", None) is not tok[10]
+                    or getattr(w, "_settle_keep_idx", None) is not tok[12]):
+                tok = None
+        if tok is None:
+            ys = getattr(w, "_mound_curve_ys", None)
+            axes = getattr(w, "_mound_curve_axes", None)
+            ctok = getattr(w, "_curve_sample_tok", None)
+            if (ys is None or ctok is None or axes is None
+                    or ctok[1] is not ys):
+                return None
+            cols = ctok[0]
+            heap_cols = getattr(heap, "columns", None)
+            if cols is not heap_cols:
+                return None
+            shape = getattr(profile, "_shape_np", None)
+            if shape is None or ctok[2] is not shape or ctok[3] != base:
+                return None
+            st = ctok[4]
+            xs = axes[4]
+            nx = xs.size
+            if (not isinstance(ys, np.ndarray) or ys.dtype != np.float64
+                    or not ys.flags.c_contiguous or ys.size < nx
+                    or not isinstance(xs, np.ndarray) or xs.dtype != np.float64
+                    or not xs.flags.c_contiguous or st[4] != nx):
+                return None
+            if base is None:
+                offset = 0.0
+                add = 0
+            else:
+                offset = float(base)
+                add = 1
+            pctx = getattr(w, "_pf_native_ctx", None)
+            if pctx is None:
+                pctx = _particle_field_ptrs(w)
+            if pctx is None or pctx[4] < n:
+                return None
+            keep = getattr(w, "_settle_keep_idx", None)
+            if keep is None or keep.size < n:
+                keep = w._settle_keep_idx = np.empty(
+                    max(n, getattr(w, "_p_cap", n)), dtype=np.int32)
+                w._settle_keep_idx_ptr = keep.ctypes.data
+            lctx = _mound_area_native(low)
+            hctx = _mound_area_native(high)
+            starts = heap.starts
+            ends = heap.ends
+            weights = heap.weights
+            dd = np.empty(19, dtype=np.float64)
+            pp = np.empty(20, dtype=np.uint64)
+            dd[1] = float(nx)
+            dd[3] = float(add)
+            dd[9] = float(lctx[7])
+            dd[10] = float(hctx[7])
+            dd[11] = float(shape.size)
+            dd[12] = float(starts.size)
+            dd[13] = float(lctx[4])
+            dd[14] = float(hctx[4])
+            pp[0] = lctx[5]
+            pp[1] = lctx[6]
+            pp[2] = hctx[5]
+            pp[3] = hctx[6]
+            pps = st[10]
+            pp[4] = pps[0]
+            pp[5] = pps[1]
+            pp[6] = pps[2]
+            pp[7] = pps[3]
+            pp[8] = pps[4]
+            pp[9] = pps[5]
+            pp[10] = _arr_ptr(starts)
+            pp[11] = _arr_ptr(ends)
+            pp[12] = _arr_ptr(weights)
+            pp[13] = _arr_ptr(xs)
+            pp[14] = _arr_ptr(ys)
+            dd[18] = float(pctx[5])
+            pp[15] = pctx[3]
+            pp[16] = _arr_ptr(w.px)
+            pp[17] = _arr_ptr(w.py)
+            pp[18] = w._settle_keep_idx_ptr
+            pp[19] = _SETTLE_STATS_PTR
+            tok = (profile, cols, ys, shape, ctok, low, high, starts, ends,
+                   weights, pctx, xs, keep, lctx, hctx,
+                   dd, pp, _arr_ptr(dd), _arr_ptr(pp), gen,
+                   xs, axes[5], axes[6], nx)
+            w._settle_frame_tok = tok
+        dd = tok[15]
+        dd[0] = float(n)
+        dd[2] = float(landed)
+        dd[4] = float(heap.weight)
+        cap = float(heap.capacity)
+        dd[5] = cap
+        dd[6] = float(heap.minimum)
+        dd[7] = float(heap.maximum)
+        tol = cap * 1e-11
+        if tol < 1e-12:
+            tol = 1e-12
+        dd[8] = tol
+        dd[15] = 0.0 if base is None else float(base)
+        dd[16] = float(inset)
+        dd[17] = float(fallback)
+        count = fp(tok[17], tok[18])
+        if count < 0:
+            return None
+        apex = float(_SETTLE_STATS[0])
+        t = w.elapsed
+        w._apex_now = apex
+        w._apex_elapsed = t
+        w._mound_shape_cache = (gen, t, apex)
+        w._apex_prof_cache = (profile, w._mound_shape_version,
+                              w._sand_landed, gen, apex)
+        nx = tok[23]
+        w._mound_curve_cache = (gen, t, (tok[20], tok[2], tok[21], tok[22], nx - 1))
+        w._curve_cmax = None
+        return int(count)
+    except Exception:
+        return None
+
+
+def fsum_prefix(arr, n):
+    """Exact math.fsum(arr[:n]) via native Shewchuk summation."""
+    f = _get("shalou_fsum_prefix")
+    if f is None or n <= 0 or not _f64(arr, n):
+        return None
+    try:
+        v = f(_arr_ptr(arr), int(n))
+        if v != v:
+            return None
+        return float(v)
+    except Exception:
+        return None
+
+
 def mound_contact(profile, dx, apex):
     f = _get("shalou_mound_contact")
     if f is None:
@@ -1875,9 +2529,10 @@ def mound_contact_many(profile, dxs, apex, offset=None):
         if fp is not None:
             st = getattr(profile, "_contact_many_fast", None)
             if (st is None or st[0] is not ctx or st[1] is not xs
-                    or st[2] is not out):
+                    or st[2] is not out or st[7] is not fp):
                 dd = np.empty(9, dtype=np.float64)
                 pp = np.empty(5, dtype=np.uint64)
+                dd[2] = float(ctx[2])
                 dd[3] = float(ctx[3])
                 dd[4] = float(ctx[4])
                 dd[5] = float(ctx[5])
@@ -1890,11 +2545,10 @@ def mound_contact_many(profile, dxs, apex, offset=None):
                 pp[3] = ctx[7]
                 pp[4] = out.ctypes.data
                 st = profile._contact_many_fast = (
-                    ctx, xs, out, dd, pp, _arr_ptr(dd), _arr_ptr(pp))
-            dd, pp = st[3], st[4]
+                    ctx, xs, out, dd, pp, _arr_ptr(dd), _arr_ptr(pp), fp)
+            dd = st[3]
             dd[0] = float(n)
             dd[1] = float(apex)
-            dd[2] = float(ctx[2])
             dd[6] = 0.0 if offset is None else float(offset)
             xs[:n] = dxs
             if not fp(st[5], st[6]):
@@ -2253,6 +2907,84 @@ def _axes_entry(axes, n):
     return actx
 
 
+def sample_heights_fast(w, profile, n, apex, out, base, corridor=None):
+    """Direct cached packed call for VolumeColumns.sample_heights(..., out=...).
+
+    When corridor=(lo, hi) is given the packed kernel also writes
+    max(out[lo:hi+1]) into _SAMPLE_STATS[0].
+    """
+    try:
+        heap = getattr(profile, "heap", None)
+        cols = getattr(heap, "columns", None) if heap is not None else None
+        if cols is None:
+            return None
+        shape = getattr(profile, "_shape_np", None)
+        tok = getattr(w, "_curve_sample_tok", None)
+        if (tok is not None and tok[0] is cols and tok[1] is out
+                and tok[2] is shape and tok[3] == base):
+            st = tok[4]
+            dd = st[5]
+            if corridor is None:
+                dd[5] = -1.0
+            else:
+                if not _CORRIDOR_READY:
+                    _SAMPLE_STATS[0] = float("nan")
+                dd[5] = float(corridor[0])
+                dd[6] = float(corridor[1])
+            dd[1] = apex
+            st[6](st[7], st[8])
+            return out
+        if corridor is not None:
+            _SAMPLE_STATS[0] = float("nan")
+        got = cols.sample_heights(profile, n, apex, out=out, base=base)
+        if got is None:
+            return None
+        st = getattr(cols, "_sample_last_state", None)
+        if st is not None and st[1] is out and st[4] == n and st[3] == (base is None):
+            w._curve_sample_tok = (cols, out, shape, base, st)
+            if corridor is not None:
+                dd = st[5]
+                if not _CORRIDOR_READY:
+                    _SAMPLE_STATS[0] = float("nan")
+                dd[5] = float(corridor[0])
+                dd[6] = float(corridor[1])
+                dd[1] = apex
+                if st[6](st[7], st[8]):
+                    return out
+        return got
+    except Exception:
+        return None
+
+
+def fill_contact_table_fast(w, profile, table, x_offset, inv, apex):
+    """Direct cached packed call for _MoundProfile.fill_contact_table."""
+    try:
+        heap = getattr(profile, "heap", None)
+        cols = getattr(heap, "columns", None) if heap is not None else None
+        if cols is None:
+            return False
+        shape = getattr(profile, "_shape_np", None)
+        n = len(table)
+        tok = getattr(w, "_ctab_sample_tok", None)
+        if (tok is not None and tok[0] is cols and tok[1] is table
+                and tok[2] is shape and tok[3] == x_offset
+                and tok[4] == inv and tok[5] == n):
+            st = tok[6]
+            dd = st[5]
+            dd[1] = apex
+            st[6](st[7], st[8])
+            return True
+        got = cols.sample_heights(profile, n, apex, x_offset, inv, out=table)
+        if got is None:
+            return False
+        st = getattr(cols, "_sample_last_state", None)
+        if st is not None and st[1] is table and st[4] == n:
+            w._ctab_sample_tok = (cols, table, shape, x_offset, inv, n, st)
+        return True
+    except Exception:
+        return False
+
+
 def sample_heights(profile, n, apex, axes, out=None, base=None, owner=None):
     global _SHAPE_SCRATCH, _SHAPE_PTR
     if owner is not None and out is not None:
@@ -2344,17 +3076,23 @@ def sample_heights(profile, n, apex, axes, out=None, base=None, owner=None):
             return None
         if owner is not None and out is not None:
             try:
-                fp = _get("shalou_sample_heights_packed")
+                global _CORRIDOR_READY
+                fp = _get("shalou_sample_heights_corridor_packed")
+                _CORRIDOR_READY = fp is not None
+                if fp is None:
+                    fp = _get("shalou_sample_heights_packed")
                 if fp is not None:
                     states = getattr(owner, "_sample_fast", None)
                     if states is None:
                         states = owner._sample_fast = []
-                    dd = np.empty(5, dtype=np.float64)
-                    pp = np.empty(7, dtype=np.uint64)
+                    dd = np.empty(8, dtype=np.float64)
+                    pp = np.empty(8, dtype=np.uint64)
                     dd[0] = float(nshape)
                     dd[2] = float(n)
                     dd[3] = float(offset)
                     dd[4] = float(add)
+                    dd[5] = -1.0
+                    dd[6] = 0.0
                     pp[0] = sptr
                     pp[1] = actx[1]
                     pp[2] = actx[2]
@@ -2362,6 +3100,7 @@ def sample_heights(profile, n, apex, axes, out=None, base=None, owner=None):
                     pp[4] = actx[4]
                     pp[5] = actx[5]
                     pp[6] = tptr
+                    pp[7] = _SAMPLE_STATS_PTR
                     entry = (axes, out, shape, base is None, n,
                              dd, fp, _arr_ptr(dd), _arr_ptr(pp), target, pp)
                     placed = False
@@ -2787,6 +3526,35 @@ def _particle_field_ptrs(w):
     return ctx
 
 
+def hit_views(w, nhit):
+    ctx = getattr(w, "_particle_native_ctx", None)
+    if ctx is None or nhit < 0:
+        return None
+    return ctx[3][:nhit], ctx[4][:nhit]
+
+
+def compact_hits(w, n, nhit):
+    f = _get("shalou_compact_fields")
+    if f is None or n <= 0 or nhit <= 0:
+        return False
+    pctx = getattr(w, "_particle_native_ctx", None)
+    fctx = getattr(w, "_pf_native_ctx", None)
+    tok = getattr(w, "_compact_hit_tok", None)
+    if tok is not None and tok[0] is pctx and tok[1] is fctx:
+        return bool(tok[2](n, nhit, tok[3], tok[4], tok[5]))
+    if pctx is None:
+        return False
+    if fctx is None:
+        fctx = _particle_field_ptrs(w)
+    if fctx is None or fctx[4] < n:
+        return False
+    tok = w._compact_hit_tok = (pctx, fctx, f, pctx[6], fctx[5], fctx[3])
+    try:
+        return bool(f(n, nhit, pctx[6], int(fctx[5]), fctx[3]))
+    except Exception:
+        return False
+
+
 def compact_fields(w, n, hits):
     f = _get("shalou_compact_fields")
     if f is None or n <= 0:
@@ -2799,7 +3567,13 @@ def compact_fields(w, n, hits):
         if ctx is None or ctx[4] < n:
             return False
         nhits = hits.size
-        ok = f(int(n), int(nhits), hits.ctypes.data, int(ctx[5]), ctx[3])
+        pctx = getattr(w, "_particle_native_ctx", None)
+        if (pctx is not None and hits.base is pctx[3]
+                and hits.ndim == 1 and hits.strides == (8,)):
+            hptr = pctx[6]
+        else:
+            hptr = hits.ctypes.data
+        ok = f(int(n), int(nhits), hptr, int(ctx[5]), ctx[3])
         return bool(ok)
     except Exception:
         return False
@@ -3449,12 +4223,12 @@ def sample_grains_cached(time, half, grain_scale, limit, inlet_lift, t_scale,
         out = _SAMPLE_OUT
         if out is None or out[0].size < nwin:
             cap = max(nwin, 8192)
-            arrs = (np.empty(cap, dtype=np.int64),
-                    np.empty(cap, dtype=np.float64),
-                    np.empty(cap, dtype=np.float64),
-                    np.empty(cap, dtype=np.float64),
-                    np.empty(cap, dtype=np.float64),
-                    np.empty(cap, dtype=np.float64))
+            arrs = (np.zeros(cap, dtype=np.int64),
+                    np.zeros(cap, dtype=np.float64),
+                    np.zeros(cap, dtype=np.float64),
+                    np.zeros(cap, dtype=np.float64),
+                    np.zeros(cap, dtype=np.float64),
+                    np.zeros(cap, dtype=np.float64))
             out = _SAMPLE_OUT = (arrs[0], arrs[1], arrs[2], arrs[3],
                                  arrs[4], arrs[5], arrs,
                                  tuple(a.ctypes.data for a in arrs))
@@ -3480,7 +4254,7 @@ def sample_grains_cached(time, half, grain_scale, limit, inlet_lift, t_scale,
 
 _TAIL_TABLES = None
 _TAIL_OUT = None
-_TAIL_OUT_CAP = 8192
+_TAIL_OUT_CAP = 32768
 _TAIL_MATERIAL = None
 _TAIL_MATERIAL_PTR = 0
 _TAIL_NEED = ctypes.c_int(0)
@@ -3603,12 +4377,12 @@ def tail_packet(w, base, left, flow, scale, grain_scale, seed):
         out = _TAIL_OUT
         if out is None:
             cap = _TAIL_OUT_CAP
-            o = (np.empty(cap, dtype=np.int64),
-                 np.empty(cap, dtype=np.float64),
-                 np.empty(cap, dtype=np.float64),
-                 np.empty(cap, dtype=np.float64),
-                 np.empty(cap, dtype=np.float64),
-                 np.empty(cap, dtype=np.float64))
+            o = (np.zeros(cap, dtype=np.int64),
+                 np.zeros(cap, dtype=np.float64),
+                 np.zeros(cap, dtype=np.float64),
+                 np.zeros(cap, dtype=np.float64),
+                 np.zeros(cap, dtype=np.float64),
+                 np.zeros(cap, dtype=np.float64))
             out = _TAIL_OUT = (o[0], o[1], o[2], o[3], o[4], o[5], o,
                                tuple(a.ctypes.data for a in o))
         while True:
@@ -3630,12 +4404,12 @@ def tail_packet(w, base, left, flow, scale, grain_scale, seed):
                        out[0].size * 2 if out[0].size else 2048)
             if need <= out[0].size:
                 return None
-            o = (np.empty(need, dtype=np.int64),
-                 np.empty(need, dtype=np.float64),
-                 np.empty(need, dtype=np.float64),
-                 np.empty(need, dtype=np.float64),
-                 np.empty(need, dtype=np.float64),
-                 np.empty(need, dtype=np.float64))
+            o = (np.zeros(need, dtype=np.int64),
+                 np.zeros(need, dtype=np.float64),
+                 np.zeros(need, dtype=np.float64),
+                 np.zeros(need, dtype=np.float64),
+                 np.zeros(need, dtype=np.float64),
+                 np.zeros(need, dtype=np.float64))
             out = _TAIL_OUT = (o[0], o[1], o[2], o[3], o[4], o[5], o,
                                tuple(a.ctypes.data for a in o))
         count = int(_TAIL_NEED.value)

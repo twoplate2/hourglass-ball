@@ -64,7 +64,11 @@ def contact_upper_bound(top, curve, cx, half):
     lo=max(0,int(math.floor((cx-half-x0)*scale)))
     hi=min(int(n1),int(math.ceil((cx+half-x0)*scale)))
     seg=ys[lo:hi+1]
-    return max(top,float(seg.max()) if hasattr(seg,"max") else max(seg))
+    if hasattr(seg,"tolist"):
+        m=max(seg.tolist())
+    else:
+        m=max(seg)
+    return m if m > top else top
 
 
 

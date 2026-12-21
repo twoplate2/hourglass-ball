@@ -14,7 +14,7 @@ def follow_rising_impact(w, rise, dt, heights, inv):
     if rise <= .20 * radius * dt or np is None:
         return
     n = w._sn
-    if n >= 128 and getattr(getattr(w, "_b13_mesh", None), "native_splashes", False):
+    if n > 0 and getattr(getattr(w, "_b13_mesh", None), "native_splashes", False):
         from splash_native import carry
         if carry(w, rise, dt, heights, inv):
             return

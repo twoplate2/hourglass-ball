@@ -326,6 +326,8 @@ rg --files src
 | [perf_native.py](../src/app/perf_native.py) | 可选本地性能内核的 ctypes 包装与逐帧上下文缓存；缺失时回退既有 Python/NumPy 路径 |
 | [ui_strip_cache.py](../src/app/ui_strip_cache.py) | 顶部状态条与底部按钮条纹理缓存，仅内容变化时重建并上传 |
 | [shaloufast_core.c](../src/build/recipes/b13raster/shaloufast_core.c) | 可选本地性能内核（采样、混合、压实、打包、接触四边形、尾包与 cached 采样）；由 perf_native 调用，缺失时回退 Python |
+| [shaloufast_frame.c](../src/build/recipes/b13raster/shaloufast_frame.c) | 每帧融合原生入口（物理步进、沉降、cohorts、飞溅填充）与飞溅空气批次发射、精确求和 |
+| [shaloufast_motion_internal.h](../src/build/recipes/b13raster/shaloufast_motion_internal.h) | 流场/粒子运动共享内联数学，由 shaloufast_motion.c 与 shaloufast_particle.c 包含 |
 | [b13raster 编译配方](../src/build/recipes/b13raster/__init__.py) | 编译 [raster.c](../src/build/recipes/b13raster/raster.c)、[splash.c](../src/build/recipes/b13raster/splash.c) 及可选的 `shaloufast*.c` 本地性能内核，供 Android 串行处理沙柱和飞溅 |
 | [check_b13_motion.py](../src/tools/check_b13_motion.py) | PC 金沙参考画面的运动与落点 |
 | [check_neck_lighting.py](../src/tools/check_neck_lighting.py) | 从金沙原帧检查瓶口明暗阶跃与相邻纹理变化 |

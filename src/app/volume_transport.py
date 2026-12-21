@@ -257,14 +257,16 @@ class VolumeFlow:
             amount = (self.mass(end) - self.mass(start)) * self.charge
             count = min(64, max(1, math.ceil(amount / .30)))
         previous = self.mass(start)
-        edge = self.boundary_mass(start)
+        edge_share = self.edge_share
+        edge = edge_share * previous
+        span = end - start
         for i in range(count):
-            b = start + (end - start) * (i + 1) / count
+            b = start + span * (i + 1) / count
             current = self.mass(b)
             if current > previous:
-                next_edge = self.boundary_mass(b)
+                next_edge = edge_share * current
                 yield (
-                    start + (end - start) * (i + 0.5) / count
+                    start + span * (i + 0.5) / count
                 ), current - previous, next_edge - edge
                 edge = next_edge
             previous = current
@@ -646,6 +648,12 @@ class GentleFlow(VolumeFlow):
             return 0.
         if t >= self.end:
             return 1.
+        if (not self.reserve_length
+                and self.flat_end + self.recovery <= t < self.tip_start):
+            s = self.at_cruise + (t - self.flat_end - self.recovery) * self.cruise
+            x = (self.total - s) / self.taper
+            if x >= 1.:
+                return s / self.charge
         cache = self._mass_cache
         value = cache.get(t)
         if value is not None:

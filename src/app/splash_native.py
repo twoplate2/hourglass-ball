@@ -111,6 +111,12 @@ def appearance(w, vertices, scale, grain, contact):
 
 
 def carry(w, rise, dt, heights, inv):
+    try:
+        from perf_native import splash_carry as _fast_carry
+        if _fast_carry(w, rise, dt, heights, inv):
+            return True
+    except Exception:
+        pass
     kernels = functions()
     if kernels is None:
         return False
