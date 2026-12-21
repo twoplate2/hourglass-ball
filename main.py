@@ -178,9 +178,10 @@ def _maxfps_knob():
 
 FPS_OVERRIDE = _maxfps_knob()
 Config.set('graphics', 'maxfps', FPS_OVERRIDE or "0")
-if "P4A_BOOTSTRAP" not in os.environ and "ANDROID_ARGUMENT" not in os.environ:
-    # 桌面端默认解除 60Hz VSync 锁帧以提供 120+ FPS 充足性能冗余(可通过 HG_VSYNC=1 恢复)。
-    Config.set('graphics', 'vsync', os.environ.get('HG_VSYNC', '0'))
+# 默认解除 VSync 锁帧以提供充足性能冗余（可通过 HG_VSYNC=1 恢复）。
+# Android 真机同样需要：否则 SDL/EGL 会按屏幕刷新率（如 Y700 165Hz）锁帧，
+# 性能测试平均帧永远停在刷新率上；实测 Y700 解除后平均帧 165 → 227~242。
+Config.set('graphics', 'vsync', os.environ.get('HG_VSYNC', '0'))
 
 from kivy.app import App
 from kivy.clock import Clock
