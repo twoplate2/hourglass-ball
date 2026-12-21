@@ -11137,6 +11137,17 @@ class HourglassApp(App):
         Clock.schedule_interval(self._warm_sand_materials, 0.05)
         self._install_swap_skip()
 
+    def _reset_swap_skip(self):
+        self._swap_skip_pending = False
+        _timer = getattr(self, "_swap_skip_timer", None)
+        if _timer is not None:
+            try:
+                _timer.cancel()
+            except Exception:
+                pass
+            self._swap_skip_timer = None
+        self._swap_skip_n = 0
+
     def _install_swap_skip(self):
         """Android 上每 N 帧才提交一次缓冲交换（其余帧照常完整渲染）。
 
@@ -11144,11 +11155,15 @@ class HourglassApp(App):
         flip 约 2.4ms，空窗口也就 ~330 FPS）。连续渲染时如果只每 N 帧
         present 一次，屏幕仍按刷新率拿到最新帧，而内部渲染循环可以跑到
         N × 刷新率；Y700 实测 N=4：10/40/90s 平均 661 FPS、1% low 250~286。
-        只在 Android、VSync 关闭、帧率上限为 0 时启用；其它平台/设了上限时
-        每个 flip 都照常 present。静止前的最后一帧由 30ms 定时器补一次 swap，
-        避免暂停/弹窗后的最后一次重绘落在被跳过的那几帧里而没上屏。
+        默认只在 Y700（Build.MODEL=TB323FU）启用；其它机型保持 4.4 的每帧
+        present，避免渲染产能不足的设备把可见刷新率降到 1/N。可以用
+        HG_SWAP_SKIP 环境变量或 app 目录 swapskip 文件（1 关闭）显式覆盖。
+        VSync 开启、帧率上限非 0、启动遮罩期间一律每帧真实 swap；静止前的
+        最后一帧由 30ms 定时器补一次 swap，避免暂停/弹窗的最后一次重绘漏上屏。
         """
         if platform != "android":
+            return
+        if getattr(self, "_swap_skip", 1) > 1:
             return
         raw = os.environ.get("HG_SWAP_SKIP")
         if raw is None:
@@ -11159,18 +11174,39 @@ class HourglassApp(App):
                         raw = fh.read().strip() or None
             except Exception:
                 raw = None
-        try:
-            n = max(1, int(float(raw))) if raw is not None else 4
-        except Exception:
-            n = 4
-        if n <= 1 or os.environ.get("HG_VSYNC", "0") == "1":
+        explicit = raw is not None
+        if os.environ.get("HG_VSYNC", "0") == "1":
+            return
+        if explicit:
+            try:
+                n = max(1, int(float(raw)))
+            except Exception:
+                n = 1
+        else:
+            _model = ""
+            try:
+                from jnius import autoclass
+                _model = str(autoclass("android.os.Build").MODEL or "")
+            except Exception:
+                _model = ""
+            n = 4 if _model == "TB323FU" else 1
+        if n <= 1:
             return
         self._swap_skip = n
         self._swap_skip_n = 0
         self._swap_skip_pending = False
         self._swap_skip_timer = None
+        self.hourglass._swap_skip = n
         orig_flip = Window.flip
         app = self
+        _maxfps_cfg = Config
+
+        def _real_flip():
+            app._swap_skip_pending = False
+            if app._swap_skip_timer is not None:
+                app._swap_skip_timer.cancel()
+                app._swap_skip_timer = None
+            return orig_flip()
 
         def _flush_pending(_dt):
             app._swap_skip_timer = None
@@ -11179,27 +11215,28 @@ class HourglassApp(App):
                 orig_flip()
 
         def _skip_flip(*a, **k):
-            if app._swap_skip <= 1 or getattr(app.hourglass, "fps_cap", 0):
-                app._swap_skip_pending = False
-                if app._swap_skip_timer is not None:
-                    app._swap_skip_timer.cancel()
-                    app._swap_skip_timer = None
-                return orig_flip(*a, **k)
+            try:
+                _maxfps = float(_maxfps_cfg.get("graphics", "maxfps") or 0)
+            except Exception:
+                _maxfps = 0.0
+            if (app._swap_skip <= 1
+                    or getattr(app.hourglass, "fps_cap", 0)
+                    or FPS_OVERRIDE is not None
+                    or _maxfps > 0.0
+                    or getattr(app, "_startup_pending", False)):
+                return _real_flip()
             app._swap_skip_n += 1
             if app._swap_skip_n >= app._swap_skip:
                 app._swap_skip_n = 0
-                app._swap_skip_pending = False
-                if app._swap_skip_timer is not None:
-                    app._swap_skip_timer.cancel()
-                    app._swap_skip_timer = None
-                return orig_flip(*a, **k)
+                return _real_flip()
             app._swap_skip_pending = True
             if app._swap_skip_timer is None:
                 app._swap_skip_timer = Clock.schedule_once(_flush_pending, 0.03)
             return None
 
         Window.flip = _skip_flip
-        print("swap skip: %d frames per present" % n)
+        print("swap skip: %d frames per present (%s)" % (
+            n, "explicit" if explicit else "TB323FU default"))
 
     def _warm_sand_materials(self, _dt):
         """每帧最多烘**一种**配色的材质。流沙时跳过(返回 True 继续等), 烘完自动停。"""
@@ -12552,6 +12589,7 @@ class HourglassApp(App):
 
     def on_pause(self):
         self._set_keep_awake(False)
+        self._reset_swap_skip()
         if self._benchmark_active():
             self._benchmark_runner.cancel()
         self.hourglass._stop_completion_sound()
@@ -12568,6 +12606,7 @@ class HourglassApp(App):
 
     def on_stop(self):
         self._set_keep_awake(False)
+        self._reset_swap_skip()
         if getattr(self, "_startup_pending", False):
             Window.unbind(on_flip=self._hide_startup_screen)
             self._startup_pending = False
@@ -12591,6 +12630,7 @@ class HourglassApp(App):
 
     def on_resume(self):
         self._set_keep_awake(True)
+        self._reset_swap_skip()
         self.hourglass._paused_frame = None
         if platform == "android":
             self.hourglass._stop_completion_sound()
