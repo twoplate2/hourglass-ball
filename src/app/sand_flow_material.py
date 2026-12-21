@@ -315,9 +315,14 @@ float clump_noise(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 float clump_field(vec2 p, float warp) {
-    // 扰动纵向坐标，打破等距横带。
-    float w = clump_noise(p * vec2(0.35, 0.22) + vec2(21.7, 5.3)) - 0.5;
-    vec2 q = vec2(p.x + 0.60 * warp * w, p.y + 2.20 * warp * w);
+    // 扰动纵向坐标，打破等距横带。默认 warp=0（三个用户档位都不覆盖它），
+    // 此时原式 q = p + 0·w 恒等于 p：分支掉这次 clump_noise（4 次哈希），
+    // warp≠0 的实验臂保持逐字原行为。
+    vec2 q = p;
+    if (warp != 0.0) {
+        float w = clump_noise(p * vec2(0.35, 0.22) + vec2(21.7, 5.3)) - 0.5;
+        q = vec2(p.x + 0.60 * warp * w, p.y + 2.20 * warp * w);
+    }
     // ⚠️ 两个八度的**权重**(0.80/0.20): 第二档只用来把边界打毛。
     //    原来 0.62/0.38 把场**压平**了(和的分布比单档更窄) ⇒ 阈值切出来是
     //    "一大片一大片的淡", 不是"一个个团"(实测: 整条柱子只剩 1~2 个特征)。
@@ -379,17 +384,6 @@ vec2 reservoir_velocity(vec2 position) {
 void main(void) {
     // 上球、管内与自由段的材质在出口邻域连续混合。
     float diameter = max(2.0, sand_geometry.y * 2.0);
-    vec2 uv_ball = vec2(0.5 + (sand_position.x - sand_geometry.x) / diameter,
-                        (sand_position.y - sand_geometry.z) / diameter);
-    vec2 uv_neck = vec2(uv_ball.x, sand_neck_anchor - uv_ball.y);
-    // ⚠️ 带宽是**球直径的比例**不是像素 —— 桌面 400×800(直径≈196) 与平板 1904×2890
-    //    (直径≈1132) 差 5.8 倍, 写死像素会在平板上缩得看不见。
-    float seam_b = sand_seam_band * diameter;
-    float seam_w = (seam_b > 0.0)
-        ? smoothstep(-seam_b, seam_b, sand_position.y - sand_geometry.z)
-        : step(0.0, sand_position.y - sand_geometry.z);
-    vec4 original = mix(texture2D(texture0, fract(uv_neck)),
-                        texture2D(texture0, uv_ball), seam_w);
     vec2 uv = vec2(0.5 + (sand_position.x - sand_geometry.x) / diameter,
                    (sand_position.y - sand_geometry.z) / diameter);
     vec2 from_mouth = vec2((sand_position.x - sand_geometry.x) / diameter,
@@ -463,10 +457,14 @@ void main(void) {
         vec2 cl_p = vec2((sand_position.x - sand_geometry.x) / cl_w * sand_clump_xscale,
                          mat_y * (diameter / cl_w) * sand_clump_scale * ms_c);
         cl_dbg = cl_p;
-        clump = clamp(clump_field(cl_p, sand_clump_warp), 0.0, 1.0);
-        // 低频噪声调制聚团尺度。
-        clump_slow = clamp(clump_noise(cl_p * vec2(0.45, 0.30) + vec2(41.3, 17.9)),
-                           0.0, 1.0);
+        // 出口附近 clump_g 精确为 0：clump/clump_slow 只通过乘 clump_g 的
+        // clump_open 生效，这一小段不必算三组（16 次哈希的）clump 噪声。
+        if (clump_g > 0.0) {
+            clump = clamp(clump_field(cl_p, sand_clump_warp), 0.0, 1.0);
+            // 低频噪声调制聚团尺度。
+            clump_slow = clamp(clump_noise(cl_p * vec2(0.45, 0.30) + vec2(41.3, 17.9)),
+                               0.0, 1.0);
+        }
         }
     }
     if (sand_flow_vy != 1.0) {
@@ -485,7 +483,6 @@ void main(void) {
     float adv = (sand_adv_cont > 0.0 && free_flow) ? sand_clock : a;
     // 连续相位使用全局时钟，避免空间抖动形成接缝。
     float sec = (sand_adv_cont > 0.0 && free_flow) ? 0.0 : 1.0;
-    float delta = luma(texture2D(texture0, fract(uv)).rgb) - luma(sand_base);
     float wa = 1.0 - abs(1.0 - 2.0 * a);
     float wb = 1.0 - wa;
     vec2 jump = vec2(0.125, 0.0625 * sand_jump_y);
@@ -533,7 +530,11 @@ void main(void) {
             common_start = first_a && first_b;
         }
         ga=grain(site_a);
-        gb=grain(site_b);
+        // 自由段落(sec<0.5)只用 ga；刚性下滚(up_scroll>0.5)的 detail 也只取 ga。
+        // 这两种情况下 gb 完全不会被读取，跳过第二次纹理采样与整套 grain() 运算。
+        if (sec >= 0.5 && up_scroll <= 0.5) {
+            gb=grain(site_b);
+        }
     }
     float detail = (sec < 0.5)
         ? ga * sand_free_grain
@@ -614,9 +615,14 @@ void main(void) {
         // ⚠️ 自由段 `sec=0` ⇒ 两条边都走 `adv`(**同速**)。原来 n2 用的是 `b = fract(t+0.5)`
         //    —— 那是**另一条时间轴**, 净位移恒为 0 ⇒ **右边不动、左边在动**, 两条边会错开。
         float adv2 = (sec < 0.5) ? adv : b;
-        float n = grain(euv - evel * adv + floor(t) * ejmp * sec);
-        float n2 = grain(vec2(1.0 - euv.x, euv.y) - evel * adv2
-                         + floor(t + 0.5) * ejmp * sec + vec2(0.37, 0.11));
+        // 边缘噪声按左右半区各自取样；nz 只用所在半区那一个，另一侧不必算。
+        float n_left = 0.0, n_right = 0.0;
+        if (u < 0.5) {
+            n_left = grain(euv - evel * adv + floor(t) * ejmp * sec);
+        } else {
+            n_right = grain(vec2(1.0 - euv.x, euv.y) - evel * adv2
+                            + floor(t + 0.5) * ejmp * sec + vec2(0.37, 0.11));
+        }
         // 边缘坐标向下为正，与屏幕纵轴相反。
         float r01 = abs(u - 0.5) * 2.0;          // 0=中轴, 1=两条边
         float rim = smoothstep(sand_core, 1.0, r01);
@@ -629,7 +635,7 @@ void main(void) {
         // 🔴 **2026-10-10 用户备注: 「可以让随机幅度更大一些, 这个是可以的。
         //    否则就是一个矩形/梯形了」** ⇒ 打散深度从 `0.25+0.75n` 放宽到
         //    `sand_bite_min + (1-它)*n`, 且整条再乘 `sand_edge`。
-        float nz = clamp(u < 0.5 ? n : n2, 0.0, 1.0);
+        float nz = clamp(u < 0.5 ? n_left : n_right, 0.0, 1.0);
         // 轮廓和覆盖率共用团间孔隙的权重。
         float clump_open = (1.0 - smoothstep(sand_clump_lo, sand_clump_hi, clump)) * clump_g
                          * clamp((clump_slow - 0.30) * 2.2, 0.0, 1.0);
@@ -654,11 +660,12 @@ void main(void) {
         // 🔴 **2026-10-10 (A3): 二值洞 —— 必须在上面那两行之后**, 因为它要把结果
         //    压成 {0, 1}(保留区**全不透**), 而不是叠一层灰。
         if (sand_hole_th >= 0.0) {
-            // 孔隙场随颗粒向下移动。
-            vec2 huv = vec2(0.5 + (sand_position.x - sand_geometry.x) / diameter,
-                            (sand_free.x - sand_position.y) / diameter);
-            // ⚠️ `huv.y` 同样向下为正 ⇒ 用翻过号的 `evel`/`ejmp`(见上面 `euv` 那段实测)。
-            float hn = grain(huv - evel * adv + floor(t) * ejmp * sec);
+            // 孔隙场随颗粒向下移动。huv 与上面的 euv 逐字相同；左半区已算出的
+            // `n_left` 就是同一条 grain 采样，直接复用，只有右半区才补采一次。
+            // ⚠️ `euv.y` 同样向下为正 ⇒ 用翻过号的 `evel`/`ejmp`(见上面 `euv` 那段实测)。
+            float hn = (u < 0.5)
+                ? n_left
+                : grain(euv - evel * adv + floor(t) * ejmp * sec);
             // 孔隙随深度渐入，保持出口处连续。
             float depth01 = (sand_free.x - sand_position.y) / diameter;
             // 孔隙率随深度升高: 阈值越大洞越多(`step(th,hn)` 是"hn >= th 才保留沙")。
@@ -672,7 +679,7 @@ void main(void) {
                 // (阈值 −0.05 → 0% 洞, 0.00 → 20% 洞), 阈值一降洞就整片冒出来,
                 // 渐入被压进 ~30px、看上去仍是一条线。
                 float ramp = clamp((sand_free.x - sand_position.y) / ramp_px, 0.0, 1.0);
-                float gate = clamp(grain(huv * 0.37 + vec2(19.3, 7.1)) * 0.5 + 0.5,
+                float gate = clamp(grain(euv * 0.37 + vec2(19.3, 7.1)) * 0.5 + 0.5,
                                    0.0, 1.0);
                 float allow = step(1.0 - ramp, gate);    // 1 = 这一片允许挖
                 solid = mix(1.0, solid, allow);
@@ -701,6 +708,9 @@ void main(void) {
     //                           3=coverage  4=detail(颗粒本身)
     if (sand_uv_debug > 0.5) {
         float m = sand_uv_debug;
+        // delta 只服务调试通道 m∈[5.5,6.5)；生产路径不再每像素白采一次纹理。
+        float delta = (m >= 5.5 && m < 6.5)
+            ? luma(texture2D(texture0, fract(uv)).rgb) - luma(sand_base) : 0.0;
         if (m < 1.5) {
             gl_FragColor = vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0);
         } else if (m < 2.5) {
@@ -740,25 +750,52 @@ void main(void) {
         }
         return;
     }
+    // 底图采样只在仍要混合原材质时执行：开场 0.3s 的 blend<1，或诊断
+    // `sand_mix_pin` 把 sand_mix 钉在 (0,1)。正常播放 0.3s 后 sand_mix=1，
+    // `mix(original.rgb, flowing, 1)` 精确等于 flowing，原实现仍每像素白采
+    // 1~2 次纹理。材质 alpha 恒 255（_sand_material_rgba），所以直接输出 1。
+    float throat_mix = sand_mix_pin >= 0.0 ? sand_mix : 1.0;
+    float out_mix = (sand_throat.y > 0.0) ? throat_mix : sand_mix;
+    vec3 base_rgb = vec3(0.0);
+    if (out_mix < 1.0) {
+        vec2 uv_ball = vec2(0.5 + (sand_position.x - sand_geometry.x) / diameter,
+                            (sand_position.y - sand_geometry.z) / diameter);
+        vec2 uv_neck = vec2(uv_ball.x, sand_neck_anchor - uv_ball.y);
+        // ⚠️ 带宽是**球直径的比例**不是像素 —— 桌面 400×800(直径≈196) 与平板 1904×2890
+        //    (直径≈1132) 差 5.8 倍, 写死像素会在平板上缩得看不见。
+        float seam_b = sand_seam_band * diameter;
+        float seam_w = (seam_b > 0.0)
+            ? smoothstep(-seam_b, seam_b, sand_position.y - sand_geometry.z)
+            : step(0.0, sand_position.y - sand_geometry.z);
+        // 上球/颈部各占绝大多数像素，seam_w 会精确落到 1 或 0；分支后只采样
+        // 真正需要的那一张，避免两条 texture2D 在 mix 里都被执行。窄缝内仍走
+        // 原 mix，数学结果与旧写法一致。
+        if (seam_w >= 1.0) {
+            base_rgb = texture2D(texture0, uv_ball).rgb;
+        } else if (seam_w <= 0.0) {
+            base_rgb = texture2D(texture0, fract(uv_neck)).rgb;
+        } else {
+            base_rgb = mix(texture2D(texture0, fract(uv_neck)),
+                           texture2D(texture0, uv_ball), seam_w).rgb;
+        }
+    }
     vec3 final_rgb;
     if (sand_throat.y > 0.0) {
         vec2 stretch;
         vec2 coord=sand_coordinates(sand_position,stretch);
         vec2 site;
         float pigment=flowing_sand_detail(coord,stretch,sand_throat.z,site);
-        float material_mix=sand_mix_pin>=0.0 ? sand_mix : 1.0;
-        coverage*=mix(1.0,throat_rim_coverage(sand_position,stretch.x,site.x),material_mix);
-        final_rgb=mix(original.rgb,flowing_sand_colour(pigment,sand_position),material_mix);
+        coverage*=mix(1.0,throat_rim_coverage(sand_position,stretch.x,site.x),throat_mix);
+        final_rgb=mix(base_rgb,flowing_sand_colour(pigment,sand_position),throat_mix);
         coverage*=draining_grain_coverage(sand_position,site,sand_neck_feed);
         if (sand_neck_fill < 1.0) {
             float last_grain=.50+.38*clamp(2.5*grain(coord),-1.0,1.0);
             coverage*=smoothstep(last_grain-.12,last_grain+.12,sand_neck_fill);
         }
     } else {
-        final_rgb=mix(original.rgb,flowing,sand_mix);
+        final_rgb=mix(base_rgb,flowing,sand_mix);
     }
-    gl_FragColor = frag_color * vec4(final_rgb,
-                                     original.a * coverage);
+    gl_FragColor = frag_color * vec4(final_rgb, coverage);
 }
 """
 
@@ -1158,7 +1195,9 @@ void main(void) {
     // Match the fixed complete UV of the static mound, regardless of pile height.
     vec2 uv = vec2(0.5 + (sand_position.x - sand_geometry.x) / diameter,
                   (sand_position.y - sand_geometry.z) / sand_geometry.w);
-    vec4 original = texture2D(texture0, uv);
+    // 沙体材质恒为不透明（_sand_material_rgba 的 alpha=255）：原实现为取
+    // original.a 每像素白采一次纹理，这里直接写 1.0，省一次采样。颜料来自
+    // frag_color，仍与旧输出一致。
     float depth_weight = 1.0 - smoothstep(0.0, 1.0, tex_coord0.y);
     vec2 displacement = surface_displacement / vec2(diameter, sand_geometry.w)
                       * clamp(sand_mix, 0.0, 1.0) * surface_coverage * depth_weight;
@@ -1167,8 +1206,7 @@ void main(void) {
     float wa = 1.0 - abs(1.0 - 2.0 * a);
     vec3 ca = texture2D(texture0, uv - displacement * a).rgb;
     vec3 cb = texture2D(texture0, uv - displacement * b).rgb;
-    // At the boundary both samples equal the original: no translucent overlay.
-    gl_FragColor = frag_color * vec4(ca * wa + cb * (1.0 - wa), original.a);
+    gl_FragColor = frag_color * vec4(ca * wa + cb * (1.0 - wa), 1.0);
 }
 """
 
