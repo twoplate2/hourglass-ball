@@ -2043,6 +2043,7 @@ MOUND_FLOOR_EFF = 0.02
 
 COMPLETION_POPUP_DELAY = 1.0   # 归零后延迟弹出完成提示，单位为秒。
 COMPLETION_POPUP_MIN = 1800.0  # 总时长至少 30 分钟才弹完成提示
+COMPLETION_SETTLE_HOLD = 3.0   # 完成后保持全速重绘，覆盖延迟弹窗与弹窗开启动画
 
 
 DUST_COUNT = 25
@@ -2834,6 +2835,13 @@ class _SandBgPopup(Popup):
         返回键是 Android"关掉当前这一层"的约定, 是一次明确的用户动作。
         """
         if key == 27:
+            try:
+                app = App.get_running_app()
+                wake = getattr(app, "_wake_on_touch", None) if app is not None else None
+                if wake is not None:
+                    wake()
+            except Exception:
+                pass
             self.dismiss()
             return True
         return False
@@ -3301,7 +3309,12 @@ class HourglassWidget(Widget):
 
         self.bind(size=self._on_size, pos=self._on_size)
         Clock.schedule_once(self._on_size, 0)
-        Clock.schedule_interval(self.tick, 0)
+        self._tick_event = Clock.schedule_interval(self.tick, 0)
+        self._idle_allowed = False   # 仅真实 App 启动后打开(工具会手动 tick/停表)
+        self._idle_redraw_pending = True
+        self._idle_hold_until = 0.0
+        self._idle_fast_ticks = 90
+        self._idle_completion_settled = False
 
     # ---------- 几何(自适应; Kivy y 向上) ----------
 
@@ -4716,6 +4729,9 @@ class HourglassWidget(Widget):
 
     def toggle_from_button(self):
         fresh = self.elapsed >= self.duration or (self.elapsed == 0 and self._opening_seed is None)
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         if platform != "android" or FLOW_RENDERER != "b13" or self.running or not fresh:
             self.toggle()
         elif not self._opening_requested:
@@ -4731,6 +4747,9 @@ class HourglassWidget(Widget):
 
     def toggle(self):
         pressed = time.perf_counter()
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         if self.running:
             # Include the fraction of a frame between the last draw and this tap.
             if self._geom_ready and self.last_tick is not None and pressed > self.last_tick:
@@ -4749,6 +4768,7 @@ class HourglassWidget(Widget):
                 self._opening_seed = int.from_bytes(os.urandom(8), "little")
             self.running = True
             self._sand_active = True
+            self._idle_completion_settled = False
             if self._geom_ready:
                 self._transfer_timing()
             self._run_started_at = pressed
@@ -4758,6 +4778,9 @@ class HourglassWidget(Widget):
             self._sound_returned_at = time.perf_counter()
 
     def reset(self):
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         self._opening_requested = False
         self._opening_draw_job = None
         self.elapsed = 0
@@ -4807,6 +4830,7 @@ class HourglassWidget(Widget):
         self._neck_tone_tab = None          # 颈部颗粒的色调查表(见 _draw_neck_grains)
         self._neck_tone_last = None         # 每槽上次写过的颜色(值没变就不写)
         self._completion_triggered = False
+        self._idle_completion_settled = False
         self._done_at = None                 # 重置后颈管立刻回到"未排空"状态
         self._completion_token += 1          # 作废还没到点的完成提示
         # 旧场景的循环引用在重置时清理,避免留到流动中触发全量回收。
@@ -4817,6 +4841,9 @@ class HourglassWidget(Widget):
             d = float(d)
         except (TypeError, ValueError):
             return False
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         if d <= 0:
             return False
         d = min(d, MAX_DURATION)
@@ -4829,6 +4856,9 @@ class HourglassWidget(Widget):
 
     def set_sand_color(self, base, dark, light):
         self.sand_base = hex_rgb(base)
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         self.sand_dark = hex_rgb(dark)
         self.sand_light = hex_rgb(light)
         # 换色 ⇒ 作废滑块留下的低分预览, 否则新配色会顶着旧预览走一帧
@@ -5744,9 +5774,69 @@ class HourglassWidget(Widget):
                     setattr(self, _nm, _v)
         self._frame_warm_key = key
 
+    def _wake_tick(self, hold=0.35):
+        self._idle_redraw_pending = True
+        self._idle_hold_until = max(getattr(self, "_idle_hold_until", 0.0),
+                                    time.perf_counter() + hold)
+        try:
+            app = App.get_running_app()
+            if app is None:
+                return
+            cancel = getattr(app, "_cancel_idle_refresh", None)
+            if cancel is not None:
+                cancel()
+            if getattr(app, "_refresh_released", False):
+                restore = getattr(app, "_restore_full_refresh", None)
+                if restore is not None:
+                    restore()
+        except Exception as exc:
+            print("idle wake failed: %s" % (exc,))
+
     def tick(self, _dt_kivy):
         if not self._geom_ready:
             return
+        _ev = getattr(self, "_tick_event", None)
+        if (getattr(self, "_idle_allowed", False) and _ev is not None
+                and getattr(_ev, "is_triggered", 0)):
+            _now = time.perf_counter()
+            _busy = (self.running or getattr(self, "_opening_requested", False)
+                     or getattr(self, "_settings_preview", False)
+                     or bool(getattr(self, "_warm_queue", None)))
+            if not _busy:
+                try:
+                    _app = App.get_running_app()
+                    if _app is not None and _app._benchmark_active():
+                        _busy = True
+                except Exception:
+                    pass
+            if not _busy and getattr(self, "_completion_triggered", False):
+                if not getattr(self, "_idle_completion_settled", False):
+                    _busy = bool(getattr(self, "pn", 0)
+                                 or getattr(self, "_sn", 0)
+                                 or getattr(self, "flares", None)
+                                 or getattr(self, "dusts", None)
+                                 or self._neck_sand_side())
+                    if not _busy:
+                        self._idle_completion_settled = True
+            if not _busy and _now < getattr(self, "_idle_hold_until", 0.0):
+                _busy = True
+            if getattr(self, "_idle_fast_ticks", 0) > 0:
+                self._idle_fast_ticks -= 1
+                _busy = True
+            if not _busy:
+                if not getattr(self, "_idle_redraw_pending", False):
+                    try:
+                        app = App.get_running_app()
+                        if app is not None:
+                            app._note_idle_refresh()
+                    except Exception:
+                        pass
+                    # Kivy 的 SDL 主循环在 maxfps=0 时没有等待; 不重绘时它仍会
+                    # 全速空转。这里让出 CPU 10ms, 之后由刷新档位切换再省电。
+                    time.sleep(0.01)
+                    self.last_frame = time.perf_counter()
+                    return
+                self._idle_redraw_pending = False
         if (platform == "android" and FLOW_RENDERER == "b13" and not self.running
                 and (self.elapsed == 0 or self._opening_requested)):
             fresh = getattr(self, "_opening_job", None) is None
@@ -5842,6 +5932,9 @@ class HourglassWidget(Widget):
                 self._time_update_key = None
                 app.update_time(max(0.0, self.duration - self.elapsed), self.duration)
         if completed:
+            self._idle_completion_settled = False
+            self._idle_hold_until = max(getattr(self, "_idle_hold_until", 0.0),
+                                        now + COMPLETION_SETTLE_HOLD)
             self._spawn_dust()
             self._play_completion_sound(self.duration)
             self._schedule_completion_popup(app)
@@ -8424,6 +8517,9 @@ class HourglassWidget(Widget):
                 return False
             self._preview_material = material
             self.rebind_sand_material(material)
+            _wt = getattr(self, "_wake_tick", None)
+            if _wt is not None:
+                _wt()
             return True
         SAND_MATERIAL = "grain"
         SAND_MATERIAL_GRAIN = grain
@@ -8433,6 +8529,9 @@ class HourglassWidget(Widget):
         if material is None:
             return False
         self.rebind_sand_material(material)
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         return True
 
     def set_grain_level(self, label):
@@ -8453,6 +8552,9 @@ class HourglassWidget(Widget):
         if material is None:
             return False
         self.rebind_sand_material(material)     # ⚠️ 轻量绑定, 不重建画布
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         return True
 
     def set_fixed_grid(self, enabled, gpu_grains=False):
@@ -8469,6 +8571,9 @@ class HourglassWidget(Widget):
             self._render_colors = None
             self._build_dynamic_canvas()
             self.redraw()
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         return True
 
     def set_rough_level(self, label):
@@ -8491,6 +8596,9 @@ class HourglassWidget(Widget):
         self._mound_shape_cache = None
         self._apex_elapsed = None
         self._apex_prof_cache = None
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         self.redraw()
         return True
 
@@ -8506,6 +8614,9 @@ class HourglassWidget(Widget):
         self._preview_material = None
         self._render_colors = None          # 逼 redraw 走一次"换材质"分支
         self._build_dynamic_canvas()
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         self.redraw()
         return True
 
@@ -9468,6 +9579,9 @@ class HourglassWidget(Widget):
     def _build_dynamic_canvas(self):
         """保留真圆/Stencil/Line 画法,只在几何变化时重建固定指令。"""
         self._paused_frame = None
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt(1.0)
         self.canvas.clear()
         cx, Ri = self._cx, self._R_inner
         self._sand_chords = []
@@ -10411,6 +10525,9 @@ class HourglassWidget(Widget):
 
     def set_settings_preview(self, enabled):
         """仅调整预览遮罩，不推进计时或颗粒状态。"""
+        _wt = getattr(self, "_wake_tick", None)
+        if _wt is not None:
+            _wt()
         self._settings_preview = bool(enabled)
         self._update_pause_overlay()
 
@@ -11135,6 +11252,15 @@ class HourglassApp(App):
             print('TAILCHECK import FAILED: %r' % (_exc,))
         except Exception as _exc:
             print('TAILCHECK hook failed: %r' % (_exc,))
+        self.hourglass._idle_allowed = True
+        try:
+            Window.bind(on_touch_down=self._wake_on_touch,
+                        on_touch_move=self._wake_on_touch,
+                        on_touch_up=self._wake_on_touch,
+                        on_resize=self._wake_on_touch,
+                        on_keyboard=self._wake_on_touch)
+        except Exception as exc:
+            print("idle wake bind failed: %s" % (exc,))
         if platform == "android":
             self._startup_pending = True
             self._startup_frame = None
@@ -11312,6 +11438,17 @@ class HourglassApp(App):
                       min(cands, key=_hz) if cands else None)
             mode_id = int(chosen.getModeId()) if chosen is not None else 0
             mode_hz = _hz(chosen) if chosen is not None else 0.0
+            # 档位/全速档在任何早退分支之前记下, 否则"启动即最高档"时
+            # 静止释放永远不会生效 (B2)。只记录当前分辨率下的档位。
+            self._refresh_modes = (sorted((_hz(m), int(m.getModeId()))
+                                          for m in same) if same else [])
+            self._full_mode_id = mode_id if mode_hz > 0.0 else None
+            self._full_mode_hz = mode_hz
+            self._refresh_released = False
+            # 新一次探测/申请也必须使排队中的旧请求（尤其低档）失效。
+            seq = int(getattr(self, "_refresh_req_seq", 0)) + 1
+            self._refresh_req_seq = seq
+            app_ref = self
             REFRESH_INFO = ("modes=%s now=%g screen_cap=%g sys_cap=%g cap=%g "
                             "want=%g#%d res=%dx%d"
                             % (";".join("%dx%d@%g#%d" % (m.getPhysicalWidth(),
@@ -11323,14 +11460,16 @@ class HourglassApp(App):
             print("Refresh modes: " + REFRESH_INFO)
 
             if mode_hz <= 0.0:
-                return
+                return False
             if mode_hz <= now + 0.5 and sys_cap > 0.0 and sys_cap <= now + 0.5:
                 print(f"Refresh rate: already at panel max ({now:.1f}Hz)")
-                return
+                return False
 
             @run_on_ui_thread
             def _apply(win, hz_, mid, api):
                 # ⚠️ 整个申请**必须在 UI 线程**上做(见 docstring 第 1 条)。
+                if seq != getattr(app_ref, "_refresh_req_seq", 0):
+                    return
                 if api >= 30:
                     try:
                         win.setFrameRate(float(hz_))
@@ -11348,9 +11487,175 @@ class HourglassApp(App):
             _apply(window, mode_hz, mode_id, sdk)
             print("Refresh rate: requested %.1fHz (was %.1fHz, mode #%d)"
                   % (mode_hz, now, mode_id))
+            return True
         except Exception as exc:
             REFRESH_INFO = "error=%s" % (exc,)
             print(f"Refresh rate request failed: {exc}")
+            return False
+
+    def _set_refresh_preference(self, mode_id, hz):
+        if platform != "android":
+            return
+        try:
+            from jnius import autoclass
+            from android.runnable import run_on_ui_thread
+            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            window = activity.getWindow()
+            seq = int(getattr(self, "_refresh_req_seq", 0)) + 1
+            self._refresh_req_seq = seq
+            app_ref = self
+            sdk = 0
+            try:
+                sdk = int(autoclass("android.os.Build$VERSION").SDK_INT)
+            except Exception:
+                pass
+
+            @run_on_ui_thread
+            def _apply(win, mid, hz_, api):
+                # 过期请求(例如低档尚未落到 UI 线程, 用户已触摸要求恢复)直接丢弃。
+                if seq != getattr(app_ref, "_refresh_req_seq", 0):
+                    return
+                if api >= 30:
+                    try:
+                        win.setFrameRate(float(hz_))
+                    except Exception as exc:
+                        print("setFrameRate failed: %s" % (exc,))
+                try:
+                    attrs = win.getAttributes()
+                    attrs.preferredDisplayModeId = int(mid)
+                    attrs.preferredRefreshRate = float(hz_)
+                    win.setAttributes(attrs)
+                except Exception as exc:
+                    print("refresh attrs failed: %s" % (exc,))
+
+            _apply(window, mode_id, hz, sdk)
+        except Exception as exc:
+            print("refresh preference failed: %s" % (exc,))
+
+    def _cancel_idle_refresh(self):
+        ev = getattr(self, "_idle_refresh_ev", None)
+        if ev is not None:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+            self._idle_refresh_ev = None
+
+    def _idle_low_floor(self):
+        """静止低档实际落到的刷新率（用于区分“还卡在低档”与系统上限）。
+        优先用释放后实测的落地值；尚未采样时退回请求的最低档。"""
+        landed = getattr(self, "_idle_landed_hz", None)
+        if landed is not None:
+            return float(landed)
+        return float(getattr(self, "_idle_low_hz", 0.0) or 0.0)
+
+    def _record_idle_landed(self, _dt=None):
+        if not getattr(self, "_refresh_released", False):
+            return
+        hz = self._current_refresh_hz()
+        if hz is not None:
+            self._idle_landed_hz = hz
+
+    def _arm_restore_verify(self, full_id, full_hz, seq=None):
+        if seq is None:
+            seq = int(getattr(self, "_refresh_req_seq", 0))
+        Clock.schedule_once(
+            lambda _dt: self._verify_restore(full_id, full_hz, 0, seq), 0.2)
+
+    def _verify_restore(self, full_id, full_hz, attempt, seq):
+        if seq != int(getattr(self, "_refresh_req_seq", 0)):
+            return
+        cur = self._current_refresh_hz()
+        if cur is None:
+            if attempt >= 5:
+                print("Refresh rate: restore verification unavailable, retry on next wake",
+                      flush=True)
+                self._refresh_released = True
+                return
+            Clock.schedule_once(
+                lambda _dt: self._verify_restore(full_id, full_hz, attempt + 1, seq),
+                0.2)
+            return
+        if cur + 0.5 >= full_hz:
+            return
+        floor = self._idle_low_floor()
+        if floor > 0.0 and cur > floor + 0.5:
+            if attempt == 0:
+                print("Refresh rate: restore capped at %.1fHz (target %.1fHz)"
+                      % (cur, full_hz), flush=True)
+            return
+        if attempt >= 5:
+            print("Refresh rate: restore failed at %.1fHz (target %.1fHz)"
+                  % (cur, full_hz), flush=True)
+            # 显示确实还低：保留 released 让下次触摸/回前台继续尝试。
+            self._refresh_released = True
+            return
+        self._set_refresh_preference(full_id, full_hz)
+        next_seq = int(getattr(self, "_refresh_req_seq", 0))
+        Clock.schedule_once(
+            lambda _dt: self._verify_restore(full_id, full_hz, attempt + 1, next_seq),
+            0.2)
+
+    def _restore_full_refresh(self, force=False):
+        was = bool(getattr(self, "_refresh_released", False))
+        self._cancel_idle_refresh()
+        self._refresh_released = False
+        if platform != "android" or not (was or force):
+            return
+        full_id = getattr(self, "_full_mode_id", None)
+        if full_id is None:
+            self._apply_max_refresh_rate()
+            full_id = getattr(self, "_full_mode_id", None)
+            if full_id is None:
+                return
+        full_hz = float(getattr(self, "_full_mode_hz", 0.0) or 0.0)
+        if full_hz <= 0.0:
+            return
+        self._set_refresh_preference(full_id, full_hz)
+        print("Refresh rate: restore %.1fHz mode #%d" % (full_hz, full_id),
+              flush=True)
+        self._arm_restore_verify(full_id, full_hz)
+
+    def _note_idle_refresh(self):
+        if platform != "android" or getattr(self, "_refresh_released", False):
+            return
+        if getattr(self, "_idle_refresh_ev", None) is not None:
+            return
+        self._idle_refresh_ev = Clock.schedule_once(self._release_idle_refresh, 0.8)
+
+    def _release_idle_refresh(self, _dt=None):
+        self._idle_refresh_ev = None
+        if platform != "android" or getattr(self, "_refresh_released", False):
+            return
+        hg = getattr(self, "hourglass", None)
+        if hg is None or hg.running or getattr(hg, "_opening_requested", False):
+            return
+        if getattr(hg, "_settings_preview", False):
+            return
+        if time.perf_counter() < getattr(hg, "_idle_hold_until", 0.0):
+            return
+        if self._benchmark_active():
+            return
+        if (getattr(self, "_benchmark_retry_ev", None) is not None
+                or int(getattr(self, "_benchmark_refresh_retries", 0)) > 0):
+            return
+        # 所有纯静态弹窗（音效/周期/完成提示/Benchmark 历史结果）静止后都允许
+        # 释放；触摸/按键唤醒立即恢复，Benchmark 启动前另有强校验与自动重试。
+        modes = getattr(self, "_refresh_modes", None)
+        full_id = getattr(self, "_full_mode_id", None)
+        full_hz = float(getattr(self, "_full_mode_hz", 0.0) or 0.0)
+        if not modes or full_id is None or full_hz <= 0.0:
+            return
+        low_hz, low_id = modes[0]
+        if low_id == full_id or low_hz >= full_hz - 0.5:
+            return
+        self._refresh_released = True
+        self._idle_low_hz = low_hz
+        self._idle_landed_hz = None
+        print("Refresh rate: idle release %.1fHz mode #%d" % (low_hz, low_id),
+              flush=True)
+        self._set_refresh_preference(low_id, low_hz)
+        Clock.schedule_once(self._record_idle_landed, 0.2)
 
     def _claim_startup_screen(self, _dt):
         # Kivy schedules remove_android_splash after App.on_start, for the
@@ -11400,8 +11705,19 @@ class HourglassApp(App):
     def build(self):
         self._sound_popup = None
         self._dev_popup = None
+        self._duration_popup = None
         self._sound_diag_label = None
         self._completion_popup = None
+        self._idle_refresh_ev = None
+        self._refresh_released = False
+        self._refresh_modes = []
+        self._full_mode_id = None
+        self._full_mode_hz = 0.0
+        self._refresh_req_seq = 0
+        self._idle_landed_hz = None
+        self._idle_low_hz = 0.0
+        self._benchmark_refresh_retries = 0
+        self._benchmark_retry_ev = None
         self._last_win_size = None
         if platform != "android":
             try:
@@ -11870,6 +12186,12 @@ class HourglassApp(App):
         cancel_btn.bind(on_press=popup.dismiss)
         confirm_btn.bind(on_press=lambda inst, st=state, p=popup:
                          self._pick_duration(st['base'] * st['mult'], p))
+        self._duration_popup = popup
+
+        def _forget_duration(*_a):
+            self._duration_popup = None
+
+        popup.bind(on_dismiss=_forget_duration)
         popup.open()
 
     def _on_base_picked(self, val, base_btns, state, mult_btns, preview_label):
@@ -12219,8 +12541,14 @@ class HourglassApp(App):
             return
         view = BenchmarkView(self._history(), lambda *_: self._start_benchmark(view.popup),
                              self._save_benchmark_results, _BenchmarkPopup)
+        self._cancel_benchmark_retry()
         popup = self._benchmark_popup = view.popup
-        popup.bind(on_dismiss=lambda *_: setattr(self, "_benchmark_popup", None))
+
+        def _forget_benchmark(*_a):
+            self._benchmark_popup = None
+            self._cancel_benchmark_retry()
+
+        popup.bind(on_dismiss=_forget_benchmark)
         if record is not None:
             view.details(record)
             if notice:
@@ -12332,9 +12660,74 @@ class HourglassApp(App):
                 btn for _name, btn in self.color_btns]:
             control.disabled = disabled
 
+    def _current_refresh_hz(self):
+        if platform != "android":
+            return None
+        try:
+            from jnius import autoclass
+            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            display = activity.getWindowManager().getDefaultDisplay()
+            return float(display.getRefreshRate())
+        except Exception as exc:
+            print("refresh read failed: %s" % (exc,))
+            return None
+
+    def _cancel_benchmark_retry(self):
+        ev = getattr(self, "_benchmark_retry_ev", None)
+        if ev is not None:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+        self._benchmark_retry_ev = None
+        self._benchmark_refresh_retries = 0
+
     def _start_benchmark(self, popup):
         if self._benchmark_active():
             return
+        if platform == "android":
+            try:
+                self._restore_full_refresh(force=True)
+            except Exception as exc:
+                print("benchmark refresh restore failed: %s" % (exc,))
+            want = float(getattr(self, "_full_mode_hz", 0.0) or 0.0)
+            cur = self._current_refresh_hz()
+            if want > 0.0 and cur is not None and cur + 0.5 < want:
+                floor = self._idle_low_floor()
+                if floor > 0.0 and cur <= floor + 0.5:
+                    if getattr(self, "_benchmark_retry_ev", None) is not None:
+                        return
+                    tries = int(getattr(self, "_benchmark_refresh_retries", 0)) + 1
+                    if tries <= 10:
+                        self._benchmark_refresh_retries = tries
+                        if tries == 1:
+                            print("Benchmark waiting for refresh %.0fHz (now %.0fHz)"
+                                  % (want, cur), flush=True)
+                            try:
+                                popup.content.message("正在恢复刷新率…")
+                            except Exception:
+                                pass
+                        def _retry(_dt, _p=popup):
+                            self._benchmark_retry_ev = None
+                            if self._benchmark_active():
+                                return
+                            if getattr(self, "_benchmark_popup", None) is not _p:
+                                return
+                            self._start_benchmark(_p)
+                        self._benchmark_retry_ev = Clock.schedule_once(_retry, 0.2)
+                        return
+                    self._benchmark_refresh_retries = 0
+                    msg = ("当前刷新率 %.0fHz 低于目标 %.0fHz，请检查系统刷新率设置后重试"
+                           % (cur, want))
+                    print("Benchmark start blocked: " + msg, flush=True)
+                    try:
+                        popup.content.message(msg)
+                    except Exception:
+                        pass
+                    return
+                print("Benchmark refresh %.0fHz below target %.0fHz (system limit?)"
+                      % (cur, want), flush=True)
+            self._benchmark_refresh_retries = 0
         popup.dismiss()
         self._benchmark_results = []
         self._benchmark_cancelled = False
@@ -12605,9 +12998,30 @@ class HourglassApp(App):
         self.hourglass._stop_sound()
         return True
 
+    def _wake_on_touch(self, *_args):
+        hg = getattr(self, "hourglass", None)
+        wt = getattr(hg, "_wake_tick", None)
+        if wt is not None:
+            try:
+                wt()
+            except Exception as exc:
+                print("idle wake failed: %s" % (exc,))
+
     def on_stop(self):
         self._set_keep_awake(False)
         self._reset_swap_skip()
+        try:
+            self._cancel_idle_refresh()
+        except Exception:
+            pass
+        try:
+            Window.unbind(on_touch_down=self._wake_on_touch,
+                          on_touch_move=self._wake_on_touch,
+                          on_touch_up=self._wake_on_touch,
+                          on_resize=self._wake_on_touch,
+                          on_keyboard=self._wake_on_touch)
+        except Exception as exc:
+            print("idle wake unbind failed: %s" % (exc,))
         if getattr(self, "_startup_pending", False):
             Window.unbind(on_flip=self._hide_startup_screen)
             self._startup_pending = False
@@ -12647,10 +13061,25 @@ class HourglassApp(App):
             # SDL 回前台会重报方向(可能把 fullSensor 覆盖回竖屏), 再抢一次话语权
             self._apply_orientation()
             # 同理: 回前台可能把窗口的刷新率档位刷回系统默认, 再要一次最高档
-            self._apply_max_refresh_rate()
+            _applied = self._apply_max_refresh_rate()
+            if _applied:
+                _fid = getattr(self, "_full_mode_id", None)
+                _fhz = float(getattr(self, "_full_mode_hz", 0.0) or 0.0)
+                if _fid is not None and _fhz > 0.0:
+                    self._arm_restore_verify(_fid, _fhz)
+            else:
+                # 探测早退/异常时没有提交请求：仍强制确认全速档。
+                try:
+                    self._restore_full_refresh(force=True)
+                except Exception as exc:
+                    print("resume refresh restore failed: %s" % (exc,))
             layer = _land_layer()
             if layer is not None:
                 layer.apply_orientation()
+        try:
+            self.hourglass._wake_tick(hold=1.0)
+        except Exception:
+            pass
         return True
 
 

@@ -166,8 +166,8 @@ class UIStripCache:
 
     # ---------- idle capture ----------
     def _popup_open(self):
-        for name in ("_sound_popup", "_dev_popup", "_completion_popup",
-                     "_benchmark_popup"):
+        for name in ("_sound_popup", "_dev_popup", "_duration_popup",
+                     "_completion_popup", "_benchmark_popup"):
             popup = getattr(self.app, name, None)
             if popup is not None and getattr(popup, "parent", None) is not None:
                 return True
